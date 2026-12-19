@@ -1,0 +1,32 @@
+# --- Приватні дані: ніколи не комітити ---
+.env
+.env.*
+!.env.example
+data/
+scans/
+exports/
+notes/private/
+*.db
+*.db-*
+*.sqlite
+*.sqlite*
+*.log
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# --- Редактори / ОС ---
+.vscode/
+.idea/
+.DS_Store
