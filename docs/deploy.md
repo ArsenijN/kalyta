@@ -53,6 +53,28 @@ cp deploy/deploy.env.sample deploy/deploy.env   # SSH-доступ до серв
 
 URL вебхука має вигляд `https://<хост>/mono/<секрет>`. Персональний API monobank не підписує запити, тож секрет у шляху — єдиний захист. Тому сервіс не пише access log, а CLI показує лише перші символи секрету.
 
+## Бекап на холодне сховище (SMB)
+
+Жива база ніколи не лежить на мережевій шарі: блокування SQLite через SMB псує дані. На шару йдуть лише щонічні знімки.
+
+1. Створити шару на NAS або ПК (наприклад, `KalytaCold`).
+2. Файл із логіном і паролем, доступний лише root:
+   ```sh
+   sudo install -m 600 /dev/null /etc/kalyta-cifs-credentials
+   sudo -e /etc/kalyta-cifs-credentials     # username=...  password=...  (по рядку)
+   ```
+   Якщо для інших шар уже є такий файл із тим самим обліковим записом SMB, його можна скопіювати: `sudo install -m 600 /etc/<інша>-cifs-credentials /etc/kalyta-cifs-credentials`.
+3. Рядок у `/etc/fstab`: шара монтується автоматично при першому зверненні і не блокує завантаження, якщо NAS вимкнений:
+   ```
+   //192.0.2.10/KalytaCold  /mnt/kalyta-cold  cifs  credentials=/etc/kalyta-cifs-credentials,uid=0,gid=0,file_mode=0600,dir_mode=0700,vers=3.0,_netdev,x-systemd.automount,nofail  0  0
+   ```
+   ```sh
+   sudo mkdir -p /mnt/kalyta-cold && sudo systemctl daemon-reload && ls /mnt/kalyta-cold
+   ```
+4. У `/etc/kalyta.env`: `KALYTA_BACKUP_DIR=/mnt/kalyta-cold`. Перевірити вручну: `sudo systemctl start kalyta-backup && journalctl -u kalyta-backup -n 5`.
+
+Якщо шара не змонтована, бекап відмовиться писати в порожню точку монтування на локальному диску й завершиться з помилкою (видно в `systemctl list-timers` / журналі).
+
 ## Оновлення
 
 ```sh
