@@ -1,11 +1,11 @@
--- Калита: початкова схема.
+-- Kalyta: initial schema.
 --
--- Угоди:
---   * гроші — цілі числа в мінімальних одиницях валюти (копійки); витрата < 0, надходження > 0;
---   * час — Unix-секунди UTC;
---   * поки що підтримується одна валюта (UAH) для рахунків і фондів.
+-- Conventions:
+--   * money is an integer number of minor units (kopiyky); spending < 0, income > 0;
+--   * time is Unix seconds, UTC;
+--   * funds are in a single currency (UAH) for now.
 
--- Люди: власник екземпляра та ті, для кого/від кого бувають гроші.
+-- People: the instance owner and those money comes from or goes to.
 CREATE TABLE person (
     id         INTEGER PRIMARY KEY,
     name       TEXT    NOT NULL UNIQUE CHECK (length(trim(name)) > 0),
@@ -13,20 +13,20 @@ CREATE TABLE person (
     created_at INTEGER NOT NULL DEFAULT (unixepoch())
 ) STRICT;
 
--- Рівно одна людина може бути «я».
+-- At most one person is "me".
 CREATE UNIQUE INDEX person_single_self ON person (is_self) WHERE is_self = 1;
 
--- Рахунки, де фізично лежать гроші: картка monobank, готівковий гаманець.
+-- Accounts where money physically sits: a monobank card, a cash wallet.
 CREATE TABLE account (
     id            INTEGER PRIMARY KEY,
     kind          TEXT    NOT NULL CHECK (kind IN ('bank', 'cash')),
-    external_id   TEXT    UNIQUE,  -- id рахунку monobank
+    external_id   TEXT    UNIQUE,  -- monobank account id
     name          TEXT    NOT NULL UNIQUE CHECK (length(trim(name)) > 0),
     currency_code INTEGER NOT NULL DEFAULT 980,
     created_at    INTEGER NOT NULL DEFAULT (unixepoch())
 ) STRICT;
 
--- Фонди (конверти): чиї це гроші і на що вони.
+-- Funds (envelopes): whose money it is and what it is for.
 CREATE TABLE fund (
     id         INTEGER PRIMARY KEY,
     name       TEXT    NOT NULL CHECK (length(trim(name)) > 0),
@@ -39,7 +39,7 @@ CREATE TABLE fund (
     CHECK ((status = 'closed') = (closed_at IS NOT NULL))
 ) STRICT;
 
--- Назва унікальна серед відкритих фондів; закриту назву можна використати знову.
+-- Names are unique among open funds; a closed fund's name can be reused.
 CREATE UNIQUE INDEX fund_open_name ON fund (name) WHERE status = 'open';
 CREATE INDEX fund_owner ON fund (owner_id);
 
@@ -49,8 +49,8 @@ CREATE TABLE category (
     created_at INTEGER NOT NULL DEFAULT (unixepoch())
 ) STRICT;
 
--- Операції: 1:1 з StatementItem monobank або введені вручну.
--- amount — у валюті рахунку; operation_amount/currency_code — у валюті операції.
+-- Transactions: 1:1 with a monobank StatementItem, or entered manually.
+-- amount is in the account currency; operation_amount/currency_code in the operation currency.
 CREATE TABLE txn (
     id               INTEGER PRIMARY KEY,
     account_id       INTEGER NOT NULL REFERENCES account (id),
@@ -78,12 +78,12 @@ CREATE TABLE txn (
     CHECK ((source = 'mono') = (external_id IS NOT NULL))
 ) STRICT;
 
--- Ключ ідемпотентності для вебхука та імпорту.
+-- Idempotency key for the webhook and the import.
 CREATE UNIQUE INDEX txn_external ON txn (source, external_id) WHERE external_id IS NOT NULL;
 CREATE INDEX txn_account_time ON txn (account_id, time);
 CREATE INDEX txn_time ON txn (time);
 
--- Логічна покупка: товар + доставка + комісія тощо з різних операцій.
+-- A logical purchase: item + delivery + fees etc. across several transactions.
 CREATE TABLE purchase (
     id         INTEGER PRIMARY KEY,
     title      TEXT    NOT NULL CHECK (length(trim(title)) > 0),
@@ -91,8 +91,8 @@ CREATE TABLE purchase (
     created_at INTEGER NOT NULL DEFAULT (unixepoch())
 ) STRICT;
 
--- Розподіл операції на частини. Інваріант (перевіряється в коді):
--- якщо в операції є розподіли, їхня сума дорівнює txn.amount.
+-- A transaction split into parts. Invariant (enforced in code):
+-- if a transaction has allocations, they sum to txn.amount.
 CREATE TABLE allocation (
     id             INTEGER PRIMARY KEY,
     txn_id         INTEGER NOT NULL REFERENCES txn (id) ON DELETE CASCADE,
@@ -110,7 +110,7 @@ CREATE INDEX allocation_fund ON allocation (fund_id);
 CREATE INDEX allocation_beneficiary ON allocation (beneficiary_id);
 CREATE INDEX allocation_purchase ON allocation (purchase_id);
 
--- Знак частини має збігатися зі знаком операції; операція з нульовою сумою не розподіляється.
+-- A part's sign must match the transaction's; zero-amount transactions are not allocated.
 CREATE TRIGGER allocation_sign_insert
 BEFORE INSERT ON allocation
 WHEN (SELECT amount = 0 OR (amount > 0) <> (NEW.amount > 0)
@@ -127,8 +127,8 @@ BEGIN
     SELECT RAISE(ABORT, 'allocation sign differs from transaction sign');
 END;
 
--- Перенесення між фондами без руху грошей на рахунку
--- (покрити мінус, перенести залишок цільового фонду в особисті тощо).
+-- Moves between funds with no account movement
+-- (cover a deficit, move a target fund's remainder to personal, etc.).
 CREATE TABLE fund_transfer (
     id           INTEGER PRIMARY KEY,
     from_fund_id INTEGER NOT NULL REFERENCES fund (id),
@@ -143,10 +143,10 @@ CREATE TABLE fund_transfer (
 CREATE INDEX fund_transfer_from ON fund_transfer (from_fund_id);
 CREATE INDEX fund_transfer_to ON fund_transfer (to_fund_id);
 
--- Стан розподілу кожної операції.
---   unallocated — розподілів немає (потрапляє в /todo);
---   balanced    — сума розподілів = сума операції;
---   unbalanced  — не сходиться (напр. hold-операція змінила суму) → потребує перегляду.
+-- Allocation state of every transaction.
+--   unallocated: no allocations (shows up in /todo);
+--   balanced:    allocations sum to the amount;
+--   unbalanced:  they do not (e.g. a hold changed the amount) and need review.
 CREATE VIEW txn_allocation_status AS
 SELECT
     t.id                         AS txn_id,
@@ -161,7 +161,7 @@ FROM txn AS t
 LEFT JOIN allocation AS a ON a.txn_id = t.id
 GROUP BY t.id;
 
--- Баланс фонду = розподіли + перенесення в нього − перенесення з нього.
+-- Fund balance = allocations + transfers in - transfers out.
 CREATE VIEW fund_balance AS
 SELECT
     f.id AS fund_id,

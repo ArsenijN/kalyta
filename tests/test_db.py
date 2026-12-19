@@ -24,7 +24,7 @@ def test_migrate_fresh_database_reaches_latest(db_path: Path) -> None:
     try:
         latest = db.bundled_migrations()[-1].version
         assert db.migrate(conn) == latest
-        assert db.migrate(conn) == latest  # повторний запуск нічого не робить
+        assert db.migrate(conn) == latest  # re-running is a no-op
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
         assert {"person", "fund", "txn", "allocation", "purchase", "fund_transfer"} <= tables
     finally:

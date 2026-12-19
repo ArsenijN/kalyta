@@ -1,4 +1,4 @@
-"""Підключення до SQLite, явні транзакції та міграції схеми."""
+"""SQLite connection, explicit transactions and schema migrations."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ _savepoint_ids = itertools.count(1)
 
 
 class MigrationError(RuntimeError):
-    """Схема БД не може бути приведена до версії, яку очікує код."""
+    """The database schema cannot be brought to the version this code expects."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,10 +27,10 @@ class Migration:
 
 
 def connect(path: str | Path) -> sqlite3.Connection:
-    """Відкрити БД з налаштуваннями, на які розраховує решта коду.
+    """Open the database with the settings the rest of the code relies on.
 
-    З'єднання працює в режимі autocommit: транзакції відкриваються лише явно
-    через :func:`transaction`, щоб межі атомарності були видні в коді.
+    The connection runs in autocommit mode: transactions are opened only
+    explicitly via :func:`transaction`, so atomicity boundaries stay visible.
     """
     conn = sqlite3.connect(path, autocommit=True)
     conn.row_factory = sqlite3.Row
@@ -46,7 +46,7 @@ def connect(path: str | Path) -> sqlite3.Connection:
 
 @contextmanager
 def transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
-    """Атомарний блок. Вкладені виклики стають SAVEPOINT усередині зовнішньої транзакції."""
+    """Atomic block. Nested calls become SAVEPOINTs inside the outer transaction."""
     if conn.in_transaction:
         name = f"kalyta_sp_{next(_savepoint_ids)}"
         conn.execute(f"SAVEPOINT {name}")
@@ -63,7 +63,7 @@ def transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
     try:
         yield conn
     except BaseException:
-        # Деякі помилки SQLite самі відкочують транзакцію.
+        # Some SQLite errors roll the transaction back by themselves.
         if conn.in_transaction:
             conn.execute("ROLLBACK")
         raise
@@ -71,7 +71,7 @@ def transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
 
 
 def bundled_migrations() -> list[Migration]:
-    """Міграції, що постачаються з пакетом, упорядковані за версією."""
+    """Migrations shipped with the package, ordered by version."""
     found: list[Migration] = []
     for entry in (resources.files("kalyta") / "migrations").iterdir():
         match = _MIGRATION_FILE.match(entry.name)
@@ -96,11 +96,11 @@ def schema_version(conn: sqlite3.Connection) -> int:
 
 
 def migrate(conn: sqlite3.Connection, migrations: Iterable[Migration] | None = None) -> int:
-    """Застосувати відсутні міграції; повертає підсумкову версію схеми.
+    """Apply pending migrations and return the resulting schema version.
 
-    Кожна міграція — окрема транзакція разом зі зміною ``user_version``:
-    або застосована повністю, або не застосована зовсім. Тому файли міграцій
-    не містять власних BEGIN/COMMIT (тіла тригерів BEGIN…END — можна).
+    Each migration runs in one transaction together with the ``user_version``
+    bump: it is applied completely or not at all. Migration files therefore
+    must not contain their own BEGIN/COMMIT (trigger bodies BEGIN...END are fine).
     """
     ordered = bundled_migrations() if migrations is None else _validated(migrations)
     latest = ordered[-1].version if ordered else 0
@@ -116,7 +116,7 @@ def migrate(conn: sqlite3.Connection, migrations: Iterable[Migration] | None = N
             continue
         conn.execute("BEGIN IMMEDIATE")
         try:
-            # Інший процес міг застосувати міграцію, поки ми чекали на блокування.
+            # Another process may have applied it while we waited for the lock.
             if schema_version(conn) >= migration.version:
                 conn.execute("COMMIT")
                 continue

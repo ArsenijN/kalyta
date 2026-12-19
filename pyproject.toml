@@ -32,5 +32,5 @@ target-version = "py312"
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF"]
-# Коментарі й docstring-и українською: кирилиця — не «двозначні» символи.
-ignore = ["RUF001", "RUF002", "RUF003"]
+# User-facing strings are Ukrainian; comments and docstrings stay English.
+ignore = ["RUF001"]

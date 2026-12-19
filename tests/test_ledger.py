@@ -1,4 +1,4 @@
-"""Тести обліку на синтетичних даних (вигадані люди, фонди, продавці, суми)."""
+"""Ledger tests on synthetic data (invented people, funds, merchants, amounts)."""
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ from kalyta.ledger import (
     transfer_between_funds,
 )
 
-T0 = 1_900_000_000  # довільний момент часу
+T0 = 1_900_000_000  # arbitrary point in time
 
 
 @dataclass
@@ -68,7 +68,7 @@ def allocations(conn: sqlite3.Connection, txn_id: int) -> list[tuple[int, int]]:
     return [(r["amount"], r["fund_id"]) for r in rows]
 
 
-# --- інваріант суми ---------------------------------------------------------
+# --- sum invariant ---------------------------------------------------------
 
 
 def test_balanced_split_is_stored(conn: sqlite3.Connection, world: World) -> None:
@@ -148,13 +148,23 @@ def test_empty_parts_clear_allocation(conn: sqlite3.Connection, world: World) ->
 def test_amount_change_after_allocation_is_reported_unbalanced(
     conn: sqlite3.Connection, world: World
 ) -> None:
-    # hold-операція: банк пізніше уточнив суму
+    # hold operation: the bank adjusted the amount later
     spend = txn(conn, world, -12_000)
     set_allocations(conn, spend, [AllocationPart(-12_000, world.pocket)])
     conn.execute("UPDATE txn SET amount = ? WHERE id = ?", (-12_350, spend))
     status = allocation_status(conn, spend)
     assert status.state is AllocationState.UNBALANCED
     assert status.remaining == -350
+
+
+def test_foreign_currency_account_cannot_be_allocated_yet(
+    conn: sqlite3.Connection, world: World
+) -> None:
+    eur = create_account(conn, "Картка EUR", AccountKind.BANK, currency_code=978)
+    spend = add_manual_transaction(conn, eur, time=T0, amount=-2_500)
+    with pytest.raises(LedgerError, match="cannot be allocated yet"):
+        set_allocations(conn, spend, [AllocationPart(-2_500, world.pocket)])
+    set_allocations(conn, spend, [])  # clearing is always allowed
 
 
 def test_unknown_transaction_or_fund(conn: sqlite3.Connection, world: World) -> None:
@@ -165,11 +175,11 @@ def test_unknown_transaction_or_fund(conn: sqlite3.Connection, world: World) -> 
         set_allocations(conn, spend, [AllocationPart(-100, 9999)])
 
 
-# --- фонди ------------------------------------------------------------------
+# --- funds ------------------------------------------------------------------
 
 
 def test_target_fund_overspend_and_cover(conn: sqlite3.Connection, world: World) -> None:
-    """Цільовий фонд пішов у мінус через доставку; різницю покриваємо з кишенькових."""
+    """A target fund overspent on delivery; the deficit is covered from pocket money."""
     income = txn(conn, world, 300_000, "Переказ від Оксани")
     set_allocations(
         conn,
@@ -182,7 +192,7 @@ def test_target_fund_overspend_and_cover(conn: sqlite3.Connection, world: World)
     set_allocations(
         conn, parts_shop, [AllocationPart(-240_000, world.bike, world.sister, purchase_id=trip)]
     )
-    # одна доставка за дві посилки: одна — для велосипеда, інша — моя
+    # one delivery payment for two parcels: one for the bike, one mine
     delivery = txn(conn, world, -30_000, "Служба доставки")
     set_allocations(
         conn,
@@ -232,7 +242,7 @@ def test_transfer_to_self_is_rejected(conn: sqlite3.Connection, world: World) ->
         transfer_between_funds(conn, world.pocket, world.pocket, 100, time=T0)
 
 
-# --- довідники та ідемпотентність --------------------------------------------
+# --- reference data and idempotency --------------------------------------------
 
 
 def test_only_one_self_person(conn: sqlite3.Connection, world: World) -> None:

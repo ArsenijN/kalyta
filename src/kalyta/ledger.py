@@ -1,7 +1,7 @@
-"""Люди, фонди, операції та розподіли — з перевіркою інваріантів.
+"""People, funds, transactions and allocations, with their invariants enforced.
 
-Гроші — цілі числа в копійках; витрата < 0, надходження > 0.
-Головний інваріант: якщо операцію розподілено, сума частин дорівнює сумі операції.
+Money is an integer number of minor units (kopiyky); spending < 0, income > 0.
+Core invariant: if a transaction is allocated, its parts sum to its amount.
 """
 
 from __future__ import annotations
@@ -13,17 +13,20 @@ from enum import StrEnum
 
 from kalyta.db import transaction
 
+# Funds hold a single currency for now (ISO 4217 numeric code for UAH).
+FUND_CURRENCY = 980
+
 
 class LedgerError(ValueError):
-    """Операцію відхилено, бо вона порушила б облікові правила."""
+    """The operation was rejected because it would break accounting rules."""
 
 
 class FundKind(StrEnum):
-    PERSONAL = "personal"  # вільні гроші власника
-    TARGET = "target"  # цільові: «на ремонт», «на подарунок»
-    ALLOWANCE = "allowance"  # кишенькові / на тиждень
+    PERSONAL = "personal"  # owner's free money
+    TARGET = "target"  # earmarked: "for repairs", "for a gift"
+    ALLOWANCE = "allowance"  # pocket money / weekly
     SAVINGS = "savings"
-    EXTERNAL = "external"  # чужі гроші, які тимчасово тримаю
+    EXTERNAL = "external"  # someone else's money held temporarily
 
 
 class AccountKind(StrEnum):
@@ -59,7 +62,7 @@ class AllocationStatus:
 
 
 def _require_money(value: object, what: str) -> int:
-    # bool — підклас int, але сумою бути не може; float у грошах заборонено.
+    # bool is an int subclass but never an amount; floats are banned for money.
     if type(value) is not int:
         raise LedgerError(f"{what} must be an integer number of minor units, got {value!r}")
     return value
@@ -111,7 +114,7 @@ def create_fund(conn: sqlite3.Connection, name: str, owner_id: int, kind: FundKi
 
 
 def close_fund(conn: sqlite3.Connection, fund_id: int, *, at: int) -> None:
-    """Закрити фонд. Залишок має бути нульовим: спершу перенести його кудись явно."""
+    """Close a fund. Its balance must be zero: transfer any remainder explicitly first."""
     with transaction(conn):
         _require_open_fund(conn, fund_id)
         balance = fund_balance(conn, fund_id)
@@ -146,7 +149,7 @@ def add_manual_transaction(
     description: str = "",
     comment: str | None = None,
 ) -> int:
-    """Операція, якої немає у виписці банку (готівка тощо)."""
+    """A transaction absent from the bank statement (cash etc.)."""
     cur = conn.execute(
         "INSERT INTO txn (account_id, source, time, amount, description, comment)"
         " VALUES (?, 'manual', ?, ?, ?, ?)",
@@ -156,18 +159,28 @@ def add_manual_transaction(
 
 
 def set_allocations(conn: sqlite3.Connection, txn_id: int, parts: Sequence[AllocationPart]) -> None:
-    """Замінити розподіл операції цілком. Порожній список — зняти розподіл.
+    """Replace a transaction's allocation as a whole; an empty list clears it.
 
-    Або всі частини записуються разом і сходяться з сумою операції,
-    або нічого не змінюється.
+    Either all parts are written together and sum to the transaction amount,
+    or nothing changes.
     """
     with transaction(conn):
-        row = conn.execute("SELECT amount FROM txn WHERE id = ?", (txn_id,)).fetchone()
+        row = conn.execute(
+            "SELECT t.amount, a.currency_code FROM txn AS t"
+            " JOIN account AS a ON a.id = t.account_id WHERE t.id = ?",
+            (txn_id,),
+        ).fetchone()
         if row is None:
             raise LedgerError(f"transaction {txn_id} does not exist")
         total = int(row["amount"])
 
         if parts:
+            if row["currency_code"] != FUND_CURRENCY:
+                # Mixing currencies in a fund would silently corrupt balances.
+                raise LedgerError(
+                    f"transactions on a {row['currency_code']} account cannot be allocated yet;"
+                    f" funds are in {FUND_CURRENCY}"
+                )
             _check_parts(total, parts)
             for fund_id in {p.fund_id for p in parts}:
                 _require_open_fund(conn, fund_id)
@@ -237,7 +250,7 @@ def transfer_between_funds(
     time: int,
     note: str | None = None,
 ) -> int:
-    """Перенести гроші між фондами без руху на рахунку (покрити мінус, залишок тощо)."""
+    """Move money between funds without an account movement (cover a deficit etc.)."""
     if _require_money(amount, "transfer amount") <= 0:
         raise LedgerError("transfer amount must be positive")
     if from_fund_id == to_fund_id:
@@ -262,6 +275,6 @@ def _require_open_fund(conn: sqlite3.Connection, fund_id: int) -> None:
 
 
 def _rowid(cur: sqlite3.Cursor) -> int:
-    if cur.lastrowid is None:  # pragma: no cover — INSERT у rowid-таблицю завжди його дає
+    if cur.lastrowid is None:  # pragma: no cover - rowid tables always set it
         raise RuntimeError("INSERT did not produce a row id")
     return cur.lastrowid
