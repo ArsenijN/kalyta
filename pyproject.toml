@@ -6,7 +6,13 @@ readme = "README.md"
 license = "AGPL-3.0-or-later"
 license-files = ["LICENSE"]
 requires-python = ">=3.12"
-dependencies = []
+dependencies = [
+    "httpx>=0.29.0",
+    "tzdata>=2026.6",
+]
+
+[project.scripts]
+kalyta = "kalyta.cli:main"
 
 [dependency-groups]
 dev = [

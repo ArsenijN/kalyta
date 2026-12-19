@@ -19,6 +19,16 @@ Self-hosted трекер особистих фінансів на [monobank pers
 - `/personal/statement`: 1 запит на 60 с, вікно до 31 доби, до 500 операцій за запит.
 - Для вебхука потрібен публічний HTTPS-URL.
 
+## Початок роботи
+
+```sh
+cp .env.example .env && chmod 600 .env   # вписати MONO_TOKEN
+uv run --env-file .env kalyta accounts   # зв'язати рахунки monobank з локальними
+uv run --env-file .env kalyta import --account 1 --since 2025-01-01
+```
+
+Імпорт іде вікнами по 31 добі з паузою 60 с між запитами (обмеження monobank), тож історія за кілька років займає десятки хвилин. Його можна перервати й запустити знову: вже імпортовані операції не дублюються, а змінені банком (наприклад, після hold) — оновлюються.
+
 ## Розробка
 
 Потрібні [uv](https://docs.astral.sh/uv/), [pre-commit](https://pre-commit.com/) і [gitleaks](https://github.com/gitleaks/gitleaks).

@@ -1,0 +1,194 @@
+"""Async client for the monobank personal API.
+
+Limits honoured here (see https://api.monobank.ua/docs/):
+  * one request per 60 seconds per token;
+  * a statement window of at most 31 days + 1 hour;
+  * at most 500 operations per statement response, newest first; when a
+    response is full, the next page is requested with ``to`` set to the time
+    of the oldest operation received.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from collections.abc import AsyncIterator, Awaitable, Callable
+from types import TracebackType
+from typing import Any, Self
+
+import httpx
+
+from kalyta import __version__
+from kalyta.mono.models import MonoAccount, MonoPayloadError, StatementItem
+
+log = logging.getLogger(__name__)
+
+BASE_URL = "https://api.monobank.ua"
+REQUEST_INTERVAL = 60.0
+# Stay one hour below the documented maximum of 31 days + 1 hour.
+MAX_STATEMENT_WINDOW = 31 * 24 * 3600
+STATEMENT_PAGE_LIMIT = 500
+
+
+class MonoError(RuntimeError):
+    """A monobank request failed."""
+
+
+class MonoAuthError(MonoError):
+    """The token was rejected; retrying will not help."""
+
+
+class RateLimiter:
+    """Spaces requests at least ``interval`` seconds apart."""
+
+    def __init__(
+        self,
+        interval: float = REQUEST_INTERVAL,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
+        self._interval = interval
+        self._clock = clock
+        self._sleep = sleep
+        self._last: float | None = None
+        self._lock = asyncio.Lock()
+
+    async def wait(self) -> None:
+        async with self._lock:
+            if self._last is not None:
+                delay = self._last + self._interval - self._clock()
+                if delay > 0:
+                    await self._sleep(delay)
+            self._last = self._clock()
+
+    def restart(self) -> None:
+        """Start a full interval from now (after the server said we were too fast)."""
+        self._last = self._clock()
+
+
+class MonoClient:
+    def __init__(
+        self,
+        token: str,
+        *,
+        http: httpx.AsyncClient | None = None,
+        limiter: RateLimiter | None = None,
+        max_attempts: int = 3,
+    ) -> None:
+        if not token or not token.strip():
+            raise MonoAuthError("monobank token is empty")
+        self._token = token.strip()
+        self._own_http = http is None
+        self._http = http or httpx.AsyncClient(base_url=BASE_URL, timeout=30.0)
+        self._limiter = limiter or RateLimiter()
+        self._max_attempts = max_attempts
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        await self.aclose()
+
+    async def aclose(self) -> None:
+        if self._own_http:
+            await self._http.aclose()
+
+    async def client_info(self) -> list[MonoAccount]:
+        data = await self._get("/personal/client-info")
+        if not isinstance(data, dict) or not isinstance(data.get("accounts"), list):
+            raise MonoError("unexpected client-info response shape")
+        try:
+            return [MonoAccount.from_json(a) for a in data["accounts"]]
+        except MonoPayloadError as exc:
+            raise MonoError(f"unexpected client-info account: {exc}") from exc
+
+    async def statement(self, account: str, from_: int, to: int) -> list[StatementItem]:
+        """One statement request: operations in [from_, to], newest first, at most 500."""
+        if not 0 <= to - from_ <= MAX_STATEMENT_WINDOW:
+            raise ValueError(f"statement window must be 0..{MAX_STATEMENT_WINDOW} seconds")
+        data = await self._get(f"/personal/statement/{account}/{from_}/{to}")
+        if not isinstance(data, list):
+            raise MonoError("unexpected statement response shape")
+        try:
+            return [StatementItem.from_json(item) for item in data]
+        except MonoPayloadError as exc:
+            raise MonoError(f"unexpected statement item: {exc}") from exc
+
+    async def statement_range(
+        self, account: str, from_: int, to: int
+    ) -> AsyncIterator[list[StatementItem]]:
+        """Yield statement pages covering [from_, to], oldest window first."""
+        if from_ > to:
+            raise ValueError("from_ must not be after to")
+        window_from = from_
+        while window_from <= to:
+            window_to = min(window_from + MAX_STATEMENT_WINDOW, to)
+            page_to = window_to
+            while True:
+                items = await self.statement(account, window_from, page_to)
+                yield items
+                if len(items) < STATEMENT_PAGE_LIMIT:
+                    break
+                oldest = min(item.time for item in items)
+                if oldest >= page_to:
+                    raise MonoError(
+                        f"more than {STATEMENT_PAGE_LIMIT} operations share one second;"
+                        " cannot paginate further"
+                    )
+                # Re-include the oldest second: the rest of it may be on the next page.
+                page_to = oldest
+            window_from = window_to + 1
+
+    async def _get(self, path: str) -> Any:
+        last_error = "no attempts made"
+        for attempt in range(1, self._max_attempts + 1):
+            await self._limiter.wait()
+            try:
+                response = await self._http.get(
+                    path,
+                    headers={"X-Token": self._token, "User-Agent": f"kalyta/{__version__}"},
+                )
+            except httpx.TransportError as exc:
+                last_error = f"network error: {type(exc).__name__}"
+                log.warning("monobank request failed (attempt %d): %s", attempt, last_error)
+                continue
+
+            status = response.status_code
+            if status == 200:
+                try:
+                    return response.json()
+                except ValueError as exc:
+                    raise MonoError("monobank returned invalid JSON") from exc
+            reason = _error_description(response)
+            if status in (401, 403):
+                raise MonoAuthError(f"monobank rejected the token ({status}): {reason}")
+            if status == 429:
+                self._limiter.restart()
+                last_error = "rate limited (429)"
+                log.warning("monobank rate limit hit (attempt %d), waiting", attempt)
+                continue
+            if status >= 500:
+                last_error = f"server error {status}: {reason}"
+                log.warning("monobank server error (attempt %d): %s", attempt, last_error)
+                continue
+            raise MonoError(f"monobank request failed ({status}): {reason}")
+        raise MonoError(
+            f"monobank request failed after {self._max_attempts} attempts: {last_error}"
+        )
+
+
+def _error_description(response: httpx.Response) -> str:
+    try:
+        body = response.json()
+    except ValueError:
+        return "no details"
+    if isinstance(body, dict) and isinstance(body.get("errorDescription"), str):
+        return body["errorDescription"][:200]
+    return "no details"
