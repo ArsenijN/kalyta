@@ -120,3 +120,33 @@ def test_import_requires_linked_account(conn: sqlite3.Connection) -> None:
     client, _ = make_client(lambda r: json_response([]))
     with pytest.raises(SyncError, match="not a linked"):
         asyncio.run(import_history(conn, client, 999, T0, T0 + 1))
+
+
+def test_reconcile_start_covers_overlap_and_downtime(conn: sqlite3.Connection, card: int) -> None:
+    from kalyta.sync import RECONCILE_OVERLAP, reconcile_start
+
+    now = T0 + 30 * 86400
+    assert reconcile_start(conn, card, now) == now - RECONCILE_OVERLAP
+    # last success 10 days ago: go back to it, plus the overlap
+    conn.execute(
+        "INSERT INTO sync_state (account_id, reconciled_to) VALUES (?, ?)", (card, now - 10 * 86400)
+    )
+    assert reconcile_start(conn, card, now) == now - 10 * 86400 - RECONCILE_OVERLAP
+
+
+def test_reconcile_imports_and_records_progress(conn: sqlite3.Connection, card: int) -> None:
+    from kalyta.sync import reconcile
+
+    now = T0 + 86400
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        return json_response([item("op-late", now - 3600)])
+
+    client, _ = make_client(handler)
+    results = asyncio.run(reconcile(conn, client, now=now))
+    assert results[card].counts[UpsertResult.INSERTED] == 1
+    assert len(calls) == 1
+    row = conn.execute("SELECT reconciled_to FROM sync_state WHERE account_id = ?", (card,))
+    assert row.fetchone()[0] == now

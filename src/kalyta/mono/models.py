@@ -81,6 +81,12 @@ class MonoAccount:
 
 
 @dataclass(frozen=True, slots=True)
+class ClientInfo:
+    accounts: tuple[MonoAccount, ...]
+    webhook_url: str | None
+
+
+@dataclass(frozen=True, slots=True)
 class StatementItem:
     id: str
     time: int

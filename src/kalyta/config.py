@@ -1,0 +1,67 @@
+"""Settings from environment variables (systemd EnvironmentFile or ``uv run --env-file``)."""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+
+MIN_WEBHOOK_SECRET_LENGTH = 32
+
+
+class ConfigError(ValueError):
+    """A required setting is missing or invalid."""
+
+
+@dataclass(frozen=True, slots=True)
+class Settings:
+    db_path: Path
+    mono_token: str
+    host: str
+    port: int
+    public_url: str
+    webhook_secret: str
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
+        env = os.environ if env is None else env
+
+        def get(name: str, default: str = "") -> str:
+            return env.get(name, "").strip() or default
+
+        port_text = get("KALYTA_PORT", "8480")
+        try:
+            port = int(port_text)
+        except ValueError as exc:
+            raise ConfigError(f"KALYTA_PORT must be a number, got {port_text!r}") from exc
+        if not 0 < port < 65536:
+            raise ConfigError(f"KALYTA_PORT out of range: {port}")
+
+        return cls(
+            db_path=Path(get("KALYTA_DB", "data/kalyta.db")),
+            mono_token=get("MONO_TOKEN"),
+            host=get("KALYTA_HOST", "127.0.0.1"),
+            port=port,
+            public_url=get("KALYTA_PUBLIC_URL").rstrip("/"),
+            webhook_secret=get("KALYTA_WEBHOOK_SECRET"),
+        )
+
+    def require_token(self) -> str:
+        if not self.mono_token:
+            raise ConfigError("MONO_TOKEN is not set")
+        return self.mono_token
+
+    def require_webhook_secret(self) -> str:
+        if len(self.webhook_secret) < MIN_WEBHOOK_SECRET_LENGTH:
+            raise ConfigError(
+                f"KALYTA_WEBHOOK_SECRET must be at least {MIN_WEBHOOK_SECRET_LENGTH} characters"
+            )
+        if not self.webhook_secret.replace("-", "").replace("_", "").isalnum():
+            raise ConfigError("KALYTA_WEBHOOK_SECRET must be URL-safe (letters, digits, - and _)")
+        return self.webhook_secret
+
+    def webhook_url(self) -> str:
+        if not self.public_url.startswith("https://"):
+            raise ConfigError("KALYTA_PUBLIC_URL must be an https:// URL")
+        return f"{self.public_url}/mono/{self.require_webhook_secret()}"

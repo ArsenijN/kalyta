@@ -1,0 +1,35 @@
+# /etc/systemd/system/kalyta.service - installed and kept up to date by deploy/install.sh.
+# Route a hostname in your reverse proxy to http://127.0.0.1:8480 (KALYTA_PORT).
+
+[Unit]
+Description=Kalyta personal finance tracker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=kalyta
+Group=kalyta
+EnvironmentFile=/etc/kalyta.env
+WorkingDirectory=/srv/kalyta
+ExecStart=/srv/kalyta/venv/bin/kalyta serve
+Restart=on-failure
+RestartSec=5
+
+# hardening
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/srv/kalyta/data
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=yes
+UMask=0027
+MemoryMax=512M
+
+[Install]
+WantedBy=multi-user.target

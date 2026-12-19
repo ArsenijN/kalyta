@@ -20,7 +20,7 @@ from typing import Any, Self
 import httpx
 
 from kalyta import __version__
-from kalyta.mono.models import MonoAccount, MonoPayloadError, StatementItem
+from kalyta.mono.models import ClientInfo, MonoAccount, MonoPayloadError, StatementItem
 
 log = logging.getLogger(__name__)
 
@@ -100,20 +100,26 @@ class MonoClient:
         if self._own_http:
             await self._http.aclose()
 
-    async def client_info(self) -> list[MonoAccount]:
-        data = await self._get("/personal/client-info")
+    async def client_info(self) -> ClientInfo:
+        data = await self._request("GET", "/personal/client-info")
         if not isinstance(data, dict) or not isinstance(data.get("accounts"), list):
             raise MonoError("unexpected client-info response shape")
         try:
-            return [MonoAccount.from_json(a) for a in data["accounts"]]
+            accounts = tuple(MonoAccount.from_json(a) for a in data["accounts"])
         except MonoPayloadError as exc:
             raise MonoError(f"unexpected client-info account: {exc}") from exc
+        webhook = data.get("webHookUrl")
+        return ClientInfo(accounts, webhook if isinstance(webhook, str) and webhook else None)
+
+    async def set_webhook(self, url: str) -> None:
+        """Register the webhook URL; monobank checks it with a GET that must return 200."""
+        await self._request("POST", "/personal/webhook", json={"webHookUrl": url})
 
     async def statement(self, account: str, from_: int, to: int) -> list[StatementItem]:
         """One statement request: operations in [from_, to], newest first, at most 500."""
         if not 0 <= to - from_ <= MAX_STATEMENT_WINDOW:
             raise ValueError(f"statement window must be 0..{MAX_STATEMENT_WINDOW} seconds")
-        data = await self._get(f"/personal/statement/{account}/{from_}/{to}")
+        data = await self._request("GET", f"/personal/statement/{account}/{from_}/{to}")
         if not isinstance(data, list):
             raise MonoError("unexpected statement response shape")
         try:
@@ -146,13 +152,15 @@ class MonoClient:
                 page_to = oldest
             window_from = window_to + 1
 
-    async def _get(self, path: str) -> Any:
+    async def _request(self, method: str, path: str, json: Any = None) -> Any:
         last_error = "no attempts made"
         for attempt in range(1, self._max_attempts + 1):
             await self._limiter.wait()
             try:
-                response = await self._http.get(
+                response = await self._http.request(
+                    method,
                     path,
+                    json=json,
                     headers={"X-Token": self._token, "User-Agent": f"kalyta/{__version__}"},
                 )
             except httpx.TransportError as exc:
@@ -162,6 +170,8 @@ class MonoClient:
 
             status = response.status_code
             if status == 200:
+                if not response.content:
+                    return None
                 try:
                     return response.json()
                 except ValueError as exc:

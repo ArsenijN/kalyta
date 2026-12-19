@@ -172,3 +172,54 @@ async def import_history(
         if on_page is not None:
             on_page(page, stats)
     return stats
+
+
+# How far back every reconciliation looks, so late changes (holds settling,
+# webhook deliveries lost while the server was down) are picked up.
+RECONCILE_OVERLAP = 3 * 24 * 3600
+
+
+def reconcile_start(conn: sqlite3.Connection, account_id: int, now: int) -> int:
+    """Where the next reconciliation of an account starts.
+
+    The last ``RECONCILE_OVERLAP`` seconds always, and further back if the
+    previous successful run was longer ago than that (server was off).
+    """
+    row = conn.execute(
+        "SELECT reconciled_to FROM sync_state WHERE account_id = ?", (account_id,)
+    ).fetchone()
+    start = now - RECONCILE_OVERLAP
+    if row is not None:
+        start = min(start, int(row["reconciled_to"]) - RECONCILE_OVERLAP)
+    return start
+
+
+async def reconcile(
+    conn: sqlite3.Connection, client: MonoClient, *, now: int
+) -> dict[int, ImportStats]:
+    """Re-read recent statements of every linked bank account. Idempotent."""
+    accounts = [
+        r["id"]
+        for r in conn.execute(
+            "SELECT id FROM account WHERE kind = 'bank' AND external_id IS NOT NULL ORDER BY id"
+        )
+    ]
+    results: dict[int, ImportStats] = {}
+    for account_id in accounts:
+        start = reconcile_start(conn, account_id, now)
+        results[account_id] = await import_history(conn, client, account_id, start, now)
+        with transaction(conn):
+            conn.execute(
+                "INSERT INTO sync_state (account_id, reconciled_to) VALUES (?, ?)"
+                " ON CONFLICT (account_id) DO UPDATE"
+                " SET reconciled_to = excluded.reconciled_to, reconciled_at = unixepoch()",
+                (account_id, now),
+            )
+        stats = results[account_id]
+        log.info(
+            "reconciled account %d: %d new, %d updated",
+            account_id,
+            stats.counts[UpsertResult.INSERTED],
+            stats.counts[UpsertResult.UPDATED],
+        )
+    return results

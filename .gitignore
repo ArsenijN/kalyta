@@ -1,5 +1,6 @@
 # --- Приватні дані: ніколи не комітити ---
 .env
+deploy/deploy.env
 .env.*
 !.env.example
 data/

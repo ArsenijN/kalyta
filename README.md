@@ -29,6 +29,8 @@ uv run --env-file .env kalyta import --account 1 --since 2025-01-01
 
 Імпорт іде вікнами по 31 добі з паузою 60 с між запитами (обмеження monobank), тож історія за кілька років займає десятки хвилин. Його можна перервати й запустити знову: вже імпортовані операції не дублюються, а змінені банком (наприклад, після hold) — оновлюються.
 
+Розгортання на сервері (systemd, reverse proxy, вебхук, бекапи): [docs/deploy.md](docs/deploy.md).
+
 ## Розробка
 
 Потрібні [uv](https://docs.astral.sh/uv/), [pre-commit](https://pre-commit.com/) і [gitleaks](https://github.com/gitleaks/gitleaks).

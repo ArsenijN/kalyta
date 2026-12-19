@@ -1,0 +1,22 @@
+[Unit]
+Description=Kalyta: reconcile recent monobank statements
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=kalyta
+Group=kalyta
+EnvironmentFile=/etc/kalyta.env
+WorkingDirectory=/srv/kalyta
+ExecStart=/srv/kalyta/venv/bin/kalyta reconcile
+Nice=10
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/srv/kalyta/data
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+UMask=0027

@@ -1,9 +1,8 @@
 """Command line entry point: ``kalyta <command>``.
 
-Configuration comes from the environment (for development:
-``uv run --env-file .env kalyta ...``):
-  KALYTA_DB   path to the SQLite database (default: data/kalyta.db)
-  MONO_TOKEN  monobank personal API token (for commands that call monobank)
+Settings come from the environment: on the server from /etc/kalyta.env
+(``sudo kalyta-admin <command>``), in development via
+``uv run --env-file .env kalyta <command>``. See .env.example.
 """
 
 from __future__ import annotations
@@ -11,7 +10,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
-import os
+import signal
 import sqlite3
 import sys
 import time
@@ -20,28 +19,32 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from kalyta import db
+from aiohttp import web
+
+from kalyta import __version__, db
+from kalyta.config import ConfigError, Settings
 from kalyta.mono import MonoClient, MonoError, StatementItem
 from kalyta.mono.models import currency_alpha
-from kalyta.sync import ImportStats, SyncError, UpsertResult, import_history, link_accounts
+from kalyta.sync import (
+    ImportStats,
+    SyncError,
+    UpsertResult,
+    import_history,
+    link_accounts,
+    reconcile,
+)
+from kalyta.webhook import make_app
+
+log = logging.getLogger("kalyta")
 
 LOCAL_TZ = ZoneInfo("Europe/Kyiv")
-DEFAULT_DB = "data/kalyta.db"
 
 
-def _open_db() -> sqlite3.Connection:
-    path = Path(os.environ.get("KALYTA_DB", "").strip() or DEFAULT_DB)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    conn = db.connect(path)
+def _open_db(settings: Settings) -> sqlite3.Connection:
+    settings.db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = db.connect(settings.db_path)
     db.migrate(conn)
     return conn
-
-
-def _token() -> str:
-    token = os.environ.get("MONO_TOKEN", "").strip()
-    if not token:
-        raise SystemExit("MONO_TOKEN не задано (див. .env.example)")
-    return token
 
 
 def _day_start(value: str) -> int:
@@ -52,12 +55,25 @@ def _day_start(value: str) -> int:
     return int(datetime(day.year, day.month, day.day, tzinfo=LOCAL_TZ).timestamp())
 
 
+def _day_end(value: str) -> int:
+    return _day_start(value) + int(timedelta(days=1).total_seconds()) - 1
+
+
 def _fmt_time(ts: int) -> str:
     return datetime.fromtimestamp(ts, LOCAL_TZ).strftime("%Y-%m-%d %H:%M")
 
 
-def cmd_migrate(_: argparse.Namespace) -> int:
-    conn = _open_db()
+def _mask_url(url: str) -> str:
+    """Hide the webhook secret when showing a URL."""
+    head, sep, tail = url.rpartition("/mono/")
+    return f"{head}{sep}{tail[:4]}…" if sep else url
+
+
+# --- commands ------------------------------------------------------------------
+
+
+def cmd_migrate(settings: Settings, _: argparse.Namespace) -> int:
+    conn = _open_db(settings)
     try:
         print(f"Схема БД: версія {db.schema_version(conn)}")
     finally:
@@ -65,13 +81,13 @@ def cmd_migrate(_: argparse.Namespace) -> int:
     return 0
 
 
-async def _accounts() -> int:
-    conn = _open_db()
+async def cmd_accounts(settings: Settings, _: argparse.Namespace) -> int:
+    conn = _open_db(settings)
     try:
-        async with MonoClient(_token()) as client:
-            remote = await client.client_info()
-        for acc in link_accounts(conn, remote):
-            mark = "новий" if acc.created else "      "
+        async with MonoClient(settings.require_token()) as client:
+            info = await client.client_info()
+        for acc in link_accounts(conn, info.accounts):
+            mark = "новий" if acc.created else "     "
             row = conn.execute("SELECT name FROM account WHERE id = ?", (acc.local_id,)).fetchone()
             currency = currency_alpha(acc.remote.currency_code)
             print(f"{acc.local_id:>3}  {mark}  {row[0]:<28} {currency}")
@@ -80,11 +96,7 @@ async def _accounts() -> int:
     return 0
 
 
-def cmd_accounts(_: argparse.Namespace) -> int:
-    return asyncio.run(_accounts())
-
-
-async def _import(args: argparse.Namespace) -> int:
+async def cmd_import(settings: Settings, args: argparse.Namespace) -> int:
     from_ = args.since
     to = args.until if args.until is not None else int(time.time())
     if from_ > to:
@@ -102,9 +114,9 @@ async def _import(args: argparse.Namespace) -> int:
         )
         print(f"  запит {stats.requests}: {len(page):>3} операцій ({span})", flush=True)
 
-    conn = _open_db()
+    conn = _open_db(settings)
     try:
-        async with MonoClient(_token()) as client:
+        async with MonoClient(settings.require_token()) as client:
             stats = await import_history(conn, client, args.account, from_, to, on_page=on_page)
     finally:
         conn.close()
@@ -116,12 +128,92 @@ async def _import(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_import(args: argparse.Namespace) -> int:
-    return asyncio.run(_import(args))
+async def cmd_reconcile(settings: Settings, _: argparse.Namespace) -> int:
+    conn = _open_db(settings)
+    try:
+        async with MonoClient(settings.require_token()) as client:
+            results = await reconcile(conn, client, now=int(time.time()))
+    finally:
+        conn.close()
+    if not results:
+        log.warning("no linked monobank accounts: run `accounts` first")
+    return 0
+
+
+async def cmd_webhook(settings: Settings, args: argparse.Namespace) -> int:
+    async with MonoClient(settings.require_token()) as client:
+        if args.action == "set":
+            url = settings.webhook_url()
+            await client.set_webhook(url)
+            print(f"Вебхук зареєстровано: {_mask_url(url)}")
+            return 0
+        info = await client.client_info()
+    current = info.webhook_url
+    print(f"У monobank: {_mask_url(current) if current else 'не задано'}")
+    try:
+        expected = settings.webhook_url()
+    except ConfigError as exc:
+        print(f"Локально: не налаштовано ({exc})")
+        return 1
+    if current == expected:
+        print("Збігається з налаштуваннями.")
+        return 0
+    print(f"Очікується: {_mask_url(expected)} — виконайте `webhook set`.")
+    return 1
+
+
+def cmd_backup(settings: Settings, args: argparse.Namespace) -> int:
+    """Consistent snapshot via SQLite online backup; safe while the service runs."""
+    dest = Path(args.dest)
+    if dest.exists():
+        raise SystemExit(f"{dest} вже існує")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(dest.name + ".partial")
+    src = _open_db(settings)
+    try:
+        out = sqlite3.connect(tmp)
+        try:
+            src.backup(out)
+            if out.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                raise SystemExit("знімок не пройшов integrity_check")
+        finally:
+            out.close()
+        tmp.rename(dest)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    finally:
+        src.close()
+    print(f"Знімок: {dest}")
+    return 0
+
+
+async def cmd_serve(settings: Settings, _: argparse.Namespace) -> int:
+    secret = settings.require_webhook_secret()
+    conn = _open_db(settings)
+    runner = web.AppRunner(make_app(conn, secret), access_log=None)
+    await runner.setup()
+    try:
+        await web.TCPSite(runner, settings.host, settings.port).start()
+        log.info("kalyta %s listening on %s:%d", __version__, settings.host, settings.port)
+        stop = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            loop.add_signal_handler(sig, stop.set)
+        await stop.wait()
+        log.info("stopping")
+    finally:
+        await runner.cleanup()
+        conn.close()
+    return 0
+
+
+# --- wiring --------------------------------------------------------------------
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="kalyta", description="Калита — облік особистих фінансів")
+    parser.add_argument("--version", action="version", version=f"kalyta {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
     sub.add_parser("migrate", help="створити/оновити схему БД").set_defaults(func=cmd_migrate)
@@ -134,25 +226,41 @@ def build_parser() -> argparse.ArgumentParser:
         "--account", type=int, required=True, help="локальний id рахунку (див. accounts)"
     )
     imp.add_argument("--since", type=_day_start, required=True, help="початок, РРРР-ММ-ДД")
-    imp.add_argument(
-        "--until",
-        type=lambda v: _day_start(v) + int(timedelta(days=1).total_seconds()) - 1,
-        help="кінець включно, РРРР-ММ-ДД (типово: зараз)",
-    )
+    imp.add_argument("--until", type=_day_end, help="кінець включно, РРРР-ММ-ДД (типово: зараз)")
     imp.set_defaults(func=cmd_import)
+
+    sub.add_parser(
+        "reconcile", help="звірити останні дні виписки всіх рахунків (щоденно, за таймером)"
+    ).set_defaults(func=cmd_reconcile)
+
+    hook = sub.add_parser("webhook", help="вебхук monobank: перевірити або зареєструвати")
+    hook.add_argument("action", choices=["status", "set"])
+    hook.set_defaults(func=cmd_webhook)
+
+    backup = sub.add_parser("backup", help="узгоджений знімок БД у файл")
+    backup.add_argument("dest", help="шлях до нового файлу знімка")
+    backup.set_defaults(func=cmd_backup)
+
+    sub.add_parser("serve", help="сервіс: приймач вебхука monobank").set_defaults(func=cmd_serve)
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+    # httpx logs every request URL at INFO; statement URLs carry account ids.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
     args = build_parser().parse_args(argv)
     try:
-        return int(args.func(args))
-    except (MonoError, SyncError) as exc:
+        settings = Settings.from_env()
+        result = args.func(settings, args)
+        if asyncio.iscoroutine(result):
+            result = asyncio.run(result)
+        return int(result)
+    except (MonoError, SyncError, ConfigError) as exc:
         print(f"Помилка: {exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
-        print("\nПерервано. Імпортоване збережено; можна запустити повторно.", file=sys.stderr)
+        print("\nПерервано. Збережене лишається; можна запустити повторно.", file=sys.stderr)
         return 130
 
 

@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# kalyta-admin - run the kalyta CLI on the server as the service user, with the service's config.
+# Installed to /usr/local/sbin by install.sh. Examples:
+#
+#   sudo kalyta-admin accounts
+#   sudo kalyta-admin import --account 1 --since 2025-01-01
+#   sudo kalyta-admin webhook status
+#   sudo kalyta-admin backup /srv/kalyta/data/backups/manual.db
+set -euo pipefail
+[ "$(id -u)" -eq 0 ] || exec sudo "$0" "$@"
+set -a
+# shellcheck disable=SC1091
+. /etc/kalyta.env
+set +a
+cd /srv/kalyta
+exec runuser -u kalyta -- /srv/kalyta/venv/bin/kalyta "$@"

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 
 import httpx
 import pytest
@@ -46,8 +47,9 @@ def test_rate_limited_response_is_retried_after_a_full_interval() -> None:
     )
     client, paths = make_client(lambda r: next(responses), clock)
 
-    accounts = asyncio.run(client.client_info())
-    assert [a.id for a in accounts] == ["acc-synthetic-1"]
+    info = asyncio.run(client.client_info())
+    assert [a.id for a in info.accounts] == ["acc-synthetic-1"]
+    assert info.webhook_url is None
     assert len(paths) == 2
     assert clock.sleeps == [60.0]
 
@@ -143,3 +145,17 @@ def test_malformed_statement_items_are_rejected(broken: dict[str, object]) -> No
 def test_account_display_name_uses_last_digits_only() -> None:
     acc = MonoAccount.from_json(account())
     assert acc.display_name == "black UAH *0042"
+
+
+def test_set_webhook_posts_url_and_accepts_empty_body() -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200)
+
+    client, _ = make_client(handler)
+    asyncio.run(client.set_webhook("https://kalyta.example.com/mono/secret"))
+    assert seen[0].method == "POST"
+    assert seen[0].url.path == "/personal/webhook"
+    assert json.loads(seen[0].content) == {"webHookUrl": "https://kalyta.example.com/mono/secret"}
