@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import logging
 import signal
 import sqlite3
@@ -34,6 +35,7 @@ from kalyta.ledger import (
     self_person,
     set_account_fund,
 )
+from kalyta.money import format_money
 from kalyta.mono import MonoClient, MonoError, StatementItem
 from kalyta.mono.models import currency_alpha
 from kalyta.sync import (
@@ -213,12 +215,6 @@ def cmd_backup(settings: Settings, args: argparse.Namespace) -> int:
     return 0
 
 
-def _money(kop: int) -> str:
-    sign = "−" if kop < 0 else ""
-    whole, frac = divmod(abs(kop), 100)
-    return f"{sign}{whole:,}".replace(",", " ") + f",{frac:02d} ₴"
-
-
 def _report_gaps(gaps: dict[int, int]) -> None:
     for account_id, count in gaps.items():
         if count:
@@ -300,7 +296,9 @@ def cmd_funds(settings: Settings, _: argparse.Namespace) -> int:
         ).fetchall()
         for r in rows:
             flag = " (крайній випадок)" if r["is_emergency"] else ""
-            print(f"{r['id']:>3}  {r['name']:<24} {_money(r['balance']):>16}  {r['kind']}{flag}")
+            print(
+                f"{r['id']:>3}  {r['name']:<24} {format_money(r['balance']):>16}  {r['kind']}{flag}"
+            )
         counts = dict(
             conn.execute(
                 "SELECT s.status, count(*) FROM txn_allocation_status s"
@@ -319,23 +317,68 @@ def cmd_funds(settings: Settings, _: argparse.Namespace) -> int:
 
 
 async def cmd_serve(settings: Settings, _: argparse.Namespace) -> int:
+    """Webhook receiver and, when TG_BOT_TOKEN is set, the Telegram bot, in one process."""
+    from kalyta.bot.app import (
+        BotContext,
+        build_dispatcher,
+        make_bot,
+        notification_loop,
+        run_polling,
+    )
+
     secret = settings.require_webhook_secret()
     conn = _open_db(settings)
-    runner = web.AppRunner(make_app(conn, secret), access_log=None)
+    ctx = BotContext(conn, settings.tg_owner_id)
+    runner = web.AppRunner(make_app(conn, secret, on_change=ctx.wake.set), access_log=None)
     await runner.setup()
+    tasks: list[asyncio.Task[None]] = []
+    bot = None
+    dp = None
+    exit_code = 0
     try:
         await web.TCPSite(runner, settings.host, settings.port).start()
         log.info("kalyta %s listening on %s:%d", __version__, settings.host, settings.port)
+        if settings.tg_bot_token:
+            bot = make_bot(settings.tg_bot_token)
+            dp = build_dispatcher(ctx)
+            if settings.tg_owner_id is None:
+                log.warning(
+                    "TG_OWNER_ID is empty: the bot answers nobody. Message the bot once and"
+                    " take your id from this log."
+                )
+            tasks.append(asyncio.create_task(run_polling(bot, dp)))
+            tasks.append(asyncio.create_task(notification_loop(bot, ctx)))
+        else:
+            log.info("TG_BOT_TOKEN is empty: running without the Telegram bot")
+
         stop = asyncio.Event()
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGTERM, signal.SIGINT):
             loop.add_signal_handler(sig, stop.set)
-        await stop.wait()
+        stopper = asyncio.create_task(stop.wait())
+        running = set(tasks)
+        while not stop.is_set():
+            done, _ = await asyncio.wait({stopper, *running}, return_when=asyncio.FIRST_COMPLETED)
+            for task in done - {stopper}:
+                running.discard(task)
+                if task.exception() is not None:
+                    # Let systemd restart the whole service rather than run half of it.
+                    log.error("background task failed", exc_info=task.exception())
+                    exit_code = 1
+                    stop.set()
         log.info("stopping")
     finally:
+        if dp is not None:
+            with contextlib.suppress(RuntimeError):  # polling already stopped
+                await dp.stop_polling()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        if bot is not None:
+            await bot.session.close()
         await runner.cleanup()
         conn.close()
-    return 0
+    return exit_code
 
 
 # --- wiring --------------------------------------------------------------------
@@ -386,7 +429,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("funds", help="баланси фондів").set_defaults(func=cmd_funds)
 
-    sub.add_parser("serve", help="сервіс: приймач вебхука monobank").set_defaults(func=cmd_serve)
+    sub.add_parser("serve", help="сервіс: вебхук monobank і Telegram-бот").set_defaults(
+        func=cmd_serve
+    )
     return parser
 
 
@@ -394,6 +439,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     # httpx logs every request URL at INFO; statement URLs carry account ids.
     logging.getLogger("httpx").setLevel(logging.WARNING)
+    # aiogram logs every handled update at INFO.
+    logging.getLogger("aiogram.event").setLevel(logging.WARNING)
     args = build_parser().parse_args(argv)
     try:
         settings = Settings.from_env()

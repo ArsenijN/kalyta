@@ -22,6 +22,8 @@ class Settings:
     port: int
     public_url: str
     webhook_secret: str
+    tg_bot_token: str = ""
+    tg_owner_id: int | None = None
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -38,7 +40,13 @@ class Settings:
         if not 0 < port < 65536:
             raise ConfigError(f"KALYTA_PORT out of range: {port}")
 
+        owner_text = get("TG_OWNER_ID")
+        if owner_text and not owner_text.lstrip("-").isdigit():
+            raise ConfigError(f"TG_OWNER_ID must be a Telegram user id, got {owner_text!r}")
+
         return cls(
+            tg_bot_token=get("TG_BOT_TOKEN"),
+            tg_owner_id=int(owner_text) if owner_text else None,
             db_path=Path(get("KALYTA_DB", "data/kalyta.db")),
             mono_token=get("MONO_TOKEN"),
             host=get("KALYTA_HOST", "127.0.0.1"),

@@ -151,10 +151,14 @@ def upsert_statement_item(
             raise SyncError(f"operation {row['id']} already belongs to another account")
         if tuple(row[c] for c in _ITEM_COLUMNS) == values:
             return UpsertResult.UNCHANGED
+        # An allocated operation whose amount changed (a hold settling) needs a
+        # new decision: announce it again.
         conn.execute(
             f"UPDATE txn SET {', '.join(f'{c} = ?' for c in _ITEM_COLUMNS)},"
+            " notified_at = CASE WHEN amount <> ? AND EXISTS"
+            "   (SELECT 1 FROM allocation WHERE txn_id = txn.id) THEN NULL ELSE notified_at END,"
             " updated_at = unixepoch() WHERE id = ?",
-            (*values, row["id"]),
+            (*values, item.amount, row["id"]),
         )
         return UpsertResult.UPDATED
 

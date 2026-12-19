@@ -1,0 +1,61 @@
+from __future__ import annotations
+
+import pytest
+
+from kalyta.bot.parse import ParseError, TextPart, parse_allocation
+from kalyta.money import format_money, parse_amount
+
+
+@pytest.mark.parametrize(
+    ("token", "kop"),
+    [("156", 15_600), ("156,5", 15_650), ("156.05", 15_605), ("72грн", 7_200), ("0,99", 99)],
+)
+def test_parse_amount(token: str, kop: int) -> None:
+    assert parse_amount(token) == kop
+
+
+@pytest.mark.parametrize("token", ["11-Б", "1,234", "abc", "-5", "1.2.3", ""])
+def test_parse_amount_rejects(token: str) -> None:
+    assert parse_amount(token) is None
+
+
+def test_format_money() -> None:
+    assert format_money(-389_600) == "−3 896,00 ₴"
+    assert format_money(600_000, sign=True) == "+6 000,00 ₴"
+    assert format_money(5) == "0,05 ₴"
+
+
+def test_people_amounts_and_notes() -> None:
+    assert parse_allocation("тітка 720 лампи, я 180 лампа") == [
+        TextPart("тітка", 72_000, "лампи"),
+        TextPart("я", 18_000, "лампа"),
+    ]
+
+
+def test_funds_with_currency_and_newlines() -> None:
+    assert parse_allocation("гальма 4000 грн\nтусовка 1500; тижневики 500") == [
+        TextPart("гальма", 400_000, None),
+        TextPart("тусовка", 150_000, None),
+        TextPart("тижневики", 50_000, None),
+    ]
+
+
+def test_name_with_digits_and_remainder() -> None:
+    assert parse_allocation("11-Б 300 зошити, особисті") == [
+        TextPart("11-Б", 30_000, "зошити"),
+        TextPart("особисті", None, None),
+    ]
+
+
+def test_amount_without_name_and_confirmation() -> None:
+    assert parse_allocation("720 лампи") == [TextPart("", 72_000, "лампи")]
+    assert parse_allocation("на мрію! 200") == [TextPart("на мрію", 20_000, None, True)]
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [("", "жодної"), (" , ", "жодної"), ("а, б", "лише одна"), ("я 0", "нульовою")],
+)
+def test_parse_errors(text: str, message: str) -> None:
+    with pytest.raises(ParseError, match=message):
+        parse_allocation(text)

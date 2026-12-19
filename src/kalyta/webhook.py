@@ -17,6 +17,7 @@ from __future__ import annotations
 import hmac
 import logging
 import sqlite3
+from collections.abc import Callable
 
 from aiohttp import web
 
@@ -30,12 +31,16 @@ MAX_BODY = 64 * 1024
 
 CONN_KEY = web.AppKey("conn", sqlite3.Connection)
 SECRET_KEY = web.AppKey("secret", str)
+ON_CHANGE_KEY = web.AppKey("on_change", Callable[[], None])
 
 
-def make_app(conn: sqlite3.Connection, secret: str) -> web.Application:
+def make_app(
+    conn: sqlite3.Connection, secret: str, on_change: Callable[[], None] | None = None
+) -> web.Application:
     app = web.Application(client_max_size=MAX_BODY)
     app[CONN_KEY] = conn
     app[SECRET_KEY] = secret
+    app[ON_CHANGE_KEY] = on_change or (lambda: None)
     app.router.add_get("/healthz", _health)
     app.router.add_get("/mono/{secret}", _verify)
     app.router.add_post("/mono/{secret}", _receive)
@@ -95,4 +100,5 @@ async def _receive(request: web.Request) -> web.Response:
         log.exception("webhook: database error, asking monobank to retry")
         raise web.HTTPInternalServerError() from None
     log.info("webhook: operation %s on account %d", result.value, row["id"])
+    request.app[ON_CHANGE_KEY]()
     return web.Response(text="ok")
