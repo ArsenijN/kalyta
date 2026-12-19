@@ -69,7 +69,10 @@ URL вебхука має вигляд `https://<хост>/mono/<секрет>`.
    //192.0.2.10/KalytaCold  /mnt/kalyta-cold  cifs  credentials=/etc/kalyta-cifs-credentials,uid=0,gid=0,file_mode=0600,dir_mode=0700,vers=3.0,_netdev,x-systemd.automount,nofail  0  0
    ```
    ```sh
-   sudo mkdir -p /mnt/kalyta-cold && sudo systemctl daemon-reload && ls /mnt/kalyta-cold
+   sudo mkdir -p /mnt/kalyta-cold && sudo systemctl daemon-reload
+   # daemon-reload only generates the automount unit; start it now (after a reboot it starts by itself)
+   sudo systemctl start "$(systemd-escape --path /mnt/kalyta-cold).automount"
+   sudo ls /mnt/kalyta-cold && findmnt /mnt/kalyta-cold   # має показати cifs
    ```
 4. У `/etc/kalyta.env`: `KALYTA_BACKUP_DIR=/mnt/kalyta-cold`. Перевірити вручну: `sudo systemctl start kalyta-backup && journalctl -u kalyta-backup -n 5`.
 
