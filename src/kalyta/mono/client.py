@@ -20,7 +20,7 @@ from typing import Any, Self
 import httpx
 
 from kalyta import __version__
-from kalyta.mono.models import ClientInfo, MonoAccount, MonoPayloadError, StatementItem
+from kalyta.mono.models import ClientInfo, MonoAccount, MonoJar, MonoPayloadError, StatementItem
 
 log = logging.getLogger(__name__)
 
@@ -106,10 +106,14 @@ class MonoClient:
             raise MonoError("unexpected client-info response shape")
         try:
             accounts = tuple(MonoAccount.from_json(a) for a in data["accounts"])
+            raw_jars = data.get("jars") or []
+            if not isinstance(raw_jars, list):
+                raise MonoPayloadError("field 'jars' must be a list")
+            jars = tuple(MonoJar.from_json(j) for j in raw_jars)
         except MonoPayloadError as exc:
-            raise MonoError(f"unexpected client-info account: {exc}") from exc
+            raise MonoError(f"unexpected client-info payload: {exc}") from exc
         webhook = data.get("webHookUrl")
-        return ClientInfo(accounts, webhook if isinstance(webhook, str) and webhook else None)
+        return ClientInfo(accounts, jars, webhook if isinstance(webhook, str) and webhook else None)
 
     async def set_webhook(self, url: str) -> None:
         """Register the webhook URL; monobank checks it with a GET that must return 200."""

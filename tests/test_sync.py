@@ -16,7 +16,7 @@ from kalyta.ledger import (
     set_allocations,
 )
 from kalyta.mono import StatementItem
-from kalyta.mono.models import MonoAccount
+from kalyta.mono.models import MonoAccount, MonoJar
 from kalyta.sync import (
     SyncError,
     UpsertResult,
@@ -24,7 +24,7 @@ from kalyta.sync import (
     link_accounts,
     upsert_statement_item,
 )
-from tests.mono_fakes import account, item, json_response, make_client
+from tests.mono_fakes import account, item, jar, json_response, make_client
 
 T0 = 1_900_000_000
 
@@ -150,3 +150,27 @@ def test_reconcile_imports_and_records_progress(conn: sqlite3.Connection, card: 
     assert len(calls) == 1
     row = conn.execute("SELECT reconciled_to FROM sync_state WHERE account_id = ?", (card,))
     assert row.fetchone()[0] == now
+
+
+def test_jars_are_linked_as_jar_accounts(conn: sqlite3.Connection, card: int) -> None:
+    j = MonoJar.from_json(jar())
+    first = link_accounts(conn, [j])
+    again = link_accounts(conn, [j])
+    assert first[0].created and not again[0].created
+    row = conn.execute(
+        "SELECT name, is_jar, kind FROM account WHERE id = ?", (first[0].local_id,)
+    ).fetchone()
+    assert tuple(row) == ("Банка «Відпустка»", 1, "bank")
+    assert conn.execute("SELECT is_jar FROM account WHERE id = ?", (card,)).fetchone()[0] == 0
+
+
+def test_jar_statement_imports_like_an_account(conn: sqlite3.Connection) -> None:
+    jar_id = link_accounts(conn, [MonoJar.from_json(jar())])[0].local_id
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert "/personal/statement/jar-synthetic-1/" in request.url.path
+        return json_response([item("jar-op-1", T0 + 5, 440, description="Поповнення")])
+
+    client, _ = make_client(handler)
+    stats = asyncio.run(import_history(conn, client, jar_id, T0, T0 + 60))
+    assert stats.counts[UpsertResult.INSERTED] == 1

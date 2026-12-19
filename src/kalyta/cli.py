@@ -86,11 +86,11 @@ async def cmd_accounts(settings: Settings, _: argparse.Namespace) -> int:
     try:
         async with MonoClient(settings.require_token()) as client:
             info = await client.client_info()
-        for acc in link_accounts(conn, info.accounts):
+        for acc in link_accounts(conn, (*info.accounts, *info.jars)):
             mark = "новий" if acc.created else "     "
             row = conn.execute("SELECT name FROM account WHERE id = ?", (acc.local_id,)).fetchone()
             currency = currency_alpha(acc.remote.currency_code)
-            print(f"{acc.local_id:>3}  {mark}  {row[0]:<28} {currency}")
+            print(f"{acc.local_id:>3}  {mark}  {row[0]:<34} {currency}")
     finally:
         conn.close()
     return 0

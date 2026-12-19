@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 
 from kalyta.db import transaction
-from kalyta.mono import MonoAccount, MonoClient, StatementItem
+from kalyta.mono import MonoAccount, MonoClient, MonoJar, StatementItem
 
 log = logging.getLogger(__name__)
 
@@ -47,7 +47,7 @@ class UpsertResult(StrEnum):
 @dataclass(frozen=True, slots=True)
 class LinkedAccount:
     local_id: int
-    remote: MonoAccount
+    remote: MonoAccount | MonoJar
     created: bool
 
 
@@ -82,24 +82,30 @@ def _item_values(item: StatementItem) -> tuple[object, ...]:
     )
 
 
-def link_accounts(conn: sqlite3.Connection, remote: Iterable[MonoAccount]) -> list[LinkedAccount]:
-    """Make sure every monobank account has a local row. Existing names are kept."""
+def link_accounts(
+    conn: sqlite3.Connection, remote: Iterable[MonoAccount | MonoJar]
+) -> list[LinkedAccount]:
+    """Make sure every monobank account and jar has a local row. Existing names are kept."""
     linked: list[LinkedAccount] = []
     with transaction(conn):
         for account in remote:
+            is_jar = isinstance(account, MonoJar)
             row = conn.execute(
-                "SELECT id, currency_code FROM account WHERE external_id = ?", (account.id,)
+                "SELECT id, currency_code, is_jar FROM account WHERE external_id = ?",
+                (account.id,),
             ).fetchone()
             if row is not None:
                 if row["currency_code"] != account.currency_code:
                     raise SyncError(f"account {row['id']} changed currency in monobank")
+                if bool(row["is_jar"]) != is_jar:
+                    raise SyncError(f"account {row['id']} changed between card and jar")
                 linked.append(LinkedAccount(row["id"], account, created=False))
                 continue
             name = _free_account_name(conn, account.display_name)
             cur = conn.execute(
-                "INSERT INTO account (kind, external_id, name, currency_code)"
-                " VALUES ('bank', ?, ?, ?)",
-                (account.id, name, account.currency_code),
+                "INSERT INTO account (kind, external_id, name, currency_code, is_jar)"
+                " VALUES ('bank', ?, ?, ?, ?)",
+                (account.id, name, account.currency_code, int(is_jar)),
             )
             assert cur.lastrowid is not None
             linked.append(LinkedAccount(cur.lastrowid, account, created=True))

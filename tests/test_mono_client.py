@@ -13,7 +13,7 @@ from kalyta.mono import (
     StatementItem,
 )
 from kalyta.mono.models import MonoAccount, MonoPayloadError
-from tests.mono_fakes import TOKEN, FakeClock, account, item, json_response, make_client
+from tests.mono_fakes import TOKEN, FakeClock, account, item, jar, json_response, make_client
 
 T0 = 1_900_000_000
 
@@ -159,3 +159,12 @@ def test_set_webhook_posts_url_and_accepts_empty_body() -> None:
     assert seen[0].method == "POST"
     assert seen[0].url.path == "/personal/webhook"
     assert json.loads(seen[0].content) == {"webHookUrl": "https://kalyta.example.com/mono/secret"}
+
+
+def test_client_info_includes_jars() -> None:
+    client, _ = make_client(
+        lambda r: json_response({"accounts": [account()], "jars": [jar(title=" Відпустка ")]})
+    )
+    info = asyncio.run(client.client_info())
+    assert [(j.id, j.title) for j in info.jars] == [("jar-synthetic-1", "Відпустка")]
+    assert info.jars[0].display_name == "Банка «Відпустка»"

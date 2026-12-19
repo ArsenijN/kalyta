@@ -83,3 +83,15 @@ def make_client(handler: Handler, clock: FakeClock | None = None) -> tuple[MonoC
 
 def json_response(data: Any, status: int = 200) -> httpx.Response:
     return httpx.Response(status, content=json.dumps(data).encode())
+
+
+def jar(jar_id: str = "jar-synthetic-1", title: str = "Відпустка") -> dict[str, Any]:
+    return {
+        "id": jar_id,
+        "sendId": "jar-send-synthetic",
+        "title": title,
+        "description": "",
+        "currencyCode": 980,
+        "balance": 50_000,
+        "goal": 1_000_000,
+    }

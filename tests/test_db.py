@@ -80,3 +80,23 @@ def test_nested_transaction_rolls_back_only_inner(conn: sqlite3.Connection) -> N
             raise RuntimeError("inner")
     names = [r[0] for r in conn.execute("SELECT name FROM category")]
     assert names == ["Транспорт"]
+
+
+def test_upgrade_keeps_existing_rows(db_path: Path) -> None:
+    conn = db.connect(db_path)
+    try:
+        bundled = db.bundled_migrations()
+        db.migrate(conn, bundled[:2])
+        conn.execute(
+            "INSERT INTO account (kind, external_id, name) VALUES ('bank', 'acc-1', 'Картка')"
+        )
+        conn.execute(
+            "INSERT INTO txn (account_id, source, external_id, time, amount)"
+            " VALUES (1, 'mono', 'op-1', 1, -100)"
+        )
+        assert db.migrate(conn) == bundled[-1].version
+        row = conn.execute("SELECT is_jar, fund_id FROM account").fetchone()
+        assert tuple(row) == (0, None)
+        assert conn.execute("SELECT count(*) FROM txn").fetchone()[0] == 1
+    finally:
+        conn.close()

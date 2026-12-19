@@ -8,7 +8,7 @@ from kalyta.mono.client import (
     MonoError,
     RateLimiter,
 )
-from kalyta.mono.models import ClientInfo, MonoAccount, StatementItem
+from kalyta.mono.models import ClientInfo, MonoAccount, MonoJar, StatementItem
 
 __all__ = [
     "MAX_STATEMENT_WINDOW",
@@ -18,6 +18,7 @@ __all__ = [
     "MonoAuthError",
     "MonoClient",
     "MonoError",
+    "MonoJar",
     "RateLimiter",
     "StatementItem",
 ]

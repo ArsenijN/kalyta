@@ -81,8 +81,30 @@ class MonoAccount:
 
 
 @dataclass(frozen=True, slots=True)
+class MonoJar:
+    """A savings jar ("банка"); its statement is fetched like an account's."""
+
+    id: str
+    title: str
+    currency_code: int
+
+    @classmethod
+    def from_json(cls, data: Mapping[str, Any]) -> MonoJar:
+        return cls(
+            id=_str(data, "id"),
+            title=_str(data, "title", "").strip(),
+            currency_code=_int(data, "currencyCode"),
+        )
+
+    @property
+    def display_name(self) -> str:
+        return f"Банка «{self.title or self.id[-4:]}»"
+
+
+@dataclass(frozen=True, slots=True)
 class ClientInfo:
     accounts: tuple[MonoAccount, ...]
+    jars: tuple[MonoJar, ...]
     webhook_url: str | None
 
 
