@@ -357,3 +357,46 @@ def test_emergency_button_asks_first(conn: sqlite3.Connection, w: dict[str, int]
 def test_no_owner_configured_answers_nobody(conn: sqlite3.Connection, w: dict[str, int]) -> None:
     bot = run_updates(conn, None, update(1, text="/start"))
     assert bot.calls == []
+
+
+def test_split_prompt_is_removed_and_origin_updated(
+    conn: sqlite3.Connection, w: dict[str, int]
+) -> None:
+    t = op(conn, w["card"], "c1", T0, -15_000, description="Переказ")
+    other = op(conn, w["card"], "c2", T0 + 1, -500, description="Інша")
+    logic.remember_message(conn, OWNER, 700, t)
+    bot = FakeBot()
+    ctx = BotContext(conn, OWNER)
+
+    async def go() -> None:
+        dp = build_dispatcher(ctx)
+        await dp.feed_update(bot, update(1, text="/todo"))  # queue shows `t` (oldest)
+        await dp.feed_update(bot, update(2, data=f"s:{t}", message_id=700))
+        (prompt_id,) = ctx.prompt_origin
+        await dp.feed_update(bot, update(3, text="особисті 20, особисті", reply_to=prompt_id))
+
+    asyncio.run(go())
+    names = [name for name, _ in bot.calls]
+    assert "DeleteMessage" in names
+    assert not ctx.prompt_origin
+    edits = [t for name, t in bot.calls if name == "EditMessageText"]
+    assert any("✓" in e and "Переказ" in e for e in edits)  # the original message
+    assert "Інша" in edits[-1]  # the open queue moved past the allocated one
+    assert allocation_status(conn, other).state is AllocationState.UNALLOCATED
+
+
+def test_failed_reply_keeps_the_prompt(conn: sqlite3.Connection, w: dict[str, int]) -> None:
+    t = op(conn, w["card"], "c1", T0, -15_000)
+    logic.remember_message(conn, OWNER, 700, t)
+    bot = FakeBot()
+    ctx = BotContext(conn, OWNER)
+
+    async def go() -> None:
+        dp = build_dispatcher(ctx)
+        await dp.feed_update(bot, update(1, data=f"s:{t}", message_id=700))
+        (prompt_id,) = ctx.prompt_origin
+        await dp.feed_update(bot, update(2, text="особисті 1", reply_to=prompt_id))
+
+    asyncio.run(go())
+    assert "DeleteMessage" not in [name for name, _ in bot.calls]
+    assert len(ctx.prompt_origin) == 1

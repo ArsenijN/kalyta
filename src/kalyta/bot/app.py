@@ -62,7 +62,7 @@ class BotContext:
     # /todo queue messages: message id -> transactions skipped with "later".
     # In memory only: after a restart an old queue message acts like a plain one.
     queues: dict[int, set[int]] = field(default_factory=dict)
-    # "split" prompt message id -> the queue message it was opened from
+    # "split" prompt message id -> the transaction message it was opened from
     prompt_origin: dict[int, int] = field(default_factory=dict)
 
 
@@ -99,15 +99,27 @@ async def send_txn(bot: Bot, ctx: BotContext, txn_id: int) -> None:
     logic.remember_message(ctx.conn, sent.chat.id, sent.message_id, txn_id)
 
 
-async def _refresh(bot: Bot, message: Message, ctx: BotContext, txn_id: int) -> None:
-    if message.message_id in ctx.queues:
-        await _show_next(bot, ctx, message.chat.id, message.message_id)
-        return
-    view = logic.load_txn(ctx.conn, txn_id)
-    if view is None:
-        return
-    with contextlib.suppress(TelegramBadRequest):  # "message is not modified"
-        await message.edit_text(logic.render(view), reply_markup=_markup_for(ctx.conn, view))
+async def _after_allocation(
+    bot: Bot, ctx: BotContext, chat_id: int, txn_id: int, origin: int | None
+) -> None:
+    """Bring every message that shows this transaction up to date.
+
+    ``origin`` is the transaction message the action came from: it loses its
+    buttons and shows the result. Open /todo queues move on, since the
+    transaction they show may be the one just allocated.
+    """
+    if origin is not None and origin not in ctx.queues:
+        view = logic.load_txn(ctx.conn, txn_id)
+        if view is not None:
+            with contextlib.suppress(TelegramBadRequest):  # "message is not modified" etc.
+                await bot.edit_message_text(
+                    text=logic.render(view),
+                    chat_id=chat_id,
+                    message_id=origin,
+                    reply_markup=_markup_for(ctx.conn, view),
+                )
+    for queue_id in list(ctx.queues):
+        await _show_next(bot, ctx, chat_id, queue_id)
 
 
 def _queue_text(ctx: BotContext, message_id: int) -> tuple[str, InlineKeyboardMarkup | None]:
@@ -198,7 +210,7 @@ def build_dispatcher(ctx: BotContext) -> Dispatcher:
             return
         await query.answer(f"✓ {fund.name}")
         if message is not None:
-            await _refresh(bot, message, ctx, txn_id)
+            await _after_allocation(bot, ctx, message.chat.id, txn_id, message.message_id)
 
     @owner.callback_query(F.data.startswith("x:"))
     async def on_cancel(query: CallbackQuery) -> None:
@@ -217,7 +229,7 @@ def build_dispatcher(ctx: BotContext) -> Dispatcher:
             reply_markup=ForceReply(input_field_placeholder="фонд або людина, сума, примітка"),
         )
         logic.remember_message(ctx.conn, prompt.chat.id, prompt.message_id, txn_id)
-        if isinstance(query.message, Message) and query.message.message_id in ctx.queues:
+        if isinstance(query.message, Message):
             ctx.prompt_origin[prompt.message_id] = query.message.message_id
         await query.answer()
 
@@ -250,9 +262,14 @@ def build_dispatcher(ctx: BotContext) -> Dispatcher:
         if view is not None:
             await message.reply(logic.render(view))
         replied = message.reply_to_message.message_id
-        queue_message = replied if replied in ctx.queues else ctx.prompt_origin.pop(replied, None)
-        if queue_message is not None and queue_message in ctx.queues:
-            await _show_next(bot, ctx, message.chat.id, queue_message)
+        origin: int | None = replied
+        if replied in ctx.prompt_origin:
+            # The prompt has done its job; removing it also ends the client's
+            # "reply to" mode, which would otherwise stick to it.
+            origin = ctx.prompt_origin.pop(replied)
+            with contextlib.suppress(TelegramBadRequest):
+                await bot.delete_message(message.chat.id, replied)
+        await _after_allocation(bot, ctx, message.chat.id, txn_id, origin)
 
     @owner.message(F.text)
     async def on_text(message: Message) -> None:
