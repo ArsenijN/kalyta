@@ -23,6 +23,17 @@ from aiohttp import web
 
 from kalyta import __version__, db
 from kalyta.config import ConfigError, Settings
+from kalyta.ledger import (
+    FUND_CURRENCY,
+    FundKind,
+    LedgerError,
+    create_fund,
+    ensure_self_person,
+    get_or_create_person,
+    personal_fund,
+    self_person,
+    set_account_fund,
+)
 from kalyta.mono import MonoClient, MonoError, StatementItem
 from kalyta.mono.models import currency_alpha
 from kalyta.sync import (
@@ -32,7 +43,10 @@ from kalyta.sync import (
     import_history,
     link_accounts,
     reconcile,
+    refresh_all_opening_balances,
+    snapshot_opening_balances,
 )
+from kalyta.transfers import process_own_transfers
 from kalyta.webhook import make_app
 
 log = logging.getLogger("kalyta")
@@ -86,7 +100,9 @@ async def cmd_accounts(settings: Settings, _: argparse.Namespace) -> int:
     try:
         async with MonoClient(settings.require_token()) as client:
             info = await client.client_info()
-        for acc in link_accounts(conn, (*info.accounts, *info.jars)):
+        linked = link_accounts(conn, (*info.accounts, *info.jars))
+        snapshot_opening_balances(conn, linked)
+        for acc in linked:
             mark = "новий" if acc.created else "     "
             row = conn.execute("SELECT name FROM account WHERE id = ?", (acc.local_id,)).fetchone()
             currency = currency_alpha(acc.remote.currency_code)
@@ -124,8 +140,16 @@ async def cmd_import(settings: Settings, args: argparse.Namespace) -> int:
     print(
         f"Готово: нових {c[UpsertResult.INSERTED]}, оновлених {c[UpsertResult.UPDATED]},"
         f" без змін {c[UpsertResult.UNCHANGED]}."
-        f" Пар переказів між своїми рахунками: {stats.linked}."
     )
+    print(
+        f"Переказів між своїми рахунками: знайдено {stats.linked},"
+        f" розподілено автоматично {stats.allocated}."
+    )
+    if stats.balance_gaps:
+        print(
+            f"Увага: ланцюжок балансів не сходиться в {stats.balance_gaps} місці(ях) —"
+            " схоже, якихось операцій бракує."
+        )
     return 0
 
 
@@ -189,6 +213,111 @@ def cmd_backup(settings: Settings, args: argparse.Namespace) -> int:
     return 0
 
 
+def _money(kop: int) -> str:
+    sign = "−" if kop < 0 else ""
+    whole, frac = divmod(abs(kop), 100)
+    return f"{sign}{whole:,}".replace(",", " ") + f",{frac:02d} ₴"
+
+
+def _report_gaps(gaps: dict[int, int]) -> None:
+    for account_id, count in gaps.items():
+        if count:
+            print(
+                f"Увага: рахунок {account_id} — ланцюжок балансів не сходиться"
+                f" в {count} місці(ях), схоже, бракує операцій."
+            )
+
+
+def cmd_setup(settings: Settings, args: argparse.Namespace) -> int:
+    """Owner, personal fund, and the personal fund as home of the UAH cards."""
+    conn = _open_db(settings)
+    try:
+        me = ensure_self_person(conn, args.me)
+        fund = personal_fund(conn)
+        cards = conn.execute(
+            "SELECT id, name FROM account WHERE kind = 'bank' AND is_jar = 0"
+            " AND currency_code = ? AND fund_id IS NULL",
+            (FUND_CURRENCY,),
+        ).fetchall()
+        for card in cards:
+            set_account_fund(conn, card["id"], fund)
+            print(f"Рахунок {card['id']} ({card['name']}) → фонд «Особисті»")
+        _, allocated = process_own_transfers(conn)
+        _report_gaps(refresh_all_opening_balances(conn))
+        name = conn.execute("SELECT name FROM person WHERE id = ?", (me,)).fetchone()[0]
+        print(f"Власник: {name}. Розподілено переказів між своїми рахунками: {allocated}.")
+    finally:
+        conn.close()
+    return 0
+
+
+def cmd_jar(settings: Settings, args: argparse.Namespace) -> int:
+    conn = _open_db(settings)
+    try:
+        row = conn.execute(
+            "SELECT id, name, is_jar, fund_id FROM account WHERE id = ?", (args.account,)
+        ).fetchone()
+        if row is None or not row["is_jar"]:
+            raise SystemExit(f"рахунок {args.account} не є банкою (див. accounts)")
+        if row["fund_id"] is not None and not args.force:
+            raise SystemExit("банка вже прив'язана до фонду; --force, щоб змінити")
+        if self_person(conn) is None:
+            raise SystemExit("спершу: kalyta setup --me <ім'я>")
+
+        kind = FundKind(args.kind)
+        if kind is FundKind.PERSONAL:
+            fund = personal_fund(conn)
+        else:
+            title = row["name"].removeprefix("Банка «").removesuffix("»")
+            name = args.name or title
+            if kind is FundKind.EXTERNAL:
+                if not args.owner:
+                    raise SystemExit("для чужих грошей вкажіть --owner (чиї це гроші)")
+                owner = get_or_create_person(conn, args.owner)
+            else:
+                owner = self_person(conn)
+                assert owner is not None
+            fund = create_fund(conn, name, owner, kind, emergency=args.emergency)
+        set_account_fund(conn, row["id"], fund)
+        _, allocated = process_own_transfers(conn)
+        _report_gaps(refresh_all_opening_balances(conn))
+        fund_name = conn.execute("SELECT name FROM fund WHERE id = ?", (fund,)).fetchone()[0]
+        print(f"{row['name']} → фонд «{fund_name}» ({kind.value})")
+        print(f"Розподілено переказів між своїми рахунками: {allocated}.")
+    finally:
+        conn.close()
+    return 0
+
+
+def cmd_funds(settings: Settings, _: argparse.Namespace) -> int:
+    conn = _open_db(settings)
+    try:
+        rows = conn.execute(
+            "SELECT f.id, f.name, f.kind, f.is_emergency, p.name AS owner, b.balance"
+            " FROM fund f JOIN person p ON p.id = f.owner_id"
+            " JOIN fund_balance b ON b.fund_id = f.id"
+            " WHERE f.status = 'open' ORDER BY f.kind, f.name"
+        ).fetchall()
+        for r in rows:
+            flag = " (крайній випадок)" if r["is_emergency"] else ""
+            print(f"{r['id']:>3}  {r['name']:<24} {_money(r['balance']):>16}  {r['kind']}{flag}")
+        counts = dict(
+            conn.execute(
+                "SELECT s.status, count(*) FROM txn_allocation_status s"
+                " JOIN txn t ON t.id = s.txn_id JOIN account a ON a.id = t.account_id"
+                " WHERE a.currency_code = ? GROUP BY s.status",
+                (FUND_CURRENCY,),
+            ).fetchall()
+        )
+        print(
+            f"Операцій без розподілу: {counts.get('unallocated', 0)},"
+            f" розподіл не сходиться: {counts.get('unbalanced', 0)}"
+        )
+    finally:
+        conn.close()
+    return 0
+
+
 async def cmd_serve(settings: Settings, _: argparse.Namespace) -> int:
     secret = settings.require_webhook_secret()
     conn = _open_db(settings)
@@ -242,6 +371,21 @@ def build_parser() -> argparse.ArgumentParser:
     backup.add_argument("dest", help="шлях до нового файлу знімка")
     backup.set_defaults(func=cmd_backup)
 
+    setup = sub.add_parser("setup", help="власник і фонд «Особисті» для гривневих карток")
+    setup.add_argument("--me", required=True, help="ваше ім'я (як показувати в боті)")
+    setup.set_defaults(func=cmd_setup)
+
+    jar = sub.add_parser("jar", help="прив'язати банку до фонду")
+    jar.add_argument("account", type=int, help="локальний id банки (див. accounts)")
+    jar.add_argument("--kind", required=True, choices=[k.value for k in FundKind])
+    jar.add_argument("--name", help="назва фонду (типово — назва банки)")
+    jar.add_argument("--owner", help="для --kind external: чиї це гроші")
+    jar.add_argument("--emergency", action="store_true", help="лише на крайній випадок")
+    jar.add_argument("--force", action="store_true", help="змінити наявну прив'язку")
+    jar.set_defaults(func=cmd_jar)
+
+    sub.add_parser("funds", help="баланси фондів").set_defaults(func=cmd_funds)
+
     sub.add_parser("serve", help="сервіс: приймач вебхука monobank").set_defaults(func=cmd_serve)
     return parser
 
@@ -257,7 +401,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if asyncio.iscoroutine(result):
             result = asyncio.run(result)
         return int(result)
-    except (MonoError, SyncError, ConfigError) as exc:
+    except (MonoError, SyncError, ConfigError, LedgerError) as exc:
         print(f"Помилка: {exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:

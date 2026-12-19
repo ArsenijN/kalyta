@@ -56,6 +56,13 @@ class MonoAccount:
     type: str
     masked_pans: tuple[str, ...]
     iban: str | None
+    balance: int = 0
+    credit_limit: int = 0
+
+    @property
+    def own_balance(self) -> int:
+        """Own money on the account: monobank's balance includes the credit limit."""
+        return self.balance - self.credit_limit
 
     @classmethod
     def from_json(cls, data: Mapping[str, Any]) -> MonoAccount:
@@ -68,6 +75,8 @@ class MonoAccount:
             type=_str(data, "type", ""),
             masked_pans=tuple(pans),
             iban=_opt_str(data, "iban"),
+            balance=_int(data, "balance", 0),
+            credit_limit=_int(data, "creditLimit", 0),
         )
 
     @property
@@ -87,6 +96,11 @@ class MonoJar:
     id: str
     title: str
     currency_code: int
+    balance: int = 0
+
+    @property
+    def own_balance(self) -> int:
+        return self.balance
 
     @classmethod
     def from_json(cls, data: Mapping[str, Any]) -> MonoJar:
@@ -94,6 +108,7 @@ class MonoJar:
             id=_str(data, "id"),
             title=_str(data, "title", "").strip(),
             currency_code=_int(data, "currencyCode"),
+            balance=_int(data, "balance", 0),
         )
 
     @property

@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+import time
+from collections import Counter
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from enum import StrEnum
 
 from kalyta.db import transaction
 from kalyta.mono import MonoAccount, MonoClient, MonoJar, StatementItem
-from kalyta.transfers import link_own_transfers
+from kalyta.transfers import process_own_transfers
 
 log = logging.getLogger(__name__)
 
@@ -56,6 +58,8 @@ class LinkedAccount:
 class ImportStats:
     requests: int = 0
     linked: int = 0
+    allocated: int = 0
+    balance_gaps: int = 0
     counts: dict[UpsertResult, int] = field(default_factory=lambda: dict.fromkeys(UpsertResult, 0))
 
     def add(self, result: UpsertResult) -> None:
@@ -179,7 +183,14 @@ async def import_history(
                 stats.add(upsert_statement_item(conn, account_id, item))
         if on_page is not None:
             on_page(page, stats)
-    stats.linked = link_own_transfers(conn)
+    stats.linked, stats.allocated = process_own_transfers(conn)
+    stats.balance_gaps = refresh_opening_balance(conn, account_id)
+    if stats.balance_gaps:
+        log.warning(
+            "account %d: balance chain broken in %d place(s) - operations may be missing",
+            account_id,
+            stats.balance_gaps,
+        )
     return stats
 
 
@@ -232,3 +243,83 @@ async def reconcile(
             stats.counts[UpsertResult.UPDATED],
         )
     return results
+
+
+def refresh_opening_balance(conn: sqlite3.Connection, account_id: int) -> int:
+    """Derive the account's opening balance from the imported operations.
+
+    Every monobank operation carries the balance after it. Operations booked in
+    the same second come in no reliable order, so each such group is treated as
+    a whole: after the group the balance is ``opening + running sum``, and one
+    of the group's operations (the last one) reports exactly that.
+
+    The opening balance is the value most groups agree on. Returns how many
+    groups disagree with it, i.e. places where operations seem to be missing.
+    """
+    rows = conn.execute(
+        "SELECT time, amount, balance FROM txn"
+        " WHERE account_id = ? AND source = 'mono' AND balance IS NOT NULL ORDER BY time",
+        (account_id,),
+    ).fetchall()
+    if not rows:
+        return 0
+
+    groups: list[list[sqlite3.Row]] = []
+    for row in rows:
+        if groups and groups[-1][0]["time"] == row["time"]:
+            groups[-1].append(row)
+        else:
+            groups.append([row])
+
+    votes: Counter[int] = Counter()
+    candidates: list[set[int]] = []
+    running = 0
+    for group in groups:
+        running += sum(int(r["amount"]) for r in group)
+        options = {int(r["balance"]) - running for r in group}
+        candidates.append(options)
+        votes.update(options)
+    opening, _ = votes.most_common(1)[0]
+    gaps = sum(1 for options in candidates if opening not in options)
+
+    with transaction(conn):
+        conn.execute(
+            "INSERT INTO opening_balance (account_id, at, amount, source)"
+            " VALUES (?, ?, ?, 'statement')"
+            " ON CONFLICT (account_id) DO UPDATE SET at = excluded.at, amount = excluded.amount,"
+            " source = 'statement', updated_at = unixepoch()",
+            (account_id, int(rows[0]["time"]) - 1, opening),
+        )
+    return gaps
+
+
+def snapshot_opening_balances(
+    conn: sqlite3.Connection, linked: Iterable[LinkedAccount], *, now: int | None = None
+) -> None:
+    """Record the current balance of accounts that have no imported operations yet.
+
+    Once operations arrive, :func:`refresh_opening_balance` replaces the snapshot.
+    """
+    at = int(time.time()) if now is None else now
+    with transaction(conn):
+        for link in linked:
+            has_ops = conn.execute(
+                "SELECT 1 FROM txn WHERE account_id = ? AND source = 'mono' LIMIT 1",
+                (link.local_id,),
+            ).fetchone()
+            if has_ops:
+                continue
+            conn.execute(
+                "INSERT INTO opening_balance (account_id, at, amount, source)"
+                " VALUES (?, ?, ?, 'client_info')"
+                " ON CONFLICT (account_id) DO UPDATE SET at = excluded.at,"
+                " amount = excluded.amount, source = 'client_info', updated_at = unixepoch()"
+                " WHERE opening_balance.source = 'client_info'",
+                (link.local_id, at, link.remote.own_balance),
+            )
+
+
+def refresh_all_opening_balances(conn: sqlite3.Connection) -> dict[int, int]:
+    """Recompute opening balances of every account with operations (local, no API calls)."""
+    ids = [r[0] for r in conn.execute("SELECT DISTINCT account_id FROM txn WHERE source = 'mono'")]
+    return {account_id: refresh_opening_balance(conn, account_id) for account_id in ids}

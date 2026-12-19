@@ -98,7 +98,14 @@ def create_account(
     return _rowid(cur)
 
 
-def create_fund(conn: sqlite3.Connection, name: str, owner_id: int, kind: FundKind) -> int:
+def create_fund(
+    conn: sqlite3.Connection,
+    name: str,
+    owner_id: int,
+    kind: FundKind,
+    *,
+    emergency: bool = False,
+) -> int:
     cleaned = _require_name(name, "fund name")
     with transaction(conn):
         clash = conn.execute(
@@ -107,8 +114,8 @@ def create_fund(conn: sqlite3.Connection, name: str, owner_id: int, kind: FundKi
         if clash:
             raise LedgerError(f"an open fund named {cleaned!r} already exists")
         cur = conn.execute(
-            "INSERT INTO fund (name, owner_id, kind) VALUES (?, ?, ?)",
-            (cleaned, owner_id, FundKind(kind).value),
+            "INSERT INTO fund (name, owner_id, kind, is_emergency) VALUES (?, ?, ?, ?)",
+            (cleaned, owner_id, FundKind(kind).value, int(emergency)),
         )
         return _rowid(cur)
 
@@ -278,3 +285,54 @@ def _rowid(cur: sqlite3.Cursor) -> int:
     if cur.lastrowid is None:  # pragma: no cover - rowid tables always set it
         raise RuntimeError("INSERT did not produce a row id")
     return cur.lastrowid
+
+
+PERSONAL_FUND_NAME = "Особисті"
+
+
+def self_person(conn: sqlite3.Connection) -> int | None:
+    row = conn.execute("SELECT id FROM person WHERE is_self = 1").fetchone()
+    return None if row is None else int(row["id"])
+
+
+def ensure_self_person(conn: sqlite3.Connection, name: str) -> int:
+    existing = self_person(conn)
+    return existing if existing is not None else create_person(conn, name, is_self=True)
+
+
+def get_or_create_person(conn: sqlite3.Connection, name: str) -> int:
+    cleaned = _require_name(name, "person name")
+    row = conn.execute("SELECT id FROM person WHERE name = ?", (cleaned,)).fetchone()
+    return int(row["id"]) if row is not None else create_person(conn, cleaned)
+
+
+def personal_fund(conn: sqlite3.Connection) -> int:
+    """The owner's open personal fund, created on first use."""
+    me = self_person(conn)
+    if me is None:
+        raise LedgerError("the owner is not set up yet (run `setup`)")
+    with transaction(conn):
+        row = conn.execute(
+            "SELECT id FROM fund WHERE owner_id = ? AND kind = 'personal' AND status = 'open'"
+            " ORDER BY id LIMIT 1",
+            (me,),
+        ).fetchone()
+        if row is not None:
+            return int(row["id"])
+        return create_fund(conn, PERSONAL_FUND_NAME, me, FundKind.PERSONAL)
+
+
+def set_account_fund(conn: sqlite3.Connection, account_id: int, fund_id: int) -> None:
+    """Make ``fund_id`` the home fund of an account (opening balance, jar deposits)."""
+    with transaction(conn):
+        row = conn.execute(
+            "SELECT currency_code FROM account WHERE id = ?", (account_id,)
+        ).fetchone()
+        if row is None:
+            raise LedgerError(f"account {account_id} does not exist")
+        if row["currency_code"] != FUND_CURRENCY:
+            raise LedgerError(
+                f"account {account_id} is in {row['currency_code']}; funds are in {FUND_CURRENCY}"
+            )
+        _require_open_fund(conn, fund_id)
+        conn.execute("UPDATE account SET fund_id = ? WHERE id = ?", (fund_id, account_id))
