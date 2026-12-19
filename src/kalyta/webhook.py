@@ -22,6 +22,7 @@ from aiohttp import web
 
 from kalyta.mono.models import MonoPayloadError, StatementItem
 from kalyta.sync import upsert_statement_item
+from kalyta.transfers import link_own_transfers
 
 log = logging.getLogger(__name__)
 
@@ -87,6 +88,8 @@ async def _receive(request: web.Request) -> web.Response:
             log.warning("webhook: operation for an unlinked account, ignored (run `accounts`)")
             return web.Response(text="ignored")
         result = upsert_statement_item(conn, row["id"], item)
+        # The other half of a card <-> jar transfer may already be here.
+        link_own_transfers(conn)
     except sqlite3.Error:
         log.exception("webhook: database error, asking monobank to retry")
         raise web.HTTPInternalServerError() from None

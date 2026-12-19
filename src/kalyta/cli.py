@@ -124,6 +124,7 @@ async def cmd_import(settings: Settings, args: argparse.Namespace) -> int:
     print(
         f"Готово: нових {c[UpsertResult.INSERTED]}, оновлених {c[UpsertResult.UPDATED]},"
         f" без змін {c[UpsertResult.UNCHANGED]}."
+        f" Пар переказів між своїми рахунками: {stats.linked}."
     )
     return 0
 

@@ -9,10 +9,10 @@ from typing import Any
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
-from kalyta.mono.models import MonoAccount
+from kalyta.mono.models import MonoAccount, MonoJar
 from kalyta.sync import link_accounts
 from kalyta.webhook import make_app
-from tests.mono_fakes import account, item
+from tests.mono_fakes import account, item, jar
 
 SECRET = "w" * 40
 T0 = 1_900_000_000
@@ -121,3 +121,18 @@ def test_oversized_body_is_rejected(conn: sqlite3.Connection, card: int) -> None
         assert resp.status == 413
 
     run(conn, scenario)
+
+
+def test_webhook_links_card_and_jar_halves(conn: sqlite3.Connection, card: int) -> None:
+    link_accounts(conn, [MonoJar.from_json(jar())])
+
+    async def scenario(client: TestClient) -> None:
+        card_half = event()
+        card_half["data"]["statementItem"] = item("op-c", T0, -440)
+        jar_half = event("jar-synthetic-1")
+        jar_half["data"]["statementItem"] = item("op-j", T0 + 3, 440)
+        for body in (card_half, jar_half):
+            assert (await client.post(f"/mono/{SECRET}", json=body)).status == 200
+
+    run(conn, scenario)
+    assert conn.execute("SELECT count(*) FROM txn_link").fetchone()[0] == 1

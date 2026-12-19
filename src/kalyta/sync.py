@@ -10,6 +10,7 @@ from enum import StrEnum
 
 from kalyta.db import transaction
 from kalyta.mono import MonoAccount, MonoClient, MonoJar, StatementItem
+from kalyta.transfers import link_own_transfers
 
 log = logging.getLogger(__name__)
 
@@ -54,6 +55,7 @@ class LinkedAccount:
 @dataclass(slots=True)
 class ImportStats:
     requests: int = 0
+    linked: int = 0
     counts: dict[UpsertResult, int] = field(default_factory=lambda: dict.fromkeys(UpsertResult, 0))
 
     def add(self, result: UpsertResult) -> None:
@@ -177,6 +179,7 @@ async def import_history(
                 stats.add(upsert_statement_item(conn, account_id, item))
         if on_page is not None:
             on_page(page, stats)
+    stats.linked = link_own_transfers(conn)
     return stats
 
 
