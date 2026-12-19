@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import html
 import itertools
 import logging
 import sqlite3
 import time
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass, field
 
 from aiogram import Bot, Dispatcher, F, Router
@@ -25,7 +27,7 @@ from aiogram.exceptions import (
     TelegramServerError,
     TelegramUnauthorizedError,
 )
-from aiogram.filters import Command, CommandStart
+from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import (
     CallbackQuery,
     ForceReply,
@@ -34,23 +36,32 @@ from aiogram.types import (
     Message,
 )
 
+from kalyta import settlements
 from kalyta.bot import logic
 from kalyta.bot.parse import ParseError, parse_allocation
-from kalyta.ledger import AllocationState, LedgerError
+from kalyta.ledger import AllocationState, LedgerError, get_or_create_person
 
 log = logging.getLogger(__name__)
 
 NOTIFY_INTERVAL = 30.0
 MAX_FUND_BUTTONS = 8
+MAX_PENDING = 20
 
 HELP = (
     "Я пишу про кожну нову операцію. Розподілити її можна кнопкою (уся сума в один фонд)"
     " або відповіддю на повідомлення:\n"
-    "<code>тітка 720 лампи, я 180</code>\n"
     "<code>гальма 4000, тусовка 1500, тижневики</code> — частина без суми забирає залишок\n"
     "Фонд «на крайній випадок» — з «!» після назви: <code>мрію! 200</code>\n\n"
+    "<b>Розрахунки з людьми.</b> Ім'я людини замість фонду — це її розрахунок:"
+    " гроші від неї, покупки для неї й повернення їй.\n"
+    "<code>мама 170 продукти, я 40</code> — 170 з маминих грошей, 40 мої\n"
+    "Подарунок чи покупка для когось без боргу — з особистих:"
+    " <code>особисті 300 подарунок тітці</code>\n\n"
     "/todo — що ще не розподілено (по одній, у тому самому повідомленні)\n"
-    "/funds — баланси фондів"
+    "/funds — баланси фондів\n"
+    "/debts — хто кому винен\n"
+    "/owe Ім'я сума [за що] — я винен без руху грошей (річ у розстрочку, старий борг)\n"
+    "/owed Ім'я сума [за що] — мені винні без руху грошей"
 )
 
 
@@ -64,6 +75,15 @@ class BotContext:
     queues: dict[int, set[int]] = field(default_factory=dict)
     # "split" prompt message id -> the transaction message it was opened from
     prompt_origin: dict[int, int] = field(default_factory=dict)
+    # "add this person?" offers: key -> name and the action to repeat once added
+    pending: dict[int, PendingName] = field(default_factory=dict)
+    pending_ids: Iterator[int] = field(default_factory=itertools.count)
+
+
+@dataclass(frozen=True, slots=True)
+class PendingName:
+    name: str
+    retry: Callable[[], Awaitable[None]]
 
 
 def keyboard(conn: sqlite3.Connection, txn_id: int) -> InlineKeyboardMarkup:
@@ -75,6 +95,17 @@ def keyboard(conn: sqlite3.Connection, txn_id: int) -> InlineKeyboardMarkup:
         for f in funds
     ]
     rows = [buttons[i : i + 2] for i in range(0, len(buttons), 2)]
+    suggested = settlements.suggested_settlement(conn, txn_id)
+    if suggested is not None:
+        rows.insert(
+            0,
+            [
+                InlineKeyboardButton(
+                    text=f"👤 {suggested.person}",
+                    callback_data=f"a:{txn_id}:{suggested.fund_id}",
+                )
+            ],
+        )
     rows.append(
         [
             InlineKeyboardButton(text="✂️ Розбити", callback_data=f"s:{txn_id}"),
@@ -148,6 +179,12 @@ async def _show_next(bot: Bot, ctx: BotContext, chat_id: int, message_id: int) -
         )
 
 
+def _person_name(typed: str) -> str:
+    """How a typed name is stored: "мама" -> "Мама"."""
+    cleaned = " ".join(typed.split())
+    return cleaned[:1].upper() + cleaned[1:]
+
+
 def _txn_in(markup: InlineKeyboardMarkup) -> int:
     """The transaction a keyboard belongs to (every button carries it)."""
     data = markup.inline_keyboard[-1][0].callback_data or ""
@@ -184,7 +221,7 @@ def build_dispatcher(ctx: BotContext) -> Dispatcher:
     async def on_fund(query: CallbackQuery, bot: Bot) -> None:
         kind, txn_raw, fund_raw = (query.data or "").split(":")
         txn_id, fund_id = int(txn_raw), int(fund_raw)
-        fund = next((f for f in logic.fund_choices(ctx.conn) if f.id == fund_id), None)
+        fund = logic.open_fund(ctx.conn, fund_id)
         if fund is None:
             await query.answer("Фонд уже закритий", show_alert=True)
             return
@@ -244,24 +281,40 @@ def build_dispatcher(ctx: BotContext) -> Dispatcher:
             return
         await query.answer("Лишилось у /todo")
 
-    @owner.message(F.reply_to_message & F.text)
-    async def on_reply(message: Message, bot: Bot) -> None:
-        assert message.reply_to_message is not None and message.text is not None
-        txn_id = logic.txn_for_message(
-            ctx.conn, message.chat.id, message.reply_to_message.message_id
+    async def offer_new_person(
+        message: Message, exc: logic.UnknownNameError, retry: Callable[[], Awaitable[None]]
+    ) -> None:
+        key = next(ctx.pending_ids)
+        name = _person_name(exc.name)
+        ctx.pending[key] = PendingName(name, retry)
+        while len(ctx.pending) > MAX_PENDING:  # unanswered offers: keep the newest
+            del ctx.pending[next(iter(ctx.pending))]
+        markup = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text=f"➕ Нова людина «{name}»", callback_data=f"p:{key}")]
+            ]
         )
-        if txn_id is None:
-            await message.answer("Не знаю, до якої операції ця відповідь. Спробуйте /todo.")
-            return
+        await message.reply(
+            f"⚠️ {html.escape(str(exc))}\nЯкщо це людина, з якою ведеться розрахунок, — додайте її.",
+            reply_markup=markup,
+        )
+
+    async def allocate_reply(
+        bot: Bot, message: Message, txn_id: int, text: str, replied: int
+    ) -> None:
         try:
-            logic.allocate_text(ctx.conn, txn_id, parse_allocation(message.text))
+            logic.allocate_text(ctx.conn, txn_id, parse_allocation(text))
+        except logic.UnknownNameError as exc:
+            await offer_new_person(
+                message, exc, lambda: allocate_reply(bot, message, txn_id, text, replied)
+            )
+            return
         except (ParseError, LedgerError) as exc:
-            await message.reply(f"⚠️ {exc}")
+            await message.reply(f"⚠️ {html.escape(str(exc))}")
             return
         view = logic.load_txn(ctx.conn, txn_id)
         if view is not None:
             await message.reply(logic.render(view))
-        replied = message.reply_to_message.message_id
         origin: int | None = replied
         if replied in ctx.prompt_origin:
             # The prompt has done its job; removing it also ends the client's
@@ -270,6 +323,65 @@ def build_dispatcher(ctx: BotContext) -> Dispatcher:
             with contextlib.suppress(TelegramBadRequest):
                 await bot.delete_message(message.chat.id, replied)
         await _after_allocation(bot, ctx, message.chat.id, txn_id, origin)
+
+    @owner.message(F.reply_to_message & F.text)
+    async def on_reply(message: Message, bot: Bot) -> None:
+        assert message.reply_to_message is not None and message.text is not None
+        replied = message.reply_to_message.message_id
+        txn_id = logic.txn_for_message(ctx.conn, message.chat.id, replied)
+        if txn_id is None:
+            await message.answer("Не знаю, до якої операції ця відповідь. Спробуйте /todo.")
+            return
+        await allocate_reply(bot, message, txn_id, message.text, replied)
+
+    @owner.callback_query(F.data.startswith("p:"))
+    async def on_new_person(query: CallbackQuery) -> None:
+        pending = ctx.pending.pop(int((query.data or "").split(":")[1]), None)
+        if pending is None:
+            await query.answer("Це вже неактуально — напишіть ще раз", show_alert=True)
+            return
+        get_or_create_person(ctx.conn, pending.name)
+        await query.answer(f"✓ {pending.name}")
+        if isinstance(query.message, Message):
+            with contextlib.suppress(TelegramBadRequest):
+                await query.message.edit_text(f"➕ Додано: {html.escape(pending.name)}")
+        await pending.retry()
+
+    @owner.message(Command("debts"))
+    async def on_debts(message: Message) -> None:
+        await message.answer(logic.debts_report(ctx.conn))
+
+    @owner.message(Command("owe", "owed"))
+    async def on_debt(message: Message, command: CommandObject) -> None:
+        i_owe = command.command == "owe"
+        args = command.args or ""
+
+        async def run() -> None:
+            try:
+                parts = parse_allocation(args)
+                if len(parts) != 1 or not parts[0].name or parts[0].amount is None:
+                    raise ParseError(f"Формат: /{command.command} Ім'я сума [за що]")
+                part = parts[0]
+                person = logic.find_person(ctx.conn, part.name)
+                settlements.record_debt(
+                    ctx.conn,
+                    person,
+                    part.amount,
+                    i_owe=i_owe,
+                    time=int(time.time()),
+                    note=part.note,
+                )
+            except logic.UnknownNameError as exc:
+                await offer_new_person(message, exc, run)
+                return
+            except (ParseError, LedgerError) as exc:
+                await message.reply(f"⚠️ {html.escape(str(exc))}")
+                return
+            fund = settlements.settlement_fund(ctx.conn, person)
+            (state,) = settlements.settlements(ctx.conn, fund_ids={fund})
+            await message.reply("Записав.\n" + logic.settlement_line(state))
+
+        await run()
 
     @owner.message(F.text)
     async def on_text(message: Message) -> None:

@@ -22,3 +22,9 @@ def conn(db_path: Path) -> Iterator[sqlite3.Connection]:
         yield connection
     finally:
         connection.close()
+
+
+# Bot fixtures live with their helpers; re-exported so any test module can use them.
+from tests.bot_helpers import w  # noqa: E402
+
+__all__ = ["w"]

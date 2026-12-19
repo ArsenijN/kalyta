@@ -25,13 +25,19 @@ from kalyta.ledger import (
     set_allocations,
 )
 from kalyta.money import format_money
+from kalyta.settlements import (
+    TRANSFER_MCC,
+    Settlement,
+    learn_counterparty,
+    settlement_fund,
+    settlements,
+)
 
 LOCAL_TZ = ZoneInfo("Europe/Kyiv")
 
 # Transfers (MCC 4829) wait this long before being announced, so the jar half of
 # a card <-> jar transfer can arrive and the pair is recognised as internal.
 TRANSFER_SETTLE_DELAY = 150
-TRANSFER_MCC = 4829
 
 _SELF_ALIASES = {"я", "мені", "собі", "мене", "мій", "моє"}
 
@@ -58,6 +64,15 @@ class TxnView:
     allocated: int
     partner_account: str | None  # other side of an own transfer
     allocations: tuple[str, ...]
+    settlements: tuple[Settlement, ...] = ()
+
+
+class UnknownNameError(ParseError):
+    """No fund or person by that name; the owner may want to add the person."""
+
+    def __init__(self, name: str, message: str) -> None:
+        super().__init__(message)
+        self.name = name
 
 
 # --- what to announce --------------------------------------------------------
@@ -137,13 +152,23 @@ def load_txn(conn: sqlite3.Connection, txn_id: int) -> TxnView | None:
     allocations = tuple(
         _describe_allocation(r)
         for r in conn.execute(
-            "SELECT al.amount, f.name AS fund, p.name AS person, al.note"
+            "SELECT al.amount, f.name AS fund, f.is_settlement, o.name AS owner,"
+            " p.name AS person, al.note"
             " FROM allocation al JOIN fund f ON f.id = al.fund_id"
+            " JOIN person o ON o.id = f.owner_id"
             " LEFT JOIN person p ON p.id = al.beneficiary_id"
             " WHERE al.txn_id = ? ORDER BY al.id",
             (txn_id,),
         )
     )
+    settlement_funds = {
+        int(r[0])
+        for r in conn.execute(
+            "SELECT DISTINCT al.fund_id FROM allocation al JOIN fund f ON f.id = al.fund_id"
+            " WHERE al.txn_id = ? AND f.is_settlement = 1",
+            (txn_id,),
+        )
+    }
     return TxnView(
         id=row["id"],
         account_name=row["account_name"],
@@ -157,13 +182,28 @@ def load_txn(conn: sqlite3.Connection, txn_id: int) -> TxnView | None:
         allocated=status.allocated,
         partner_account=row["partner_account"],
         allocations=allocations,
+        settlements=tuple(settlements(conn, fund_ids=settlement_funds)) if settlement_funds else (),
     )
 
 
 def _describe_allocation(r: sqlite3.Row) -> str:
-    extra = ", ".join(x for x in (r["person"], r["note"]) if x)
+    if r["is_settlement"]:
+        label, extra = "👤 " + html.escape(r["owner"]), r["note"]
+    else:
+        label = html.escape(r["fund"])
+        extra = ", ".join(x for x in (r["person"], r["note"]) if x)
     tail = f" ({html.escape(extra)})" if extra else ""
-    return f"{html.escape(r['fund'])} {format_money(abs(r['amount']))}{tail}"
+    return f"{label} {format_money(abs(r['amount']))}{tail}"
+
+
+def settlement_line(s: Settlement) -> str:
+    """ "Мама: ви винні 30,00 ₴" (gender-neutral on purpose)."""
+    name = html.escape(s.person)
+    if s.balance > 0:
+        return f"👤 {name}: ви винні <b>{format_money(s.balance)}</b>"
+    if s.balance < 0:
+        return f"👤 {name}: винні вам <b>{format_money(-s.balance)}</b>"
+    return f"👤 {name}: розрахувалися ✓"
 
 
 def render(view: TxnView) -> str:
@@ -184,6 +224,7 @@ def render(view: TxnView) -> str:
         lines.append(f"💬 {html.escape(view.comment)}")
     if view.status is AllocationState.BALANCED:
         lines.append("✓ " + "; ".join(view.allocations))
+        lines.extend(settlement_line(s) for s in view.settlements)
     elif view.status is AllocationState.UNBALANCED:
         lines.append(
             f"⚠️ Сума змінилась: розподілено {format_money(abs(view.allocated))}"
@@ -193,7 +234,7 @@ def render(view: TxnView) -> str:
 
 
 def fund_choices(conn: sqlite3.Connection) -> list[FundChoice]:
-    """Open UAH funds in the order the keyboard shows them."""
+    """Open funds in the order the keyboard shows them; settlements are reached by name."""
     order = {
         FundKind.PERSONAL: 0,
         FundKind.ALLOWANCE: 1,
@@ -202,7 +243,7 @@ def fund_choices(conn: sqlite3.Connection) -> list[FundChoice]:
         FundKind.EXTERNAL: 4,
     }
     rows = conn.execute(
-        "SELECT id, name, kind, is_emergency FROM fund WHERE status = 'open'"
+        "SELECT id, name, kind, is_emergency FROM fund WHERE status = 'open' AND is_settlement = 0"
     ).fetchall()
     funds = [
         FundChoice(r["id"], r["name"], FundKind(r["kind"]), bool(r["is_emergency"])) for r in rows
@@ -210,24 +251,45 @@ def fund_choices(conn: sqlite3.Connection) -> list[FundChoice]:
     return sorted(funds, key=lambda f: (f.emergency, order[f.kind], f.name.casefold()))
 
 
+def open_fund(conn: sqlite3.Connection, fund_id: int) -> FundChoice | None:
+    """Any open fund, settlements included (for buttons that name one)."""
+    r = conn.execute(
+        "SELECT f.id, f.name, f.kind, f.is_emergency, f.is_settlement, p.name AS owner"
+        " FROM fund f JOIN person p ON p.id = f.owner_id WHERE f.id = ? AND f.status = 'open'",
+        (fund_id,),
+    ).fetchone()
+    if r is None:
+        return None
+    name = r["owner"] if r["is_settlement"] else r["name"]
+    return FundChoice(r["id"], name, FundKind(r["kind"]), bool(r["is_emergency"]))
+
+
 # --- allocating --------------------------------------------------------------
 
 
 def allocate_whole(conn: sqlite3.Connection, txn_id: int, fund_id: int) -> None:
-    """One tap: the whole amount to one fund (spending from own funds is for me)."""
+    """One tap: the whole amount to one fund.
+
+    Spending from my own funds is for me; spending from a settlement is for
+    that person; from anyone else's fund it is for nobody in particular.
+    """
     amount = int(conn.execute("SELECT amount FROM txn WHERE id = ?", (txn_id,)).fetchone()[0])
     beneficiary = None
     if amount < 0:
-        owner = conn.execute("SELECT owner_id FROM fund WHERE id = ?", (fund_id,)).fetchone()
-        me = self_person(conn)
-        if owner is not None and owner[0] == me:
-            beneficiary = me
+        owner = conn.execute(
+            "SELECT owner_id, is_settlement FROM fund WHERE id = ?", (fund_id,)
+        ).fetchone()
+        if owner is not None and (owner[1] or owner[0] == self_person(conn)):
+            beneficiary = owner[0]
     apply(conn, txn_id, [AllocationPart(amount, fund_id, beneficiary)])
 
 
 def allocate_text(conn: sqlite3.Connection, txn_id: int, parts: Sequence[TextPart]) -> None:
     amount = int(conn.execute("SELECT amount FROM txn WHERE id = ?", (txn_id,)).fetchone()[0])
-    apply(conn, txn_id, resolve_parts(conn, amount, parts))
+    # One transaction: a settlement opened while resolving names is rolled back
+    # with the rest if the text turns out to be wrong.
+    with transaction(conn):
+        apply(conn, txn_id, resolve_parts(conn, amount, parts))
 
 
 def apply(conn: sqlite3.Connection, txn_id: int, parts: Sequence[AllocationPart]) -> None:
@@ -238,6 +300,7 @@ def apply(conn: sqlite3.Connection, txn_id: int, parts: Sequence[AllocationPart]
     """
     with transaction(conn):
         set_allocations(conn, txn_id, parts)
+        learn_counterparty(conn, txn_id)
         partner = conn.execute(
             "SELECT p.id, p.amount, a.fund_id FROM txn_link l"
             " JOIN txn p"
@@ -284,13 +347,19 @@ def resolve_parts(
 def _resolve_name(
     conn: sqlite3.Connection, part: TextPart, *, spending: bool
 ) -> tuple[int, int | None]:
+    """A name in the text -> (fund, beneficiary).
+
+    A fund name means that fund. A person's name means their settlement: money
+    from them or spent for them is on their account. The owner's own name and
+    "я" mean the personal fund.
+    """
     me = self_person(conn)
     name = part.name.casefold()
     if not name or name in _SELF_ALIASES:
         return personal_fund(conn), (me if spending else None)
 
     funds = [(f.id, f.name, f.emergency) for f in fund_choices(conn)]
-    people = [(r["id"], r["name"]) for r in conn.execute("SELECT id, name FROM person")]
+    people = _people(conn)
     for match in (_exact, _prefix, _contains):
         fund_hits = [f for f in funds if match(name, f[1])]
         person_hits = [p for p in people if match(name, p[1])]
@@ -307,10 +376,33 @@ def _resolve_name(
             owner = conn.execute("SELECT owner_id FROM fund WHERE id = ?", (fund_id,)).fetchone()[0]
             return fund_id, (me if spending and owner == me else None)
         if person_hits:
-            return personal_fund(conn), person_hits[0][0]
-    raise ParseError(
-        f"Не знайшов фонд чи людину «{part.name}». Фонди: " + ", ".join(f"«{f[1]}»" for f in funds)
+            person = person_hits[0][0]
+            if person == me:
+                return personal_fund(conn), (me if spending else None)
+            return settlement_fund(conn, person), (person if spending else None)
+    raise UnknownNameError(
+        part.name,
+        f"Не знайшов фонд чи людину «{part.name}». Фонди: " + ", ".join(f"«{f[1]}»" for f in funds),
     )
+
+
+def _people(conn: sqlite3.Connection) -> list[tuple[int, str]]:
+    return [(r["id"], r["name"]) for r in conn.execute("SELECT id, name FROM person")]
+
+
+def find_person(conn: sqlite3.Connection, name: str) -> int:
+    """A person other than the owner, by exact, then prefix, then partial name."""
+    needle = name.strip().casefold()
+    me = self_person(conn)
+    people = [p for p in _people(conn) if p[0] != me]
+    for match in (_exact, _prefix, _contains):
+        hits = [p for p in people if match(needle, p[1])]
+        if len(hits) > 1:
+            options = ", ".join(f"«{p[1]}»" for p in hits)
+            raise ParseError(f"«{name}» підходить до кількох: {options}. Уточніть ім'я.")
+        if hits:
+            return int(hits[0][0])
+    raise UnknownNameError(name, f"Не знаю людини «{name}».")
 
 
 def _exact(needle: str, name: str) -> bool:
@@ -343,6 +435,17 @@ def txn_for_message(conn: sqlite3.Connection, chat_id: int, message_id: int) -> 
     return None if row is None else int(row[0])
 
 
+def debts_report(conn: sqlite3.Connection) -> str:
+    open_ones = settlements(conn, nonzero=True)
+    if not open_ones:
+        return "<b>Розрахунки</b>\nНіхто нікому не винен ✓"
+    lines = ["<b>Розрахунки</b>", *(settlement_line(s) for s in open_ones)]
+    owe = sum(s.balance for s in open_ones if s.balance > 0)
+    owed = -sum(s.balance for s in open_ones if s.balance < 0)
+    lines.append(f"\nВи винні: {format_money(owe)} · вам винні: {format_money(owed)}")
+    return "\n".join(lines)
+
+
 def funds_report(conn: sqlite3.Connection) -> str:
     lines = ["<b>Фонди</b>"]
     for fund in fund_choices(conn):
@@ -351,6 +454,8 @@ def funds_report(conn: sqlite3.Connection) -> str:
         ).fetchone()[0]
         flag = " 🛟" if fund.emergency else ""
         lines.append(f"{html.escape(fund.name)}{flag}: <b>{format_money(balance)}</b>")
+    if settlements(conn, nonzero=True):
+        lines.append("\nРозрахунки з людьми — /debts")
     _, pending = todo(conn, limit=0)
     if pending:
         lines.append(f"\nЧекають розподілу: {pending} — /todo")
