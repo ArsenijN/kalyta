@@ -19,6 +19,18 @@ Self-hosted трекер особистих фінансів на [monobank pers
 - `/personal/statement`: 1 запит на 60 с, вікно до 31 доби, до 500 операцій за запит.
 - Для вебхука потрібен публічний HTTPS-URL.
 
+## Розробка
+
+Потрібні [uv](https://docs.astral.sh/uv/), [pre-commit](https://pre-commit.com/) і [gitleaks](https://github.com/gitleaks/gitleaks).
+
+```sh
+uv sync
+pre-commit install
+uv run pytest
+```
+
+Гроші зберігаються як цілі числа в копійках, час — як Unix-секунди UTC. Схема БД змінюється лише новими файлами в `src/kalyta/migrations/` (`NNNN_назва.sql`).
+
 ## Ліцензія
 
 [AGPL-3.0-or-later](LICENSE).
