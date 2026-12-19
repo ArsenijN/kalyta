@@ -49,7 +49,7 @@ HELP = (
     "<code>тітка 720 лампи, я 180</code>\n"
     "<code>гальма 4000, тусовка 1500, тижневики</code> — частина без суми забирає залишок\n"
     "Фонд «на крайній випадок» — з «!» після назви: <code>мрію! 200</code>\n\n"
-    "/todo — що ще не розподілено\n"
+    "/todo — що ще не розподілено (по одній, у тому самому повідомленні)\n"
     "/funds — баланси фондів"
 )
 
@@ -59,6 +59,11 @@ class BotContext:
     conn: sqlite3.Connection
     owner_id: int | None
     wake: asyncio.Event = field(default_factory=asyncio.Event)
+    # /todo queue messages: message id -> transactions skipped with "later".
+    # In memory only: after a restart an old queue message acts like a plain one.
+    queues: dict[int, set[int]] = field(default_factory=dict)
+    # "split" prompt message id -> the queue message it was opened from
+    prompt_origin: dict[int, int] = field(default_factory=dict)
 
 
 def keyboard(conn: sqlite3.Connection, txn_id: int) -> InlineKeyboardMarkup:
@@ -94,12 +99,47 @@ async def send_txn(bot: Bot, ctx: BotContext, txn_id: int) -> None:
     logic.remember_message(ctx.conn, sent.chat.id, sent.message_id, txn_id)
 
 
-async def _refresh(message: Message, ctx: BotContext, txn_id: int) -> None:
+async def _refresh(bot: Bot, message: Message, ctx: BotContext, txn_id: int) -> None:
+    if message.message_id in ctx.queues:
+        await _show_next(bot, ctx, message.chat.id, message.message_id)
+        return
     view = logic.load_txn(ctx.conn, txn_id)
     if view is None:
         return
     with contextlib.suppress(TelegramBadRequest):  # "message is not modified"
         await message.edit_text(logic.render(view), reply_markup=_markup_for(ctx.conn, view))
+
+
+def _queue_text(ctx: BotContext, message_id: int) -> tuple[str, InlineKeyboardMarkup | None]:
+    skipped = ctx.queues[message_id]
+    ids, total = logic.todo(ctx.conn, limit=1, skip=skipped)
+    if not ids:
+        if total:
+            return f"Пропущено {total} — /todo, щоб пройтись ще раз.", None
+        return "Усе розподілено ✓", None
+    view = logic.load_txn(ctx.conn, ids[0])
+    assert view is not None
+    header = f"📋 <b>Нерозподілених: {total}</b>"
+    return f"{header}\n\n{logic.render(view)}", keyboard(ctx.conn, ids[0])
+
+
+async def _show_next(bot: Bot, ctx: BotContext, chat_id: int, message_id: int) -> None:
+    text, markup = _queue_text(ctx, message_id)
+    if markup is None:
+        ctx.queues.pop(message_id, None)
+    else:
+        txn_id = _txn_in(markup)
+        logic.remember_message(ctx.conn, chat_id, message_id, txn_id)
+    with contextlib.suppress(TelegramBadRequest):
+        await bot.edit_message_text(
+            text=text, chat_id=chat_id, message_id=message_id, reply_markup=markup
+        )
+
+
+def _txn_in(markup: InlineKeyboardMarkup) -> int:
+    """The transaction a keyboard belongs to (every button carries it)."""
+    data = markup.inline_keyboard[-1][0].callback_data or ""
+    return int(data.split(":")[1])
 
 
 def build_dispatcher(ctx: BotContext) -> Dispatcher:
@@ -118,18 +158,18 @@ def build_dispatcher(ctx: BotContext) -> Dispatcher:
         await message.answer(logic.funds_report(ctx.conn))
 
     @owner.message(Command("todo"))
-    async def on_todo(message: Message, bot: Bot) -> None:
-        ids, total = logic.todo(ctx.conn)
-        if not ids:
-            await message.answer("Усе розподілено ✓")
-            return
-        if total > len(ids):
-            await message.answer(f"Нерозподілених: {total}. Ось найстаріші {len(ids)}:")
-        for txn_id in ids:
-            await send_txn(bot, ctx, txn_id)
+    async def on_todo(message: Message) -> None:
+        sent = await message.answer("…")
+        ctx.queues[sent.message_id] = set()
+        text, markup = _queue_text(ctx, sent.message_id)
+        if markup is None:
+            ctx.queues.pop(sent.message_id, None)
+        else:
+            logic.remember_message(ctx.conn, sent.chat.id, sent.message_id, _txn_in(markup))
+        await sent.edit_text(text, reply_markup=markup)
 
     @owner.callback_query(F.data.startswith("a:") | F.data.startswith("e:"))
-    async def on_fund(query: CallbackQuery) -> None:
+    async def on_fund(query: CallbackQuery, bot: Bot) -> None:
         kind, txn_raw, fund_raw = (query.data or "").split(":")
         txn_id, fund_id = int(txn_raw), int(fund_raw)
         fund = next((f for f in logic.fund_choices(ctx.conn) if f.id == fund_id), None)
@@ -158,7 +198,7 @@ def build_dispatcher(ctx: BotContext) -> Dispatcher:
             return
         await query.answer(f"✓ {fund.name}")
         if message is not None:
-            await _refresh(message, ctx, txn_id)
+            await _refresh(bot, message, ctx, txn_id)
 
     @owner.callback_query(F.data.startswith("x:"))
     async def on_cancel(query: CallbackQuery) -> None:
@@ -177,10 +217,19 @@ def build_dispatcher(ctx: BotContext) -> Dispatcher:
             reply_markup=ForceReply(input_field_placeholder="фонд або людина, сума, примітка"),
         )
         logic.remember_message(ctx.conn, prompt.chat.id, prompt.message_id, txn_id)
+        if isinstance(query.message, Message) and query.message.message_id in ctx.queues:
+            ctx.prompt_origin[prompt.message_id] = query.message.message_id
         await query.answer()
 
     @owner.callback_query(F.data.startswith("l:"))
-    async def on_later(query: CallbackQuery) -> None:
+    async def on_later(query: CallbackQuery, bot: Bot) -> None:
+        txn_id = int((query.data or "").split(":")[1])
+        message = query.message if isinstance(query.message, Message) else None
+        if message is not None and message.message_id in ctx.queues:
+            ctx.queues[message.message_id].add(txn_id)
+            await _show_next(bot, ctx, message.chat.id, message.message_id)
+            await query.answer()
+            return
         await query.answer("Лишилось у /todo")
 
     @owner.message(F.reply_to_message & F.text)
@@ -200,6 +249,10 @@ def build_dispatcher(ctx: BotContext) -> Dispatcher:
         view = logic.load_txn(ctx.conn, txn_id)
         if view is not None:
             await message.reply(logic.render(view))
+        replied = message.reply_to_message.message_id
+        queue_message = replied if replied in ctx.queues else ctx.prompt_origin.pop(replied, None)
+        if queue_message is not None and queue_message in ctx.queues:
+            await _show_next(bot, ctx, message.chat.id, queue_message)
 
     @owner.message(F.text)
     async def on_text(message: Message) -> None:

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import html
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -93,8 +93,10 @@ def mark_notified(conn: sqlite3.Connection, txn_id: int, *, at: int) -> None:
     conn.execute("UPDATE txn SET notified_at = ? WHERE id = ?", (at, txn_id))
 
 
-def todo(conn: sqlite3.Connection, *, limit: int = 10) -> tuple[list[int], int]:
-    """Oldest transactions still needing a decision, and how many there are in total."""
+def todo(
+    conn: sqlite3.Connection, *, limit: int = 10, skip: Collection[int] = ()
+) -> tuple[list[int], int]:
+    """Oldest transactions still needing a decision (minus ``skip``), and how many there are."""
     where = (
         " FROM txn t JOIN account a ON a.id = t.account_id"
         " JOIN txn_allocation_status s ON s.txn_id = t.id"
@@ -103,12 +105,15 @@ def todo(conn: sqlite3.Connection, *, limit: int = 10) -> tuple[list[int], int]:
         "            WHERE t.id IN (l.out_txn_id, l.in_txn_id)))"
     )
     total = conn.execute("SELECT count(*)" + where, (FUND_CURRENCY,)).fetchone()[0]
-    ids = [
-        r[0]
-        for r in conn.execute(
-            "SELECT t.id" + where + " ORDER BY t.time LIMIT ?", (FUND_CURRENCY, limit)
-        )
-    ]
+    skipped = set(skip)
+    ids: list[int] = []
+    for (txn_id,) in conn.execute(
+        "SELECT t.id" + where + " ORDER BY t.time, t.id", (FUND_CURRENCY,)
+    ):
+        if len(ids) >= limit:
+            break
+        if txn_id not in skipped:
+            ids.append(txn_id)
     return ids, int(total)
 
 

@@ -292,6 +292,37 @@ def test_owner_commands(conn: sqlite3.Connection, w: dict[str, int]) -> None:
     assert any("Магазин Колосок" in t for t in texts[1:])
 
 
+def test_todo_is_one_message_that_walks_the_queue(
+    conn: sqlite3.Connection, w: dict[str, int]
+) -> None:
+    first = op(conn, w["card"], "c1", T0, -100, description="Перша")
+    second = op(conn, w["card"], "c2", T0 + 1, -200, description="Друга")
+    third = op(conn, w["card"], "c3", T0 + 2, -300, description="Третя")
+    bot = FakeBot()
+    ctx = BotContext(conn, OWNER)
+
+    async def go() -> None:
+        dp = build_dispatcher(ctx)
+        await dp.feed_update(bot, update(1, text="/todo"))
+        (queue_id,) = ctx.queues  # the single /todo message
+        await dp.feed_update(bot, update(2, data=f"a:{first}:{w['personal']}", message_id=queue_id))
+        await dp.feed_update(bot, update(3, data=f"l:{second}", message_id=queue_id))
+        await dp.feed_update(bot, update(4, text="тітка 3", reply_to=queue_id))
+        await dp.feed_update(bot, update(5, text="/todo"))
+
+    asyncio.run(go())
+    sends = [t for name, t in bot.calls if name == "SendMessage"]
+    edits = [t for name, t in bot.calls if name == "EditMessageText"]
+    assert len([t for t in sends if t != "…"]) == 1  # only the reply with the result
+    assert "Перша" in edits[0]
+    assert "Друга" in edits[1]  # after the first was allocated
+    assert "Третя" in edits[2]  # "later" skipped the second
+    assert "Пропущено 1" in edits[3]  # third allocated by reply; only the skipped one is left
+    assert "Друга" in edits[4]  # a new /todo starts over and shows it again
+    assert allocation_status(conn, third).state is AllocationState.BALANCED
+    assert allocation_status(conn, second).state is AllocationState.UNALLOCATED
+
+
 def test_button_and_reply_allocate(conn: sqlite3.Connection, w: dict[str, int]) -> None:
     a = op(conn, w["card"], "c1", T0, -15_600)
     b = op(conn, w["card"], "c2", T0 + 5, -90_000)
