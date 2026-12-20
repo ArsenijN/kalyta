@@ -132,4 +132,4 @@ journalctl -u kalyta-reconcile -n 20
 sudo kalyta-admin webhook status
 ```
 
-Якщо monobank тричі поспіль не отримав відповіді 200, він вимикає вебхук. Звірка за таймером підбере пропущені операції, а `webhook status` покаже, що вебхук треба зареєструвати знову.
+Якщо monobank тричі поспіль не отримав відповіді 200, він мовчки вимикає вебхук. Нічна звірка підбирає пропущені операції й реєструє вебхук знову (у журналі `kalyta-reconcile` — попередження). Не чекаючи ночі: `sudo kalyta-admin webhook set`, потім `sudo kalyta-admin reconcile`.

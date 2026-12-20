@@ -42,6 +42,7 @@ from kalyta.sync import (
     ImportStats,
     SyncError,
     UpsertResult,
+    ensure_webhook,
     import_history,
     link_accounts,
     reconcile,
@@ -158,8 +159,14 @@ async def cmd_import(settings: Settings, args: argparse.Namespace) -> int:
 async def cmd_reconcile(settings: Settings, _: argparse.Namespace) -> int:
     conn = _open_db(settings)
     try:
+        webhook = settings.webhook_url()
+    except ConfigError:
+        webhook = None  # no public URL: this instance runs on reconciliation alone
+    try:
         async with MonoClient(settings.require_token()) as client:
             results = await reconcile(conn, client, now=int(time.time()))
+            if webhook is not None and await ensure_webhook(client, webhook):
+                log.warning("the monobank webhook was off (failed deliveries?): registered again")
     finally:
         conn.close()
     if not results:

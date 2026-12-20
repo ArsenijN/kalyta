@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sqlite3
 
 import httpx
@@ -20,6 +21,7 @@ from kalyta.mono.models import MonoAccount, MonoJar
 from kalyta.sync import (
     SyncError,
     UpsertResult,
+    ensure_webhook,
     import_history,
     link_accounts,
     upsert_statement_item,
@@ -174,3 +176,22 @@ def test_jar_statement_imports_like_an_account(conn: sqlite3.Connection) -> None
     client, _ = make_client(handler)
     stats = asyncio.run(import_history(conn, client, jar_id, T0, T0 + 60))
     assert stats.counts[UpsertResult.INSERTED] == 1
+
+
+def test_a_dropped_webhook_is_registered_again() -> None:
+    url = "https://kalyta.example/mono/" + "s" * 40
+    registered: list[str] = []
+
+    def monobank(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/personal/webhook":
+            registered.append(json.loads(request.content)["webHookUrl"])
+            return json_response({})
+        return json_response({"accounts": [], "webHookUrl": registered[-1] if registered else ""})
+
+    async def run() -> list[bool]:
+        client, _ = make_client(monobank)
+        async with client:
+            return [await ensure_webhook(client, url), await ensure_webhook(client, url)]
+
+    assert asyncio.run(run()) == [True, False]
+    assert registered == [url]

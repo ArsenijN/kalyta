@@ -287,6 +287,18 @@ async def reconcile(
     return results
 
 
+async def ensure_webhook(client: MonoClient, url: str) -> bool:
+    """Register the webhook again if monobank no longer has it; True if it had to.
+
+    After three failed deliveries in a row monobank drops the webhook without
+    telling anyone, and new operations then arrive only with reconciliation.
+    """
+    if (await client.client_info()).webhook_url == url:
+        return False
+    await client.set_webhook(url)
+    return True
+
+
 def refresh_opening_balance(conn: sqlite3.Connection, account_id: int) -> int:
     """Derive the account's opening balance from the imported operations.
 
