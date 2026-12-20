@@ -1,6 +1,6 @@
 """Free-text allocation: ``"тітка 720 лампи, я 180"`` -> parts.
 
-Grammar, one part per comma, semicolon or line:
+Grammar, one part per comma (not a decimal one), semicolon or line:
     [name] amount [note]     name = fund or person, may be empty
     name                     takes the remainder (at most one such part)
 The amount is the first token that is a plain number (``720``, ``72,50``,
@@ -16,7 +16,9 @@ from dataclasses import dataclass
 
 from kalyta.money import parse_amount
 
-_SEPARATORS = re.compile(r"[,;\n]+")
+# A comma separates parts, except between two digits, where it is a decimal
+# mark: "мама 113,50 хліб" is one part of 113.50, "тітка 720, я 180" are two.
+_SEPARATORS = re.compile(r"[;\n]|(?<!\d),|,(?!\d)")
 _CURRENCY_WORDS = {"грн", "₴", "uah", "гривень", "гривні"}
 
 

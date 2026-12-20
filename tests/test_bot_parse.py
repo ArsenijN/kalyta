@@ -59,3 +59,19 @@ def test_amount_without_name_and_confirmation() -> None:
 def test_parse_errors(text: str, message: str) -> None:
     with pytest.raises(ParseError, match=message):
         parse_allocation(text)
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("мама 113,50 Хліб вафлі та рошетто", [("мама", 11_350, "Хліб вафлі та рошетто")]),
+        ("мама 113.50 хліб", [("мама", 11_350, "хліб")]),
+        ("тітка 7,5, я 2,50", [("тітка", 750, None), ("я", 250, None)]),
+        ("тітка 720,я 180", [("тітка", 72_000, None), ("я", 18_000, None)]),
+        ("тітка 720 ,я", [("тітка", 72_000, None), ("я", None, None)]),
+    ],
+)
+def test_decimal_comma_is_not_a_separator(
+    text: str, expected: list[tuple[str, int | None, str | None]]
+) -> None:
+    assert [(p.name, p.amount, p.note) for p in parse_allocation(text)] == expected
