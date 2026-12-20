@@ -92,8 +92,8 @@ class BotContext:
     # /todo queue messages: message id -> transactions skipped with "later".
     # In memory only: after a restart an old queue message acts like a plain one.
     queues: dict[int, set[int]] = field(default_factory=dict)
-    # "split" prompt message id -> the transaction message it was opened from
-    prompt_origin: dict[int, int] = field(default_factory=dict)
+    # /todo queue message id -> how the previous item was allocated
+    queue_notes: dict[int, str] = field(default_factory=dict)
     # "add this person?" offers: key -> name and the action to repeat once added
     pending: dict[int, PendingName] = field(default_factory=dict)
     pending_ids: Iterator[int] = field(default_factory=itertools.count)
@@ -156,11 +156,14 @@ async def _after_allocation(
 
     ``origin`` is the transaction message the action came from: it loses its
     buttons and shows the result. Open /todo queues move on, since the
-    transaction they show may be the one just allocated.
+    transaction they show may be the one just allocated; a queue the action
+    came from says on top how the item was allocated.
     """
-    if origin is not None and origin not in ctx.queues:
-        view = logic.load_txn(ctx.conn, txn_id)
-        if view is not None:
+    view = logic.load_txn(ctx.conn, txn_id)
+    if view is not None and origin is not None:
+        if origin in ctx.queues:
+            ctx.queue_notes[origin] = logic.result_summary(view)
+        else:
             with contextlib.suppress(TelegramBadRequest):  # "message is not modified" etc.
                 await bot.edit_message_text(
                     text=logic.render(view),
@@ -174,21 +177,24 @@ async def _after_allocation(
 
 def _queue_text(ctx: BotContext, message_id: int) -> tuple[str, InlineKeyboardMarkup | None]:
     skipped = ctx.queues[message_id]
+    note = ctx.queue_notes.get(message_id)
+    top = f"{note}\n\n" if note else ""
     ids, total = logic.todo(ctx.conn, limit=1, skip=skipped)
     if not ids:
         if total:
-            return f"Пропущено {total} — /todo, щоб пройтись ще раз.", None
-        return "Усе розподілено ✓", None
+            return f"{top}Пропущено {total} — /todo, щоб пройтись ще раз.", None
+        return f"{top}Усе розподілено ✓", None
     view = logic.load_txn(ctx.conn, ids[0])
     assert view is not None
     header = f"📋 <b>Нерозподілених: {total}</b>"
-    return f"{header}\n\n{logic.render(view)}", keyboard(ctx.conn, ids[0])
+    return f"{top}{header}\n\n{logic.render(view)}", keyboard(ctx.conn, ids[0])
 
 
 async def _show_next(bot: Bot, ctx: BotContext, chat_id: int, message_id: int) -> None:
     text, markup = _queue_text(ctx, message_id)
     if markup is None:
         ctx.queues.pop(message_id, None)
+        ctx.queue_notes.pop(message_id, None)
     else:
         txn_id = _txn_in(markup)
         logic.remember_message(ctx.conn, chat_id, message_id, txn_id)
@@ -284,9 +290,15 @@ def build_dispatcher(ctx: BotContext) -> Dispatcher:
             "Напишіть розподіл у відповідь, наприклад:\n<code>тітка 720 лампи, я 180</code>",
             reply_markup=ForceReply(input_field_placeholder="фонд або людина, сума, примітка"),
         )
-        logic.remember_message(ctx.conn, prompt.chat.id, prompt.message_id, txn_id)
-        if isinstance(query.message, Message):
-            ctx.prompt_origin[prompt.message_id] = query.message.message_id
+        origin = query.message.message_id if isinstance(query.message, Message) else None
+        logic.remember_message(
+            ctx.conn,
+            prompt.chat.id,
+            prompt.message_id,
+            txn_id,
+            role=logic.MessageRole.PROMPT,
+            origin=origin,
+        )
         await query.answer()
 
     @owner.callback_query(F.data.startswith("l:"))
@@ -301,7 +313,10 @@ def build_dispatcher(ctx: BotContext) -> Dispatcher:
         await query.answer("Лишилось у /todo")
 
     async def offer_new_person(
-        message: Message, exc: logic.UnknownNameError, retry: Callable[[], Awaitable[None]]
+        message: Message,
+        exc: logic.UnknownNameError,
+        retry: Callable[[], Awaitable[None]],
+        target: logic.MessageTarget | None = None,
     ) -> None:
         key = next(ctx.pending_ids)
         name = _person_name(exc.name)
@@ -313,45 +328,59 @@ def build_dispatcher(ctx: BotContext) -> Dispatcher:
                 [InlineKeyboardButton(text=f"➕ Нова людина «{name}»", callback_data=f"p:{key}")]
             ]
         )
-        await message.reply(
+        sent = await message.reply(
             f"⚠️ {html.escape(str(exc))}\nЯкщо це людина, з якою ведеться розрахунок, — додайте її.",
             reply_markup=markup,
         )
+        if target is not None:
+            remember_aside(sent, target)
+
+    def remember_aside(message: Message, target: logic.MessageTarget) -> None:
+        logic.remember_message(
+            ctx.conn,
+            message.chat.id,
+            message.message_id,
+            target.txn_id,
+            role=logic.MessageRole.ASIDE,
+            origin=target.origin,
+        )
 
     async def allocate_reply(
-        bot: Bot, message: Message, txn_id: int, text: str, replied: int
+        bot: Bot, message: Message, target: logic.MessageTarget, text: str
     ) -> None:
+        """Allocate from a text reply; on success the chat keeps only the transaction message."""
         try:
-            logic.allocate_text(ctx.conn, txn_id, parse_allocation(text))
+            logic.allocate_text(ctx.conn, target.txn_id, parse_allocation(text))
         except logic.UnknownNameError as exc:
+            remember_aside(message, target)
             await offer_new_person(
-                message, exc, lambda: allocate_reply(bot, message, txn_id, text, replied)
+                message, exc, lambda: allocate_reply(bot, message, target, text), target
             )
             return
         except (ParseError, LedgerError) as exc:
-            await message.reply(f"⚠️ {html.escape(str(exc))}")
+            remember_aside(message, target)
+            remember_aside(await message.reply(f"⚠️ {html.escape(str(exc))}"), target)
             return
-        view = logic.load_txn(ctx.conn, txn_id)
-        if view is not None:
-            await message.reply(logic.render(view))
-        origin: int | None = replied
-        if replied in ctx.prompt_origin:
-            # The prompt has done its job; removing it also ends the client's
-            # "reply to" mode, which would otherwise stick to it.
-            origin = ctx.prompt_origin.pop(replied)
-            with contextlib.suppress(TelegramBadRequest):
-                await bot.delete_message(message.chat.id, replied)
-        await _after_allocation(bot, ctx, message.chat.id, txn_id, origin)
+        # The prompt, the owner's text and any earlier errors have done their job.
+        # Removing the prompt also ends the client's "reply to" mode on it.
+        transient = {
+            message.message_id,
+            *logic.take_asides(ctx.conn, message.chat.id, target.txn_id),
+        }
+        for message_id in sorted(transient):
+            with contextlib.suppress(TelegramBadRequest):  # too old, already gone
+                await bot.delete_message(message.chat.id, message_id)
+        await _after_allocation(bot, ctx, message.chat.id, target.txn_id, target.origin)
 
     @owner.message(F.reply_to_message & F.text)
     async def on_reply(message: Message, bot: Bot) -> None:
         assert message.reply_to_message is not None and message.text is not None
         replied = message.reply_to_message.message_id
-        txn_id = logic.txn_for_message(ctx.conn, message.chat.id, replied)
-        if txn_id is None:
+        target = logic.message_target(ctx.conn, message.chat.id, replied)
+        if target is None:
             await message.answer("Не знаю, до якої операції ця відповідь. Спробуйте /todo.")
             return
-        await allocate_reply(bot, message, txn_id, message.text, replied)
+        await allocate_reply(bot, message, target, message.text)
 
     @owner.callback_query(F.data.startswith("p:"))
     async def on_new_person(query: CallbackQuery) -> None:

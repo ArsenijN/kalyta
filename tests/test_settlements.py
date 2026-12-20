@@ -171,6 +171,8 @@ def test_unknown_name_in_reply_offers_to_add_the_person(
     assert allocations(conn, t) == [(20_000, settlement_fund(conn, granny), None, None)]
     assert not ctx.pending
     assert any("Бабуся: ви винні" in text for _, text in bot.calls)
+    offer = bot.sent[0]
+    assert sorted(bot.deleted) == [501, offer]  # the reply and the offer are tidied away
 
 
 def test_owe_and_debts_commands(conn: sqlite3.Connection, w: dict[str, int]) -> None:

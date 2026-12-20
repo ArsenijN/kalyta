@@ -176,11 +176,15 @@ def test_todo_is_one_message_that_walks_the_queue(
     asyncio.run(go())
     sends = [t for name, t in bot.calls if name == "SendMessage"]
     edits = [t for name, t in bot.calls if name == "EditMessageText"]
-    assert len([t for t in sends if t != "…"]) == 1  # only the reply with the result
+    assert [t for t in sends if t != "…"] == []  # results show up in the queue itself
     assert "Перша" in edits[0]
     assert "Друга" in edits[1]  # after the first was allocated
+    assert "✓ Перша" in edits[1]  # with how the previous one went
     assert "Третя" in edits[2]  # "later" skipped the second
     assert "Пропущено 1" in edits[3]  # third allocated by reply; only the skipped one is left
+    assert "✓ Третя" in edits[3]
+    assert "👤 Тітка: винні вам" in edits[3]
+    assert bot.deleted == [504]  # the owner's reply is tidied away
     assert "Друга" in edits[4]  # a new /todo starts over and shows it again
     assert allocation_status(conn, third).state is AllocationState.BALANCED
     assert allocation_status(conn, second).state is AllocationState.UNALLOCATED
@@ -222,7 +226,40 @@ def test_no_owner_configured_answers_nobody(conn: sqlite3.Connection, w: dict[st
     assert bot.calls == []
 
 
-def test_split_prompt_is_removed_and_origin_updated(
+def test_split_cleans_up_after_itself_even_across_a_restart(
+    conn: sqlite3.Connection, w: dict[str, int]
+) -> None:
+    t = op(conn, w["card"], "c1", T0, -15_000, description="Переказ")
+    logic.remember_message(conn, OWNER, 700, t)
+    bot = FakeBot()
+
+    async def before_restart() -> int:
+        dp = build_dispatcher(BotContext(conn, OWNER))
+        await dp.feed_update(bot, update(1, data=f"s:{t}", message_id=700))
+        prompt_id = bot.sent[-1]
+        await dp.feed_update(bot, update(2, text="особисті 1", reply_to=prompt_id))  # wrong sum
+        return prompt_id
+
+    prompt_id = asyncio.run(before_restart())
+    error_id = bot.sent[-1]
+    assert bot.deleted == []  # a failed reply keeps the prompt for another try
+
+    async def after_restart() -> None:
+        dp = build_dispatcher(BotContext(conn, OWNER))
+        await dp.feed_update(bot, update(3, text="особисті 20, особисті", reply_to=prompt_id))
+
+    sent_before = len(bot.sent)
+    asyncio.run(after_restart())
+    # prompt, both replies and the error are gone; nothing new was sent
+    assert sorted(bot.deleted) == sorted([prompt_id, 502, error_id, 503])
+    assert len(bot.sent) == sent_before
+    edits = [text for name, text in bot.calls if name == "EditMessageText"]
+    assert "✓" in edits[-1] and "Переказ" in edits[-1]  # the transaction message shows it
+    leftover = conn.execute("SELECT count(*) FROM bot_message WHERE role <> 'txn'").fetchone()[0]
+    assert leftover == 0
+
+
+def test_reply_straight_to_the_transaction_message(
     conn: sqlite3.Connection, w: dict[str, int]
 ) -> None:
     t = op(conn, w["card"], "c1", T0, -15_000, description="Переказ")
@@ -233,36 +270,15 @@ def test_split_prompt_is_removed_and_origin_updated(
 
     async def go() -> None:
         dp = build_dispatcher(ctx)
-        await dp.feed_update(bot, update(1, text="/todo"))  # queue shows `t` (oldest)
-        await dp.feed_update(bot, update(2, data=f"s:{t}", message_id=700))
-        (prompt_id,) = ctx.prompt_origin
-        await dp.feed_update(bot, update(3, text="особисті 20, особисті", reply_to=prompt_id))
+        await dp.feed_update(bot, update(1, text="/todo"))  # an open queue showing `t`
+        await dp.feed_update(bot, update(2, text="особисті", reply_to=700))
 
     asyncio.run(go())
-    names = [name for name, _ in bot.calls]
-    assert "DeleteMessage" in names
-    assert not ctx.prompt_origin
-    edits = [t for name, t in bot.calls if name == "EditMessageText"]
-    assert any("✓" in e and "Переказ" in e for e in edits)  # the original message
+    assert bot.deleted == [502]
+    edits = [text for name, text in bot.calls if name == "EditMessageText"]
+    assert any("✓" in e and "Переказ" in e for e in edits)  # the message replied to
     assert "Інша" in edits[-1]  # the open queue moved past the allocated one
     assert allocation_status(conn, other).state is AllocationState.UNALLOCATED
-
-
-def test_failed_reply_keeps_the_prompt(conn: sqlite3.Connection, w: dict[str, int]) -> None:
-    t = op(conn, w["card"], "c1", T0, -15_000)
-    logic.remember_message(conn, OWNER, 700, t)
-    bot = FakeBot()
-    ctx = BotContext(conn, OWNER)
-
-    async def go() -> None:
-        dp = build_dispatcher(ctx)
-        await dp.feed_update(bot, update(1, data=f"s:{t}", message_id=700))
-        (prompt_id,) = ctx.prompt_origin
-        await dp.feed_update(bot, update(2, text="особисті 1", reply_to=prompt_id))
-
-    asyncio.run(go())
-    assert "DeleteMessage" not in [name for name, _ in bot.calls]
-    assert len(ctx.prompt_origin) == 1
 
 
 def test_command_menu_lists_every_command(conn: sqlite3.Connection, w: dict[str, int]) -> None:

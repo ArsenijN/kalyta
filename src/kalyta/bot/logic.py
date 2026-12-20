@@ -10,6 +10,7 @@ import sqlite3
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from enum import StrEnum
 from zoneinfo import ZoneInfo
 
 from kalyta.bot.parse import ParseError, TextPart
@@ -420,19 +421,76 @@ def _contains(needle: str, name: str) -> bool:
 # --- message <-> transaction -------------------------------------------------
 
 
-def remember_message(conn: sqlite3.Connection, chat_id: int, message_id: int, txn_id: int) -> None:
+class MessageRole(StrEnum):
+    TXN = "txn"  # a transaction message: stays and shows the result
+    PROMPT = "prompt"  # "write the split": removed once answered
+    ASIDE = "aside"  # a reply, an error, an offer: removed once decided
+
+
+@dataclass(frozen=True, slots=True)
+class MessageTarget:
+    txn_id: int
+    origin: int | None  # the transaction message to update after a decision
+
+
+def remember_message(
+    conn: sqlite3.Connection,
+    chat_id: int,
+    message_id: int,
+    txn_id: int,
+    *,
+    role: MessageRole = MessageRole.TXN,
+    origin: int | None = None,
+) -> None:
     conn.execute(
-        "INSERT OR REPLACE INTO bot_message (chat_id, message_id, txn_id) VALUES (?, ?, ?)",
-        (chat_id, message_id, txn_id),
+        "INSERT OR REPLACE INTO bot_message (chat_id, message_id, txn_id, role, origin_id)"
+        " VALUES (?, ?, ?, ?, ?)",
+        (chat_id, message_id, txn_id, role.value, origin),
     )
 
 
-def txn_for_message(conn: sqlite3.Connection, chat_id: int, message_id: int) -> int | None:
+def message_target(conn: sqlite3.Connection, chat_id: int, message_id: int) -> MessageTarget | None:
     row = conn.execute(
-        "SELECT txn_id FROM bot_message WHERE chat_id = ? AND message_id = ?",
+        "SELECT txn_id, role, origin_id FROM bot_message WHERE chat_id = ? AND message_id = ?",
         (chat_id, message_id),
     ).fetchone()
-    return None if row is None else int(row[0])
+    if row is None:
+        return None
+    origin = message_id if row["role"] == MessageRole.TXN else row["origin_id"]
+    return MessageTarget(int(row["txn_id"]), origin)
+
+
+def txn_for_message(conn: sqlite3.Connection, chat_id: int, message_id: int) -> int | None:
+    target = message_target(conn, chat_id, message_id)
+    return None if target is None else target.txn_id
+
+
+def take_asides(conn: sqlite3.Connection, chat_id: int, txn_id: int) -> list[int]:
+    """Prompts and asides of a transaction, forgotten here; the caller deletes them."""
+    with transaction(conn):
+        ids = [
+            int(r[0])
+            for r in conn.execute(
+                "SELECT message_id FROM bot_message"
+                " WHERE chat_id = ? AND txn_id = ? AND role <> 'txn' ORDER BY message_id",
+                (chat_id, txn_id),
+            )
+        ]
+        conn.execute(
+            "DELETE FROM bot_message WHERE chat_id = ? AND txn_id = ? AND role <> 'txn'",
+            (chat_id, txn_id),
+        )
+    return ids
+
+
+def result_summary(view: TxnView) -> str:
+    """One block saying how a transaction was just allocated (for the /todo queue)."""
+    lines = [
+        f"✓ {html.escape(view.description)} {format_money(view.amount, sign=True)}: "
+        + "; ".join(view.allocations)
+    ]
+    lines.extend(settlement_line(s) for s in view.settlements)
+    return "\n".join(lines)
 
 
 def debts_report(conn: sqlite3.Connection) -> str:

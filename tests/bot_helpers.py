@@ -86,12 +86,18 @@ class FakeBot(Bot):
         super().__init__("123456:" + "A" * 35)
         self.calls: list[tuple[str, str]] = []
         self.next_id = 900
+        self.sent: list[int] = []  # ids of messages sent
+        self.deleted: list[int] = []
 
     async def __call__(self, method: Any, request_timeout: int | None = None) -> Any:
         name = type(method).__name__
         self.calls.append((name, getattr(method, "text", None) or ""))
+        if name == "DeleteMessage":
+            self.deleted.append(method.message_id)
         if name in ("SendMessage", "EditMessageText"):
             self.next_id += 1
+            if name == "SendMessage":
+                self.sent.append(self.next_id)
             return Message.model_validate(
                 {
                     "message_id": self.next_id,
