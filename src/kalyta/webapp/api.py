@@ -191,22 +191,31 @@ async def _txns(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any
 
 
 def _search(conn: sqlite3.Connection, q: str, month: str) -> tuple[list[int], int]:
+    """Latest first. Of a transfer between own card and jar only the card side
+    is listed; the jar side (with its reason, e.g. "1%") is in its details."""
     where, args = "", ()
     if month:
         year, number = _month_arg(month)
-        where, args = " WHERE t.time >= ? AND t.time < ?", logic.month_bounds(year, number)
+        where, args = " AND t.time >= ? AND t.time < ?", logic.month_bounds(year, number)
     rows = conn.execute(
         "SELECT t.id, t.description, coalesce(t.comment, '') AS comment,"
         " coalesce((SELECT group_concat(coalesce(al.note, ''), ' ') FROM allocation al"
-        "           WHERE al.txn_id = t.id), '') AS notes"
-        " FROM txn t" + where + " ORDER BY t.time DESC, t.id DESC",
+        "           WHERE al.txn_id = t.id), '') AS notes,"
+        " coalesce((SELECT p.description FROM txn_link l JOIN txn p ON p.id ="
+        "           CASE WHEN l.out_txn_id = t.id THEN l.in_txn_id ELSE l.out_txn_id END"
+        "           WHERE t.id IN (l.out_txn_id, l.in_txn_id)), '') AS partner"
+        " FROM txn t JOIN account a ON a.id = t.account_id"
+        " WHERE NOT (a.is_jar AND EXISTS (SELECT 1 FROM txn_link l"
+        "            WHERE t.id IN (l.out_txn_id, l.in_txn_id)))"
+        + where
+        + " ORDER BY t.time DESC, t.id DESC",
         args,
     ).fetchall()
     needle = " ".join(q.split()).casefold()
     hits = [
         int(r["id"])
         for r in rows
-        if needle in f"{r['description']} {r['comment']} {r['notes']}".casefold()
+        if needle in f"{r['description']} {r['comment']} {r['notes']} {r['partner']}".casefold()
     ]
     return hits[:MAX_ITEMS], len(hits)
 
@@ -371,6 +380,7 @@ def _txn_json(view: logic.TxnView) -> dict[str, Any]:
         "status": view.status.value,
         "allocated": view.allocated,
         "partner": view.partner_account,
+        "partner_description": view.partner_description,
         "allocations": [asdict(a) for a in view.allocations],
         "settlements": [asdict(s) for s in view.settlements],
         "suggested_category": view.suggested_category,

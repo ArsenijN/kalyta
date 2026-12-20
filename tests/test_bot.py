@@ -284,7 +284,11 @@ def test_reply_straight_to_the_transaction_message(
 def test_command_menu_lists_every_command(conn: sqlite3.Connection, w: dict[str, int]) -> None:
     bot = FakeBot()
     asyncio.run(publish_commands(bot))
-    assert [name for name, _ in bot.calls] == ["SetMyCommands"]
+    assert [name for name, _ in bot.calls] == [
+        "SetMyCommands",
+        "SetMyDescription",
+        "SetMyShortDescription",
+    ]
     # every advertised command is handled: none falls through to the "reply to..." hint
     commands = [update(i, text=f"/{c}") for i, (c, _) in enumerate(COMMANDS)]
     texts = [t for _, t in run_updates(conn, OWNER, *commands).calls]

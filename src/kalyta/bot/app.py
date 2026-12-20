@@ -123,6 +123,17 @@ COMMANDS = (
 )
 
 
+# What an empty chat with the bot says, and the line under its name in the profile.
+DESCRIPTION = (
+    "Калита — облік особистих фінансів на основі monobank.\n\n"
+    "Я повідомляю про кожну операцію, а ви кажете, чиї це гроші й на що:"
+    " особисті, ціль, борг людині чи її покупка. Баланси фондів, розрахунки"
+    " «хто кому винен», категорії й звіти за місяць — тут і в застосунку.\n\n"
+    "Працюю лише для свого власника."
+)
+SHORT_DESCRIPTION = "Облік особистих фінансів: чиї гроші й на що. monobank + фонди + розрахунки."
+
+
 async def publish_commands(bot: Bot, ctx: BotContext | None = None) -> None:
     """The command menu and the menu button; a failure only costs the menu.
 
@@ -137,6 +148,8 @@ async def publish_commands(bot: Bot, ctx: BotContext | None = None) -> None:
     shown = [(c, d) for c, d in COMMANDS if c not in hidden]
     try:
         await bot.set_my_commands([BotCommand(command=c, description=d) for c, d in shown])
+        await bot.set_my_description(DESCRIPTION)
+        await bot.set_my_short_description(SHORT_DESCRIPTION)
         if ctx is not None and ctx.owner_id is not None:
             button: MenuButtonWebApp | MenuButtonDefault = (
                 MenuButtonDefault()

@@ -234,6 +234,10 @@ function txnList(items) {
 
 function summary(t) {
   if (t.status === 'cancelled') return 'скасовано банком';
+  if (t.partner) {
+    const arrow = t.amount < 0 ? '→' : '←';
+    return `${arrow} ${t.partner}` + (t.partner_description ? ` (${t.partner_description})` : '');
+  }
   if (t.status === 'unbalanced') return 'сума змінилась';
   if (t.status !== 'balanced') return t.comment ? `💬 ${t.comment}` : '';
   return t.allocations.map((a) => (a.settlement ? '👤 ' : '') + a.label).join(', ');
@@ -299,7 +303,13 @@ const TAB_VIEWS = {
     if (state.search.month) params.set('month', state.search.month);
     const data = await api('txns?' + params);
     const q = h('input', { type: 'search', placeholder: 'Пошук: опис, коментар, примітка', value: state.search.q, enterkeyhint: 'search' });
-    const month = h('input', { type: 'month', value: state.search.month });
+    const month = h('select', { 'aria-label': 'Місяць' }, h('option', { value: '' }, 'Усі місяці'),
+      Array.from({ length: 24 }, (_, i) => {
+        const value = shiftMonth(thisMonth(), -i);
+        const [year, m] = value.split('-').map(Number);
+        const label = new Date(Date.UTC(year, m - 1, 15)).toLocaleString('uk-UA', { month: 'long', year: 'numeric', timeZone: 'UTC' });
+        return h('option', { value, selected: value === state.search.month }, label);
+      }));
     const apply = () => {
       state.search = { q: q.value.trim(), month: month.value };
       show();
@@ -374,7 +384,10 @@ function txnScreen(data) {
       h('div', { class: 'muted small' }, `${when(t.time)} · ${t.account}`)),
   ];
   const notes = [];
-  if (t.partner) notes.push(h('div', null, `🏦 Переказ між своїми рахунками: ${t.partner}`));
+  if (t.partner) {
+    const why = t.partner_description ? ` — «${t.partner_description}»` : '';
+    notes.push(h('div', null, `🏦 Переказ між своїми рахунками: ${t.partner}${why}`));
+  }
   if (t.hold) notes.push(h('div', null, '⏳ Ще не проведено банком — сума може змінитися'));
   if (t.comment) notes.push(h('div', null, `💬 ${t.comment}`));
   if (t.status === 'cancelled') notes.push(h('div', { class: 'danger' }, '❌ Банк скасував цю операцію — вона не враховується'));

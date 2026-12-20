@@ -95,6 +95,7 @@ class TxnView:
     settlements: tuple[Settlement, ...] = ()
     suggested_category: str | None = None
     hint: str | None = None  # how to allocate this kind of transaction
+    partner_description: str | None = None  # e.g. why money went to a jar ("1%")
 
 
 class UnknownNameError(ParseError):
@@ -221,7 +222,10 @@ def load_txn(conn: sqlite3.Connection, txn_id: int) -> TxnView | None:
         " (SELECT pa.name FROM txn_link l JOIN txn p"
         "    ON p.id = CASE WHEN l.out_txn_id = t.id THEN l.in_txn_id ELSE l.out_txn_id END"
         "  JOIN account pa ON pa.id = p.account_id"
-        "  WHERE t.id IN (l.out_txn_id, l.in_txn_id)) AS partner_account"
+        "  WHERE t.id IN (l.out_txn_id, l.in_txn_id)) AS partner_account,"
+        " (SELECT p.description FROM txn_link l JOIN txn p"
+        "    ON p.id = CASE WHEN l.out_txn_id = t.id THEN l.in_txn_id ELSE l.out_txn_id END"
+        "  WHERE t.id IN (l.out_txn_id, l.in_txn_id)) AS partner_description"
         " FROM txn t JOIN account a ON a.id = t.account_id WHERE t.id = ?",
         (txn_id,),
     ).fetchone()
@@ -261,6 +265,7 @@ def load_txn(conn: sqlite3.Connection, txn_id: int) -> TxnView | None:
         status=status.state,
         allocated=status.allocated,
         partner_account=row["partner_account"],
+        partner_description=row["partner_description"],
         allocations=allocations,
         settlements=tuple(settlements(conn, fund_ids=settlement_funds)) if settlement_funds else (),
         suggested_category=_suggested_name(conn, txn_id)

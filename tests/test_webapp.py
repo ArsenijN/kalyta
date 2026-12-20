@@ -16,6 +16,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from kalyta.bot import logic
 from kalyta.bot.app import BotContext, app_listener, publish_commands
 from kalyta.ledger import AllocationState, allocation_status
+from kalyta.transfers import link_own_transfers
 from kalyta.webapp.api import WebApp, add_routes
 from kalyta.webapp.auth import MAX_AGE, AuthError, sign, verify_init_data
 from tests.bot_helpers import OWNER, T0, FakeBot, allocations, op
@@ -317,4 +318,19 @@ def test_a_change_in_the_app_updates_the_chat(conn: sqlite3.Connection, w: dict[
 def test_menu_button_opens_the_app(conn: sqlite3.Connection) -> None:
     bot = FakeBot()
     asyncio.run(publish_commands(bot, BotContext(conn, OWNER, app_url="https://k.example/app/")))
-    assert [name for name, _ in bot.calls] == ["SetMyCommands", "SetChatMenuButton"]
+    assert [name for name, _ in bot.calls][-1] == "SetChatMenuButton"
+
+
+def test_a_round_up_into_a_jar_is_one_line(conn: sqlite3.Connection, w: dict[str, int]) -> None:
+    card = op(conn, w["card"], "c1", T0, -440, description="На чорний день")
+    op(conn, w["save"], "j1", T0 + 2, 440, description="До 10₴")
+    link_own_transfers(conn)
+
+    async def scenario(client: TestClient) -> None:
+        listed = await get(client, "/api/txns")
+        assert [t["id"] for t in listed["items"]] == [card]
+        (line,) = listed["items"]
+        assert line["partner"] and line["partner_description"] == "До 10₴"
+        assert [t["id"] for t in (await get(client, "/api/txns?q=до 10"))["items"]] == [card]
+
+    run(conn, scenario)

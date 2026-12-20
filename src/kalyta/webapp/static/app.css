@@ -161,7 +161,16 @@ textarea { resize: vertical; min-height: 64px; }
 
 .toolbar { display: flex; gap: 8px; margin-bottom: 10px; }
 .toolbar input[type="search"] { flex: 2; }
-.toolbar input[type="month"] { flex: 1; min-width: 0; }
+.toolbar select {
+  flex: 1;
+  min-width: 0;
+  border: 1px solid var(--sep);
+  border-radius: 10px;
+  padding: 10px 8px;
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+}
 
 .monthnav { display: flex; align-items: center; justify-content: space-between; }
 .monthnav button { border: 0; background: none; color: var(--link); font-size: 24px; padding: 4px 14px; }
