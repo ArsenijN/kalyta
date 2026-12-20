@@ -391,6 +391,30 @@ def cmd_categories(settings: Settings, args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_fund_from_person(settings: Settings, args: argparse.Namespace) -> int:
+    """A name added as a person by mistake becomes the owner's fund, with its history."""
+    from kalyta.settlements import convert_to_fund
+
+    conn = _open_db(settings)
+    try:
+        wanted = " ".join(args.name.split()).casefold()
+        rows = conn.execute("SELECT id, name FROM person WHERE is_self = 0").fetchall()
+        hits = [r for r in rows if r["name"].casefold() == wanted]
+        if not hits:
+            raise SystemExit(f"немає людини «{args.name}»")
+        try:
+            fund_id = convert_to_fund(conn, int(hits[0]["id"]), FundKind(args.kind))
+        except LedgerError as exc:
+            raise SystemExit(str(exc)) from None
+        balance = conn.execute(
+            "SELECT balance FROM fund_balance WHERE fund_id = ?", (fund_id,)
+        ).fetchone()[0]
+        print(f"«{hits[0]['name']}» тепер фонд ({args.kind}), баланс {format_money(balance)}")
+    finally:
+        conn.close()
+    return 0
+
+
 async def cmd_serve(settings: Settings, _: argparse.Namespace) -> int:
     """Webhook receiver and, when TG_BOT_TOKEN is set, the Telegram bot, in one process."""
     from kalyta.bot.app import (
@@ -524,6 +548,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     counted.add_argument("--not-counted", dest="counted", action="store_false")
     cat.set_defaults(func=cmd_categories)
+
+    fp = sub.add_parser("fund-from-person", help="«людину», додану помилково, зробити вашим фондом")
+    fp.add_argument("name", help="ім'я, як його показує /debts")
+    fp.add_argument(
+        "--kind",
+        default="target",
+        choices=("target", "allowance", "personal", "savings"),
+        help="тип фонду (типово target — цільовий)",
+    )
+    fp.set_defaults(func=cmd_fund_from_person)
 
     sub.add_parser("serve", help="сервіс: вебхук monobank і Telegram-бот").set_defaults(
         func=cmd_serve

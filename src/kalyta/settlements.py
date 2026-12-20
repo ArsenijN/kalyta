@@ -178,3 +178,56 @@ def suggested_settlement(conn: sqlite3.Connection, txn_id: int) -> Settlement | 
     fund_id = settlement_fund(conn, int(row["person_id"]))
     found = settlements(conn, fund_ids={fund_id})
     return found[0] if found else None
+
+
+def convert_to_fund(conn: sqlite3.Connection, person_id: int, kind: FundKind) -> int:
+    """Turn a "person" that was meant to be a fund of mine into that fund.
+
+    The settlement fund keeps its id, so every allocation and debt record stays
+    with it and the balance is unchanged; it becomes the owner's fund named
+    like the person, and the person record goes away. Refused if the person is
+    referenced anywhere else, so nothing is lost silently.
+    """
+    me = self_person(conn)
+    if me is None or person_id == me:
+        raise LedgerError("only a person other than the owner can be converted")
+    with transaction(conn):
+        person = conn.execute("SELECT name FROM person WHERE id = ?", (person_id,)).fetchone()
+        if person is None:
+            raise LedgerError(f"person {person_id} does not exist")
+        fund = conn.execute(
+            "SELECT id FROM fund WHERE owner_id = ? AND is_settlement = 1 AND status = 'open'",
+            (person_id,),
+        ).fetchone()
+        if fund is None:
+            raise LedgerError(f"«{person['name']}» has no open settlement")
+        fund_id = int(fund["id"])
+        other_funds = conn.execute(
+            "SELECT count(*) FROM fund WHERE owner_id = ? AND id <> ?", (person_id, fund_id)
+        ).fetchone()[0]
+        other_parts = conn.execute(
+            "SELECT count(*) FROM allocation WHERE beneficiary_id = ? AND fund_id <> ?",
+            (person_id, fund_id),
+        ).fetchone()[0]
+        if other_funds or other_parts:
+            raise LedgerError(
+                f"«{person['name']}» is used elsewhere ({other_funds} other funds,"
+                f" {other_parts} other allocations); not converting"
+            )
+        clash = conn.execute(
+            "SELECT 1 FROM fund WHERE name = ? AND status = 'open' AND id <> ?",
+            (person["name"], fund_id),
+        ).fetchone()
+        if clash:
+            raise LedgerError(f"an open fund named «{person['name']}» already exists")
+        conn.execute(
+            "UPDATE fund SET is_settlement = 0, kind = ?, owner_id = ?, name = ? WHERE id = ?",
+            (FundKind(kind).value, me, person["name"], fund_id),
+        )
+        # Spending from my own fund is for me (as a one-tap allocation would say).
+        conn.execute(
+            "UPDATE allocation SET beneficiary_id = ? WHERE fund_id = ? AND beneficiary_id = ?",
+            (me, fund_id, person_id),
+        )
+        conn.execute("DELETE FROM person WHERE id = ?", (person_id,))  # counterparties cascade
+    return fund_id

@@ -10,8 +10,9 @@ import pytest
 from kalyta.bot import logic
 from kalyta.bot.app import BotContext, build_dispatcher, keyboard
 from kalyta.bot.parse import ParseError, parse_allocation
-from kalyta.ledger import LedgerError, create_person, fund_balance
+from kalyta.ledger import FundKind, LedgerError, create_person, fund_balance
 from kalyta.settlements import (
+    convert_to_fund,
     counterparty_key,
     record_debt,
     settlement_fund,
@@ -162,9 +163,9 @@ def test_unknown_name_in_reply_offers_to_add_the_person(
     async def go() -> None:
         dp = build_dispatcher(ctx)
         await dp.feed_update(bot, update(1, text="бабуся", reply_to=700))
-        (key,) = ctx.pending
+        _as_fund, as_person = sorted(ctx.pending)  # two choices: a fund or a person
         assert conn.execute("SELECT count(*) FROM person WHERE name = 'Бабуся'").fetchone()[0] == 0
-        await dp.feed_update(bot, update(2, data=f"p:{key}", message_id=950))
+        await dp.feed_update(bot, update(2, data=f"p:{as_person}", message_id=950))
 
     asyncio.run(go())
     granny = conn.execute("SELECT id FROM person WHERE name = 'Бабуся'").fetchone()[0]
@@ -197,3 +198,54 @@ def test_owe_and_debts_commands(conn: sqlite3.Connection, w: dict[str, int]) -> 
     assert report.index("Друг") < report.index("Тітка")  # bigger debt first
     note = conn.execute("SELECT note FROM fund_transfer ORDER BY id LIMIT 1").fetchone()[0]
     assert note == "за телефон"
+
+
+def test_unknown_name_can_become_a_fund(conn: sqlite3.Connection, w: dict[str, int]) -> None:
+    t = op(conn, w["card"], "c1", T0, 150_000, mcc=4829)
+    logic.remember_message(conn, OWNER, 700, t)
+    bot = FakeBot()
+    ctx = BotContext(conn, OWNER)
+
+    async def go() -> None:
+        dp = build_dispatcher(ctx)
+        await dp.feed_update(bot, update(1, text="особисті 1000, тусовка", reply_to=700))
+        as_fund, _as_person = sorted(ctx.pending)
+        await dp.feed_update(bot, update(2, data=f"p:{as_fund}", message_id=950))
+
+    asyncio.run(go())
+    fund = conn.execute(
+        "SELECT id, kind, is_settlement, owner_id FROM fund WHERE name = 'Тусовка'"
+    ).fetchone()
+    assert tuple(fund[1:]) == ("target", 0, w["me"])
+    assert allocations(conn, t)[1] == (50_000, fund[0], None, None)
+    assert conn.execute("SELECT count(*) FROM person WHERE name = 'Тусовка'").fetchone()[0] == 0
+    assert not ctx.pending  # the other choice went with it
+
+
+def test_person_added_by_mistake_becomes_a_fund(
+    conn: sqlite3.Connection, w: dict[str, int]
+) -> None:
+    party = create_person(conn, "Тусовка")
+    income = op(conn, w["card"], "c1", T0, 150_000, mcc=4829)
+    logic.allocate_text(conn, income, parse_allocation("тусовка"))
+    spent = op(conn, w["card"], "c2", T0 + 60, -32_500, mcc=5812)
+    logic.allocate_text(conn, spent, parse_allocation("тусовка"))
+    record_debt(conn, party, 1_000, i_owe=True, time=T0 + 90)
+    fund = settlement_fund(conn, party)
+    before = fund_balance(conn, fund)
+
+    assert convert_to_fund(conn, party, FundKind.TARGET) == fund
+    row = conn.execute("SELECT name, kind, owner_id, is_settlement FROM fund WHERE id = ?", (fund,))
+    assert tuple(row.fetchone()) == ("Тусовка", "target", w["me"], 0)
+    assert fund_balance(conn, fund) == before  # every allocation and transfer kept
+    assert allocations(conn, spent)[0][2] == w["me"]  # spending from my fund is for me
+    assert conn.execute("SELECT count(*) FROM person WHERE id = ?", (party,)).fetchone()[0] == 0
+    assert settlements(conn) == []
+    assert "Тусовка" in {f.name for f in logic.fund_choices(conn)}
+
+
+def test_converting_a_real_person_is_refused(conn: sqlite3.Connection, w: dict[str, int]) -> None:
+    with pytest.raises(LedgerError):
+        convert_to_fund(conn, w["aunt"], FundKind.TARGET)  # no settlement yet
+    with pytest.raises(LedgerError):
+        convert_to_fund(conn, w["me"], FundKind.TARGET)

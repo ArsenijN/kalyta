@@ -41,7 +41,15 @@ from kalyta import deduction, settlements
 from kalyta.bot import logic
 from kalyta.bot.parse import ParseError, parse_allocation
 from kalyta.categories import add_category
-from kalyta.ledger import AllocationState, CategoryKind, LedgerError, get_or_create_person
+from kalyta.ledger import (
+    AllocationState,
+    CategoryKind,
+    FundKind,
+    LedgerError,
+    create_fund,
+    get_or_create_person,
+    self_person,
+)
 
 log = logging.getLogger(__name__)
 
@@ -119,8 +127,9 @@ class BotContext:
 @dataclass(frozen=True, slots=True)
 class PendingName:
     name: str
-    create: Callable[[], object]  # adds the person or the category
+    create: Callable[[], object]  # adds the fund, the person or the category
     retry: Callable[[], Awaitable[None]]
+    group: int  # the other choices offered for the same name
 
 
 def keyboard(conn: sqlite3.Connection, txn_id: int) -> InlineKeyboardMarkup:
@@ -341,33 +350,51 @@ def build_dispatcher(ctx: BotContext) -> Dispatcher:
             return
         await query.answer("Лишилось у /todo")
 
+    def new_fund(name: str) -> int:
+        me = self_person(ctx.conn)
+        if me is None:
+            raise LedgerError("спершу налаштуйте власника (kalyta-admin setup)")
+        return create_fund(ctx.conn, name, me, FundKind.TARGET)
+
     async def offer_new_person(
         message: Message,
         exc: logic.UnknownNameError,
         retry: Callable[[], Awaitable[None]],
         target: logic.MessageTarget | None = None,
     ) -> None:
-        key = next(ctx.pending_ids)
         name = _person_name(exc.name)
+        options: list[tuple[str, Callable[[], object]]] = []
         if exc.kind == "category" and target is not None:
             amount = ctx.conn.execute(
                 "SELECT amount FROM txn WHERE id = ?", (target.txn_id,)
             ).fetchone()[0]
             kind = CategoryKind.INCOME if amount > 0 else CategoryKind.EXPENSE
             name = " ".join(name.replace("_", " ").split())
-            create: Callable[[], object] = lambda: add_category(ctx.conn, name, kind)  # noqa: E731
-            label = f"➕ Нова категорія «{name}»"
+            options.append(
+                (f"➕ Нова категорія «{name}»", lambda: add_category(ctx.conn, name, kind))
+            )
             hint = "Якщо це нова категорія — додайте її."
         else:
-            create = lambda: get_or_create_person(ctx.conn, name)  # noqa: E731
-            label = f"➕ Нова людина «{name}»"
-            hint = "Якщо це людина, з якою ведеться розрахунок, — додайте її."
-        ctx.pending[key] = PendingName(name, create, retry)
+            if target is not None:  # in an allocation a new name may be a fund, too
+                options.append((f"➕ Новий фонд «{name}»", lambda: new_fund(name)))
+                hint = (
+                    "Фонд — гроші з певною метою (ваші чи чиїсь). Людина — розрахунок"
+                    " «хто кому винен» із нею."
+                )
+            else:
+                hint = "Якщо це людина, з якою ведеться розрахунок, — додайте її."
+            options.append(
+                (f"➕ Нова людина «{name}»", lambda: get_or_create_person(ctx.conn, name))
+            )
+        group = next(ctx.pending_ids)
+        buttons = []
+        for label, create in options:
+            key = next(ctx.pending_ids)
+            ctx.pending[key] = PendingName(name, create, retry, group)
+            buttons.append([InlineKeyboardButton(text=label, callback_data=f"p:{key}")])
         while len(ctx.pending) > MAX_PENDING:  # unanswered offers: keep the newest
             del ctx.pending[next(iter(ctx.pending))]
-        markup = InlineKeyboardMarkup(
-            inline_keyboard=[[InlineKeyboardButton(text=label, callback_data=f"p:{key}")]]
-        )
+        markup = InlineKeyboardMarkup(inline_keyboard=buttons)
         sent = await message.reply(f"⚠️ {html.escape(str(exc))}\n{hint}", reply_markup=markup)
         if target is not None:
             remember_aside(sent, target)
@@ -437,6 +464,8 @@ def build_dispatcher(ctx: BotContext) -> Dispatcher:
         if pending is None:
             await query.answer("Це вже неактуально — напишіть ще раз", show_alert=True)
             return
+        for key in [k for k, p in ctx.pending.items() if p.group == pending.group]:
+            ctx.pending.pop(key)
         try:
             pending.create()
         except LedgerError as exc:
