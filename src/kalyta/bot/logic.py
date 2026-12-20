@@ -18,6 +18,7 @@ from kalyta.bot.parse import ParseError, TextPart
 from kalyta.categories import (
     AmbiguousCategoryError,
     CategoryNotFoundError,
+    add_category,
     find_category,
     learn_category,
     recategorize,
@@ -31,7 +32,9 @@ from kalyta.ledger import (
     AllocationState,
     CategoryKind,
     FundKind,
+    LedgerError,
     allocation_status,
+    create_fund,
     personal_fund,
     self_person,
     set_allocations,
@@ -63,6 +66,18 @@ class FundChoice:
 
 
 @dataclass(frozen=True, slots=True)
+class AllocationLine:
+    """One part of a split as shown to the owner."""
+
+    label: str  # the fund, or the person for a settlement
+    amount: int  # signed, like the transaction
+    settlement: bool
+    beneficiary: str | None  # who it was for, when not obvious from the label
+    note: str | None
+    category: str | None
+
+
+@dataclass(frozen=True, slots=True)
 class TxnView:
     id: int
     account_name: str
@@ -75,7 +90,7 @@ class TxnView:
     status: AllocationState
     allocated: int
     partner_account: str | None  # other side of an own transfer
-    allocations: tuple[str, ...]
+    allocations: tuple[AllocationLine, ...]
     settlements: tuple[Settlement, ...] = ()
     suggested_category: str | None = None
     hint: str | None = None  # how to allocate this kind of transaction
@@ -165,7 +180,7 @@ def load_txn(conn: sqlite3.Connection, txn_id: int) -> TxnView | None:
         return None
     status = allocation_status(conn, txn_id)
     allocations = tuple(
-        _describe_allocation(r)
+        _allocation_line(r)
         for r in conn.execute(
             "SELECT al.amount, f.name AS fund, f.is_settlement, o.name AS owner,"
             " p.name AS person, al.note, c.name AS category"
@@ -249,15 +264,28 @@ def _suggested_name(conn: sqlite3.Connection, txn_id: int) -> str | None:
     return conn.execute("SELECT name FROM category WHERE id = ?", (category_id,)).fetchone()[0]
 
 
-def _describe_allocation(r: sqlite3.Row) -> str:
-    if r["is_settlement"]:
-        label, extra = "👤 " + html.escape(r["owner"]), r["note"]
-    else:
-        label = html.escape(r["fund"])
-        extra = ", ".join(x for x in (r["person"], r["note"]) if x)
+def _allocation_line(r: sqlite3.Row) -> AllocationLine:
+    settlement = bool(r["is_settlement"])
+    return AllocationLine(
+        label=r["owner"] if settlement else r["fund"],
+        amount=int(r["amount"]),
+        settlement=settlement,
+        beneficiary=None if settlement else r["person"],
+        note=r["note"],
+        category=r["category"],
+    )
+
+
+def describe_allocation(a: AllocationLine) -> str:
+    label = ("👤 " if a.settlement else "") + html.escape(a.label)
+    extra = ", ".join(x for x in (a.beneficiary, a.note) if x)
     tail = f" ({html.escape(extra)})" if extra else ""
-    category = f" · {html.escape(r['category'])}" if r["category"] else ""
-    return f"{label} {format_money(abs(r['amount']))}{category}{tail}"
+    category = f" · {html.escape(a.category)}" if a.category else ""
+    return f"{label} {format_money(abs(a.amount))}{category}{tail}"
+
+
+def describe_allocations(view: TxnView) -> str:
+    return "; ".join(describe_allocation(a) for a in view.allocations)
 
 
 def settlement_line(s: Settlement) -> str:
@@ -293,7 +321,7 @@ def render(view: TxnView) -> str:
     if view.hint:
         lines.append(f"<i>💡 {view.hint}</i>")
     if view.status is AllocationState.BALANCED:
-        lines.append("✓ " + "; ".join(view.allocations))
+        lines.append("✓ " + describe_allocations(view))
         lines.extend(settlement_line(s) for s in view.settlements)
     elif view.status is AllocationState.UNBALANCED:
         lines.append(
@@ -485,6 +513,32 @@ def _resolve_name(
     )
 
 
+def new_fund(conn: sqlite3.Connection, typed: str) -> int:
+    """A new target fund of the owner's, named as typed."""
+    me = self_person(conn)
+    if me is None:
+        raise LedgerError("спершу налаштуйте власника (kalyta-admin setup)")
+    return create_fund(conn, person_name(typed), me, FundKind.TARGET)
+
+
+def new_category(conn: sqlite3.Connection, typed: str, txn_id: int) -> int:
+    """A category of the transaction's kind (income or expense), named as typed."""
+    amount = conn.execute("SELECT amount FROM txn WHERE id = ?", (txn_id,)).fetchone()[0]
+    kind = CategoryKind.INCOME if amount > 0 else CategoryKind.EXPENSE
+    return add_category(conn, category_name(typed), kind)
+
+
+def category_name(typed: str) -> str:
+    """ "кава_вдома" -> "Кава вдома"."""
+    return person_name(typed.replace("_", " "))
+
+
+def person_name(typed: str) -> str:
+    """How a typed name is stored: "мама" -> "Мама"."""
+    cleaned = " ".join(typed.split())
+    return cleaned[:1].upper() + cleaned[1:]
+
+
 def _people(conn: sqlite3.Connection) -> list[tuple[int, str]]:
     return [(r["id"], r["name"]) for r in conn.execute("SELECT id, name FROM person")]
 
@@ -582,6 +636,18 @@ def txn_for_message(conn: sqlite3.Connection, chat_id: int, message_id: int) -> 
     return None if target is None else target.txn_id
 
 
+def txn_messages(conn: sqlite3.Connection, chat_id: int, txn_id: int) -> list[int]:
+    """Messages that show a transaction (its announcement, a /todo queue on it)."""
+    return [
+        int(r[0])
+        for r in conn.execute(
+            "SELECT message_id FROM bot_message"
+            " WHERE chat_id = ? AND txn_id = ? AND role = 'txn' ORDER BY message_id",
+            (chat_id, txn_id),
+        )
+    ]
+
+
 def take_asides(conn: sqlite3.Connection, chat_id: int, txn_id: int) -> list[int]:
     """Prompts and asides of a transaction, forgotten here; the caller deletes them."""
     with transaction(conn):
@@ -604,7 +670,7 @@ def result_summary(view: TxnView) -> str:
     """One block saying how a transaction was just allocated (for the /todo queue)."""
     lines = [
         f"✓ {html.escape(view.description)} {format_money(view.amount, sign=True)}: "
-        + "; ".join(view.allocations)
+        + describe_allocations(view)
     ]
     lines.extend(settlement_line(s) for s in view.settlements)
     return "\n".join(lines)
@@ -658,24 +724,31 @@ _MINE = (
 )
 
 
-def month_report(conn: sqlite3.Connection, year: int, month: int) -> str:
+@dataclass(frozen=True, slots=True)
+class MonthTotals:
+    year: int
+    month: int
+    expense: list[tuple[str, int]]  # category, amount spent (positive), largest first
+    income: list[tuple[str, int]]
+    held: int  # spent from other people's money and settlements
+
+    @property
+    def title(self) -> str:
+        return f"{MONTHS[self.month - 1].capitalize()} {self.year}"
+
+
+def month_totals(conn: sqlite3.Connection, year: int, month: int) -> MonthTotals:
     me = self_person(conn)
     start, end = month_bounds(year, month)
-    lines = [f"<b>{MONTHS[month - 1].capitalize()} {year}</b>"]
-    for title, sign in (("Витрати", "<"), ("Доходи", ">")):
+    groups: dict[str, list[tuple[str, int]]] = {}
+    for key, sign in (("expense", "<"), ("income", ">")):
         rows = conn.execute(
             "SELECT coalesce(c.name, 'Без категорії') AS name, sum(al.amount) AS total"
             + _MINE
             + f" AND al.amount {sign} 0 GROUP BY c.id ORDER BY abs(sum(al.amount)) DESC",
             (me, start, end),
         ).fetchall()
-        total = sum(int(r["total"]) for r in rows)
-        lines.append(f"\n<b>{title}: {format_money(abs(total))}</b>")
-        lines.extend(
-            f"{html.escape(r['name'])}: {format_money(abs(int(r['total'])))}" for r in rows
-        )
-        if not rows:
-            lines.append("—")
+        groups[key] = [(r["name"], abs(int(r["total"]))) for r in rows]
     held = conn.execute(
         "SELECT coalesce(sum(-al.amount), 0) FROM allocation al JOIN txn t ON t.id = al.txn_id"
         " JOIN fund f ON f.id = al.fund_id"
@@ -683,8 +756,19 @@ def month_report(conn: sqlite3.Connection, year: int, month: int) -> str:
         "   AND t.time >= ? AND t.time < ?",
         (me, start, end),
     ).fetchone()[0]
-    if held:
-        lines.append(f"\nВитрачено з чужих грошей і розрахунків: {format_money(held)}")
+    return MonthTotals(year, month, groups["expense"], groups["income"], int(held))
+
+
+def month_report(conn: sqlite3.Connection, year: int, month: int) -> str:
+    totals = month_totals(conn, year, month)
+    lines = [f"<b>{totals.title}</b>"]
+    for title, rows in (("Витрати", totals.expense), ("Доходи", totals.income)):
+        lines.append(f"\n<b>{title}: {format_money(sum(t for _, t in rows))}</b>")
+        lines.extend(f"{html.escape(name)}: {format_money(total)}" for name, total in rows)
+        if not rows:
+            lines.append("—")
+    if totals.held:
+        lines.append(f"\nВитрачено з чужих грошей і розрахунків: {format_money(totals.held)}")
     _, pending = todo(conn, limit=0)
     if pending:
         lines.append(f"\nНерозподілених операцій (усього): {pending} — /todo")
@@ -712,7 +796,7 @@ def find_report(conn: sqlite3.Connection, query: str, *, limit: int = 15) -> str
         assert view is not None
         when = datetime.fromtimestamp(view.time, LOCAL_TZ).strftime("%d.%m.%y")
         if view.status is AllocationState.BALANCED:
-            state = "; ".join(view.allocations)
+            state = describe_allocations(view)
         elif view.status is AllocationState.CANCELLED:
             state = "скасовано банком"
         else:
@@ -725,10 +809,22 @@ def find_report(conn: sqlite3.Connection, query: str, *, limit: int = 15) -> str
     return "\n".join(lines)
 
 
-def settlement_history(conn: sqlite3.Connection, person_id: int, *, limit: int = 20) -> str:
+@dataclass(frozen=True, slots=True)
+class SettlementEvent:
+    time: int
+    amount: int  # > 0: I took the person's money (owe more); < 0: the other way
+    what: str
+    note: str | None
+    running: int  # the balance after this event
+
+
+def settlement_events(
+    conn: sqlite3.Connection, person_id: int
+) -> tuple[Settlement, list[SettlementEvent]]:
+    """A person's settlement and everything that moved it, oldest first."""
     fund_id = settlement_fund(conn, person_id)
     (state,) = settlements(conn, fund_ids={fund_id})
-    events = conn.execute(
+    rows = conn.execute(
         "SELECT t.time AS time, al.amount AS amount, t.description AS what, al.note AS note"
         " FROM allocation al JOIN txn t ON t.id = al.txn_id WHERE al.fund_id = ?"
         " UNION ALL"
@@ -738,16 +834,24 @@ def settlement_history(conn: sqlite3.Connection, person_id: int, *, limit: int =
         " ORDER BY time",
         (fund_id, fund_id, fund_id),
     ).fetchall()
-    lines = [f"<b>Розрахунок: {html.escape(state.person)}</b>"]
     running = 0
+    events = []
+    for r in rows:
+        running += int(r["amount"])
+        events.append(SettlementEvent(r["time"], int(r["amount"]), r["what"], r["note"], running))
+    return state, events
+
+
+def settlement_history(conn: sqlite3.Connection, person_id: int, *, limit: int = 20) -> str:
+    state, events = settlement_events(conn, person_id)
+    lines = [f"<b>Розрахунок: {html.escape(state.person)}</b>"]
     shown: list[str] = []
     for e in events:
-        running += int(e["amount"])
-        when = datetime.fromtimestamp(e["time"], LOCAL_TZ).strftime("%d.%m.%y")
-        note = f" ({html.escape(e['note'])})" if e["note"] else ""
+        when = datetime.fromtimestamp(e.time, LOCAL_TZ).strftime("%d.%m.%y")
+        note = f" ({html.escape(e.note)})" if e.note else ""
         shown.append(
-            f"{when} {format_money(int(e['amount']), sign=True)} {html.escape(e['what'])}{note}"
-            f" → {format_money(running, sign=True)}"
+            f"{when} {format_money(e.amount, sign=True)} {html.escape(e.what)}{note}"
+            f" → {format_money(e.running, sign=True)}"
         )
     if len(shown) > limit:
         lines.append(f"… ще {len(shown) - limit} раніше")

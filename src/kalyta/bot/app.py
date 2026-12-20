@@ -34,21 +34,19 @@ from aiogram.types import (
     ForceReply,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    MenuButtonDefault,
+    MenuButtonWebApp,
     Message,
+    WebAppInfo,
 )
 
 from kalyta import deduction, settlements
 from kalyta.bot import logic
 from kalyta.bot.parse import ParseError, parse_allocation
-from kalyta.categories import add_category
 from kalyta.ledger import (
     AllocationState,
-    CategoryKind,
-    FundKind,
     LedgerError,
-    create_fund,
     get_or_create_person,
-    self_person,
 )
 from kalyta.money import format_money
 
@@ -71,6 +69,7 @@ HELP = (
     "<b>Категорії</b> — хештегом у частині: <code>мама 113,50 хліб #продукти, я #кафе</code>."
     " Категорію я підставляю сам (за магазином і вашими попередніми рішеннями) — її видно"
     " рядком 🏷. Змінити вже розподілене: відповісти лише хештегом, <code>#кафе</code>.\n\n"
+    "/app — застосунок: розподіл, баланси, звіти без зайвих повідомлень\n"
     "/guide — шпаргалка для типових випадків\n"
     "/todo — що ще не розподілено (по одній, у тому самому повідомленні)\n"
     "/funds — баланси фондів\n"
@@ -109,6 +108,7 @@ GUIDE = (
 
 
 COMMANDS = (
+    ("app", "Відкрити застосунок"),
     ("todo", "Що ще не розподілено"),
     ("funds", "Баланси фондів"),
     ("month", "Витрати й доходи за місяць"),
@@ -123,17 +123,49 @@ COMMANDS = (
 )
 
 
-async def publish_commands(bot: Bot, conn: sqlite3.Connection | None = None) -> None:
-    """The command menu next to the input field; a failure only costs the menu.
+async def publish_commands(bot: Bot, ctx: BotContext | None = None) -> None:
+    """The command menu and the menu button; a failure only costs the menu.
 
-    /tithe is listed only while the deduction is on.
+    /tithe is listed only while the deduction is on, /app only with a Mini App
+    URL, which also becomes the owner's menu button.
     """
-    enabled = conn is not None and deduction.config(conn) is not None
-    shown = [(c, d) for c, d in COMMANDS if c != "tithe" or enabled]
+    tithe = ctx is not None and deduction.config(ctx.conn) is not None
+    app_url = ctx.app_url if ctx is not None else None
+    hidden = {"tithe"} if not tithe else set()
+    if app_url is None:
+        hidden.add("app")
+    shown = [(c, d) for c, d in COMMANDS if c not in hidden]
     try:
         await bot.set_my_commands([BotCommand(command=c, description=d) for c, d in shown])
+        if ctx is not None and ctx.owner_id is not None:
+            button: MenuButtonWebApp | MenuButtonDefault = (
+                MenuButtonDefault()
+                if app_url is None
+                else MenuButtonWebApp(text="Калита", web_app=WebAppInfo(url=app_url))
+            )
+            await bot.set_chat_menu_button(chat_id=ctx.owner_id, menu_button=button)
     except TelegramAPIError as exc:
         log.warning("could not publish the command menu: %s", exc)
+
+
+def app_listener(bot: Bot, ctx: BotContext) -> Callable[[int], None]:
+    """What the Mini App calls after a change: the chat catches up in the background."""
+    running: set[asyncio.Task[None]] = set()
+
+    async def refresh(txn_id: int) -> None:
+        if ctx.owner_id is None:
+            return
+        try:
+            await _after_allocation(bot, ctx, ctx.owner_id, txn_id, None)
+        except TelegramAPIError as exc:
+            log.warning("could not update the chat after a change in the app: %s", exc)
+
+    def changed(txn_id: int) -> None:
+        task = asyncio.get_running_loop().create_task(refresh(txn_id))
+        running.add(task)
+        task.add_done_callback(running.discard)
+
+    return changed
 
 
 @dataclass
@@ -149,6 +181,7 @@ class BotContext:
     # "add this person?" offers: key -> name and the action to repeat once added
     pending: dict[int, PendingName] = field(default_factory=dict)
     pending_ids: Iterator[int] = field(default_factory=itertools.count)
+    app_url: str | None = None  # the Mini App, when the service has a public URL
 
 
 @dataclass(frozen=True, slots=True)
@@ -209,23 +242,25 @@ async def _after_allocation(
 ) -> None:
     """Bring every message that shows this transaction up to date.
 
-    ``origin`` is the transaction message the action came from: it loses its
-    buttons and shows the result. Open /todo queues move on, since the
+    ``origin`` is the transaction message the action came from (None when it
+    came from the Mini App). Every message announcing the transaction loses
+    its buttons and shows the result. Open /todo queues move on, since the
     transaction they show may be the one just allocated; a queue the action
     came from says on top how the item was allocated.
     """
     # Prompts and asides of this transaction are done with, whichever way it was decided.
     await _delete(bot, chat_id, logic.take_asides(ctx.conn, chat_id, txn_id))
     view = logic.load_txn(ctx.conn, txn_id)
-    if view is not None and origin is not None:
-        if origin in ctx.queues:
+    if view is not None:
+        if origin is not None and origin in ctx.queues:
             ctx.queue_notes[origin] = logic.result_summary(view)
-        else:
+        shown = {origin, *logic.txn_messages(ctx.conn, chat_id, txn_id)} - {None, *ctx.queues}
+        for message_id in sorted(m for m in shown if m is not None):
             with contextlib.suppress(TelegramBadRequest):  # "message is not modified" etc.
                 await bot.edit_message_text(
                     text=logic.render(view),
                     chat_id=chat_id,
-                    message_id=origin,
+                    message_id=message_id,
                     reply_markup=_markup_for(ctx.conn, view),
                 )
     for queue_id in list(ctx.queues):
@@ -272,12 +307,6 @@ def _plain_amount(kop: int) -> str:
     return f"{kop // 100}" + (f",{kop % 100:02d}" if kop % 100 else "")
 
 
-def _person_name(typed: str) -> str:
-    """How a typed name is stored: "мама" -> "Мама"."""
-    cleaned = " ".join(typed.split())
-    return cleaned[:1].upper() + cleaned[1:]
-
-
 def _txn_in(markup: InlineKeyboardMarkup) -> int:
     """The transaction a keyboard belongs to (every button carries it)."""
     data = markup.inline_keyboard[-1][0].callback_data or ""
@@ -294,6 +323,19 @@ def build_dispatcher(ctx: BotContext) -> Dispatcher:
     @owner.message(Command("help"))
     async def on_help(message: Message) -> None:
         await message.answer(HELP)
+
+    @owner.message(Command("app"))
+    async def on_app(message: Message) -> None:
+        if ctx.app_url is None:
+            await message.answer("Застосунок не налаштовано: потрібна KALYTA_PUBLIC_URL (https).")
+            return
+        app = WebAppInfo(url=ctx.app_url)
+        button = InlineKeyboardButton(text="📱 Відкрити Калиту", web_app=app)
+        await message.answer(
+            "Розподіл, баланси, розрахунки й звіти — у застосунку."
+            " Він також відкривається кнопкою меню біля поля вводу.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[button]]),
+        )
 
     @owner.message(Command("guide"))
     async def on_guide(message: Message) -> None:
@@ -396,33 +438,26 @@ def build_dispatcher(ctx: BotContext) -> Dispatcher:
             return
         await query.answer("Лишилось у /todo")
 
-    def new_fund(name: str) -> int:
-        me = self_person(ctx.conn)
-        if me is None:
-            raise LedgerError("спершу налаштуйте власника (kalyta-admin setup)")
-        return create_fund(ctx.conn, name, me, FundKind.TARGET)
-
     async def offer_new_person(
         message: Message,
         exc: logic.UnknownNameError,
         retry: Callable[[], Awaitable[None]],
         target: logic.MessageTarget | None = None,
     ) -> None:
-        name = _person_name(exc.name)
+        name = logic.person_name(exc.name)
         options: list[tuple[str, Callable[[], object]]] = []
         if exc.kind == "category" and target is not None:
-            amount = ctx.conn.execute(
-                "SELECT amount FROM txn WHERE id = ?", (target.txn_id,)
-            ).fetchone()[0]
-            kind = CategoryKind.INCOME if amount > 0 else CategoryKind.EXPENSE
-            name = " ".join(name.replace("_", " ").split())
+            name, txn_id = logic.category_name(exc.name), target.txn_id
             options.append(
-                (f"➕ Нова категорія «{name}»", lambda: add_category(ctx.conn, name, kind))
+                (
+                    f"➕ Нова категорія «{name}»",
+                    lambda: logic.new_category(ctx.conn, name, txn_id),
+                )
             )
             hint = "Якщо це нова категорія — додайте її."
         else:
             if target is not None:  # in an allocation a new name may be a fund, too
-                options.append((f"➕ Новий фонд «{name}»", lambda: new_fund(name)))
+                options.append((f"➕ Новий фонд «{name}»", lambda: logic.new_fund(ctx.conn, name)))
                 hint = (
                     "Фонд — гроші з певною метою (ваші чи чиїсь). Людина — розрахунок"
                     " «хто кому винен» із нею."
@@ -643,7 +678,7 @@ def make_bot(token: str) -> Bot:
     return Bot(token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 
 
-async def run_polling(bot: Bot, dp: Dispatcher, conn: sqlite3.Connection | None = None) -> None:
+async def run_polling(bot: Bot, dp: Dispatcher, ctx: BotContext | None = None) -> None:
     """Poll Telegram. Waits out outages at start-up; a rejected token disables only the bot.
 
     Returns normally when the bot cannot work (bad token), so the webhook keeps
@@ -653,7 +688,7 @@ async def run_polling(bot: Bot, dp: Dispatcher, conn: sqlite3.Connection | None 
         try:
             me = await bot.me()
             log.info("telegram bot @%s ready", me.username)
-            await publish_commands(bot, conn)
+            await publish_commands(bot, ctx)
             break
         except TelegramUnauthorizedError:
             log.error("TG_BOT_TOKEN was rejected by Telegram: the bot is disabled")

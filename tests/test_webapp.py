@@ -1,0 +1,320 @@
+"""The Mini App: launch-data checks, the JSON API, the page, and the bot side."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sqlite3
+from collections.abc import Awaitable, Callable
+from typing import Any
+from urllib.parse import urlencode
+
+import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
+
+from kalyta.bot import logic
+from kalyta.bot.app import BotContext, app_listener, publish_commands
+from kalyta.ledger import AllocationState, allocation_status
+from kalyta.webapp.api import WebApp, add_routes
+from kalyta.webapp.auth import MAX_AGE, AuthError, sign, verify_init_data
+from tests.bot_helpers import OWNER, T0, FakeBot, allocations, op
+
+TOKEN = "123456:" + "B" * 35
+NOW = T0 + 3600
+
+
+def launch_data(user: int = OWNER, *, at: int = NOW, token: str = TOKEN, **extra: str) -> str:
+    fields = {
+        "auth_date": str(at),
+        "query_id": "AAsynthetic",
+        "user": json.dumps({"id": user, "first_name": "T"}),
+        **extra,
+    }
+    return urlencode({**fields, "hash": sign(fields, token)})
+
+
+# --- launch data -------------------------------------------------------------
+
+
+def test_valid_launch_data_names_the_owner() -> None:
+    assert verify_init_data(launch_data(), TOKEN, OWNER, now=NOW) == OWNER
+
+
+@pytest.mark.parametrize(
+    ("data", "why"),
+    [
+        ("", "no launch data"),
+        (launch_data(token="999:" + "C" * 35), "bad signature"),
+        (launch_data(user=OWNER + 1), "not the owner"),
+        (launch_data(at=NOW - MAX_AGE - 1), "expired"),
+        (launch_data(at=NOW + 3600), "expired"),
+        (launch_data() + "&auth_date=1", "duplicate"),
+        (launch_data().replace("query_id=AAsynthetic", "query_id=AAforged"), "bad signature"),
+    ],
+)
+def test_bad_launch_data_is_refused(data: str, why: str) -> None:
+    with pytest.raises(AuthError, match=why):
+        verify_init_data(data, TOKEN, OWNER, now=NOW)
+
+
+# --- the API -----------------------------------------------------------------
+
+
+def run(
+    conn: sqlite3.Connection,
+    scenario: Callable[[TestClient], Awaitable[None]],
+    *,
+    token: str = TOKEN,
+    changed: list[int] | None = None,
+) -> None:
+    async def go() -> None:
+        app = web.Application()
+        add_routes(
+            app,
+            WebApp(
+                conn,
+                token,
+                OWNER,
+                on_allocated=(changed.append if changed is not None else lambda _: None),
+                clock=lambda: NOW,
+            ),
+        )
+        async with TestClient(TestServer(app)) as client:
+            await scenario(client)
+
+    asyncio.run(go())
+
+
+AUTH = {"Authorization": "tma " + launch_data()}
+
+
+async def get(client: TestClient, path: str, status: int = 200) -> Any:
+    response = await client.get(path, headers=AUTH)
+    assert response.status == status, await response.text()
+    return await response.json()
+
+
+async def post(client: TestClient, path: str, body: Any, status: int = 200) -> Any:
+    response = await client.post(path, json=body, headers=AUTH)
+    assert response.status == status, await response.text()
+    return await response.json()
+
+
+def test_every_endpoint_needs_the_owners_launch_data(
+    conn: sqlite3.Connection, w: dict[str, int]
+) -> None:
+    txn = op(conn, w["card"], "a1", T0, -5_000)
+    paths = ["/api/overview", "/api/txns?view=todo", f"/api/txns/{txn}", "/api/month"]
+    stranger = {"Authorization": "tma " + launch_data(user=OWNER + 1)}
+
+    async def scenario(client: TestClient) -> None:
+        for path in paths:
+            assert (await client.get(path)).status == 401
+            assert (await client.get(path, headers=stranger)).status == 401
+            bearer = {"Authorization": "Bearer " + launch_data()}
+            assert (await client.get(path, headers=bearer)).status == 401
+        sent = await client.post(f"/api/txns/{txn}/allocate", json={"fund_id": w["personal"]})
+        assert sent.status == 401
+
+    run(conn, scenario)
+    assert allocations(conn, txn) == []
+
+
+def test_without_a_bot_token_the_api_is_off(conn: sqlite3.Connection) -> None:
+    async def scenario(client: TestClient) -> None:
+        assert (await client.get("/api/overview", headers=AUTH)).status == 503
+
+    run(conn, scenario, token="")
+
+
+def test_overview_lists_funds_and_work_left(conn: sqlite3.Connection, w: dict[str, int]) -> None:
+    op(conn, w["card"], "a1", T0, -5_000)
+
+    async def scenario(client: TestClient) -> None:
+        data = await get(client, "/api/overview")
+        assert data["todo"] == 1
+        names = [f["name"] for f in data["funds"]]
+        assert "Чорний день" in names
+        assert data["settlements"] == []
+        assert data["deduction"] is None
+
+    run(conn, scenario)
+
+
+def test_one_tap_allocation_tells_the_bot(conn: sqlite3.Connection, w: dict[str, int]) -> None:
+    txn = op(conn, w["card"], "a1", T0, -5_000)
+    changed: list[int] = []
+
+    async def scenario(client: TestClient) -> None:
+        todo = await get(client, "/api/txns?view=todo")
+        assert [t["id"] for t in todo["items"]] == [txn]
+        detail = await get(client, f"/api/txns/{txn}")
+        assert any(c["fund_id"] == w["personal"] for c in detail["choices"])
+        assert detail["categories"]  # expense categories to pick from
+        done = await post(client, f"/api/txns/{txn}/allocate", {"fund_id": w["personal"]})
+        assert done["txn"]["status"] == "balanced"
+        assert done["txn"]["allocations"][0]["amount"] == -5_000
+        assert (await get(client, "/api/txns?view=todo"))["total"] == 0
+
+    run(conn, scenario, changed=changed)
+    assert changed == [txn]
+    assert allocations(conn, txn) == [(-5_000, w["personal"], w["me"], None)]
+
+
+def test_an_emergency_fund_needs_confirming(conn: sqlite3.Connection, w: dict[str, int]) -> None:
+    txn = op(conn, w["card"], "a1", T0, -5_000)
+
+    async def scenario(client: TestClient) -> None:
+        body = {"fund_id": w["emergency"]}
+        refused = await post(client, f"/api/txns/{txn}/allocate", body, status=400)
+        assert "крайній випадок" in refused["error"]
+        await post(client, f"/api/txns/{txn}/allocate", {**body, "confirmed": True})
+
+    run(conn, scenario)
+    assert allocation_status(conn, txn).state is AllocationState.BALANCED
+
+
+def test_unknown_name_can_become_a_person_then_the_text_applies(
+    conn: sqlite3.Connection, w: dict[str, int]
+) -> None:
+    txn = op(conn, w["card"], "a1", T0, -5_000)
+    text = {"text": "сусід 20 хліб; я"}
+    changed: list[int] = []
+
+    async def scenario(client: TestClient) -> None:
+        refused = await post(client, f"/api/txns/{txn}/allocate", text, status=400)
+        assert refused["unknown"] == {"name": "Сусід", "kind": "person"}
+        await post(client, "/api/names", {"kind": "person", "name": "Сусід"})
+        done = await post(client, f"/api/txns/{txn}/allocate", text)
+        assert [a["label"] for a in done["txn"]["allocations"]] == ["Сусід", "Особисті"]
+        overview = await get(client, "/api/overview")
+        (debt,) = overview["settlements"]
+        assert debt["person"] == "Сусід" and debt["balance"] == -2_000
+        history = await get(client, f"/api/people/{debt['person_id']}")
+        assert history["events"][0]["amount"] == -2_000
+
+    run(conn, scenario, changed=changed)
+    assert changed == [txn]  # the refused attempt changed nothing
+
+
+def test_unknown_name_can_become_a_fund(conn: sqlite3.Connection, w: dict[str, int]) -> None:
+    txn = op(conn, w["card"], "a1", T0, -5_000)
+
+    async def scenario(client: TestClient) -> None:
+        await post(client, f"/api/txns/{txn}/allocate", {"text": "ремонт"}, status=400)
+        await post(client, "/api/names", {"kind": "fund", "name": "ремонт"})
+        done = await post(client, f"/api/txns/{txn}/allocate", {"text": "ремонт"})
+        assert done["txn"]["allocations"][0]["label"] == "Ремонт"
+
+    run(conn, scenario)
+
+
+def test_category_tags_and_new_categories(conn: sqlite3.Connection, w: dict[str, int]) -> None:
+    pay = op(conn, w["card"], "in1", T0, 90_000, mcc=4829, description="Від: Замовник")
+
+    async def scenario(client: TestClient) -> None:
+        url = f"/api/txns/{pay}/allocate"
+        refused = await post(client, url, {"text": "я #ілюстрації"}, status=400)
+        assert refused["unknown"] == {"name": "Ілюстрації", "kind": "category"}
+        await post(client, "/api/names", {"kind": "category", "name": "Ілюстрації"}, status=400)
+        await post(client, "/api/names", {"kind": "category", "name": "Ілюстрації", "txn_id": pay})
+        await post(client, url, {"text": "я #ілюстрації"})
+        await post(client, url, {"text": "#робота"})  # only a tag: changes the category
+        detail = await get(client, f"/api/txns/{pay}")
+        assert detail["txn"]["allocations"][0]["category"] == "Робота"
+        assert "Ілюстрації" in [c["name"] for c in detail["categories"]]  # an income category
+
+    run(conn, scenario)
+
+
+def test_bad_requests_are_explained(conn: sqlite3.Connection, w: dict[str, int]) -> None:
+    txn = op(conn, w["card"], "a1", T0, -5_000)
+
+    async def scenario(client: TestClient) -> None:
+        url = f"/api/txns/{txn}/allocate"
+        assert "бракує" in (await post(client, url, {"text": "я 10"}, status=400))["error"]
+        await post(client, url, {"text": "  "}, status=400)
+        await post(client, url, {"text": "я " * 300}, status=400)
+        await post(client, url, {"fund_id": 99_999}, status=400)
+        await post(client, url, ["not", "an", "object"], status=400)
+        await get(client, "/api/txns/99999", status=404)
+        await get(client, "/api/month?month=2030-13", status=400)
+        await post(client, "/api/names", {"kind": "planet", "name": "Марс"}, status=400)
+
+    run(conn, scenario)
+    assert allocations(conn, txn) == []
+
+
+def test_search_and_month(conn: sqlite3.Connection, w: dict[str, int]) -> None:
+    lamp = op(conn, w["card"], "a1", T0, -5_000, description="Лампа і дріт")
+    op(conn, w["card"], "a2", T0 + 60, -7_000, description="Кава")
+    logic.allocate_whole(conn, lamp, w["personal"])
+    year, month = logic.parse_month("", now=T0)
+    which = f"{year:04d}-{month:02d}"
+
+    async def scenario(client: TestClient) -> None:
+        found = await get(client, "/api/txns?q=лампа")
+        assert [t["id"] for t in found["items"]] == [lamp]
+        assert (await get(client, f"/api/txns?month={which}"))["total"] == 2
+        report = await get(client, f"/api/month?month={which}")
+        assert report["expense"][0]["total"] == 5_000
+
+    run(conn, scenario)
+
+
+def test_looking_at_a_person_does_not_open_a_settlement(
+    conn: sqlite3.Connection, w: dict[str, int]
+) -> None:
+    async def scenario(client: TestClient) -> None:
+        await get(client, f"/api/people/{w['aunt']}", status=404)
+
+    run(conn, scenario)
+    assert conn.execute("SELECT count(*) FROM fund WHERE is_settlement = 1").fetchone()[0] == 0
+
+
+def test_the_page_is_served_locked_down(conn: sqlite3.Connection) -> None:
+    async def scenario(client: TestClient) -> None:
+        page = await client.get("/app/")
+        assert page.status == 200
+        assert "app.js" in await page.text()
+        csp = page.headers["Content-Security-Policy"]
+        assert "script-src 'self';" in csp
+        for asset in ("app.js", "app.css"):
+            assert (await client.get(f"/app/{asset}")).status == 200
+        assert (await client.get("/app/api.py")).status == 404
+        assert (await client.get("/app/%2e%2e%2fapi.py")).status == 404
+        moved = await client.get("/app", allow_redirects=False)
+        assert moved.status == 308
+        api = await client.get("/api/overview")
+        assert api.headers["Cache-Control"] == "no-store"
+
+    run(conn, scenario)
+
+
+# --- the bot side ------------------------------------------------------------
+
+
+def test_a_change_in_the_app_updates_the_chat(conn: sqlite3.Connection, w: dict[str, int]) -> None:
+    txn = op(conn, w["card"], "a1", T0, -5_000)
+    logic.remember_message(conn, OWNER, 700, txn)
+    logic.remember_message(conn, OWNER, 701, txn, role=logic.MessageRole.PROMPT, origin=700)
+    bot = FakeBot()
+
+    async def go() -> None:
+        changed = app_listener(bot, BotContext(conn, OWNER))
+        logic.allocate_whole(conn, txn, w["personal"])
+        changed(txn)
+        for _ in range(5):
+            await asyncio.sleep(0)
+
+    asyncio.run(go())
+    assert bot.deleted == [701]  # the open prompt is gone
+    edits = [text for name, text in bot.calls if name == "EditMessageText"]
+    assert len(edits) == 1 and "✓ Особисті" in edits[0]
+
+
+def test_menu_button_opens_the_app(conn: sqlite3.Connection) -> None:
+    bot = FakeBot()
+    asyncio.run(publish_commands(bot, BotContext(conn, OWNER, app_url="https://k.example/app/")))
+    assert [name for name, _ in bot.calls] == ["SetMyCommands", "SetChatMenuButton"]

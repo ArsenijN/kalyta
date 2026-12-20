@@ -419,33 +419,45 @@ async def cmd_serve(settings: Settings, _: argparse.Namespace) -> int:
     """Webhook receiver and, when TG_BOT_TOKEN is set, the Telegram bot, in one process."""
     from kalyta.bot.app import (
         BotContext,
+        app_listener,
         build_dispatcher,
         make_bot,
         notification_loop,
         run_polling,
     )
+    from kalyta.webapp.api import WebApp
+    from kalyta.webapp.api import add_routes as add_webapp_routes
 
     secret = settings.require_webhook_secret()
     conn = _open_db(settings)
-    ctx = BotContext(conn, settings.tg_owner_id)
-    runner = web.AppRunner(make_app(conn, secret, on_change=ctx.wake.set), access_log=None)
+    ctx = BotContext(conn, settings.tg_owner_id, app_url=settings.app_url())
+    bot = make_bot(settings.tg_bot_token) if settings.tg_bot_token else None
+    app = make_app(conn, secret, on_change=ctx.wake.set)
+    add_webapp_routes(
+        app,
+        WebApp(
+            conn,
+            settings.tg_bot_token,
+            settings.tg_owner_id,
+            on_allocated=app_listener(bot, ctx) if bot is not None else lambda _: None,
+        ),
+    )
+    runner = web.AppRunner(app, access_log=None)
     await runner.setup()
     tasks: list[asyncio.Task[None]] = []
-    bot = None
     dp = None
     exit_code = 0
     try:
         await web.TCPSite(runner, settings.host, settings.port).start()
         log.info("kalyta %s listening on %s:%d", __version__, settings.host, settings.port)
-        if settings.tg_bot_token:
-            bot = make_bot(settings.tg_bot_token)
+        if bot is not None:
             dp = build_dispatcher(ctx)
             if settings.tg_owner_id is None:
                 log.warning(
                     "TG_OWNER_ID is empty: the bot answers nobody. Message the bot once and"
                     " take your id from this log."
                 )
-            tasks.append(asyncio.create_task(run_polling(bot, dp, conn)))
+            tasks.append(asyncio.create_task(run_polling(bot, dp, ctx)))
             tasks.append(asyncio.create_task(notification_loop(bot, ctx)))
         else:
             log.info("TG_BOT_TOKEN is empty: running without the Telegram bot")

@@ -69,6 +69,12 @@ class Settings:
             raise ConfigError("KALYTA_WEBHOOK_SECRET must be URL-safe (letters, digits, - and _)")
         return self.webhook_secret
 
+    def app_url(self) -> str | None:
+        """The Telegram Mini App; Telegram opens only https pages."""
+        if not self.public_url.startswith("https://"):
+            return None
+        return f"{self.public_url}/app/"
+
     def webhook_url(self) -> str:
         if not self.public_url.startswith("https://"):
             raise ConfigError("KALYTA_PUBLIC_URL must be an https:// URL")
