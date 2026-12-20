@@ -75,3 +75,10 @@ def test_decimal_comma_is_not_a_separator(
     text: str, expected: list[tuple[str, int | None, str | None]]
 ) -> None:
     assert [(p.name, p.amount, p.note) for p in parse_allocation(text)] == expected
+
+
+@pytest.mark.parametrize(
+    "text", ["ілля -1000 за телефон", "ілля −1000 за телефон", "ілля +1000 за телефон"]
+)
+def test_sign_before_amount_is_ignored(text: str) -> None:
+    assert parse_allocation(text) == [TextPart("ілля", 100_000, "за телефон")]

@@ -34,17 +34,22 @@ class TextPart:
     confirmed: bool = False  # name ended with "!"
 
 
+def _amount(token: str) -> int | None:
+    """An amount, ignoring a sign: the operation already says which way money went."""
+    return parse_amount(token.lstrip("+-−"))
+
+
 def parse_allocation(text: str) -> list[TextPart]:
     parts: list[TextPart] = []
     for chunk in _SEPARATORS.split(text):
         tokens = chunk.split()
         if not tokens:
             continue
-        index = next((i for i, t in enumerate(tokens) if parse_amount(t) is not None), None)
+        index = next((i for i, t in enumerate(tokens) if _amount(t) is not None), None)
         if index is None:
             name_tokens, amount, note_tokens = tokens, None, []
         else:
-            name_tokens, amount = tokens[:index], parse_amount(tokens[index])
+            name_tokens, amount = tokens[:index], _amount(tokens[index])
             note_tokens = tokens[index + 1 :]
             if note_tokens and note_tokens[0].casefold() in _CURRENCY_WORDS:
                 note_tokens = note_tokens[1:]
