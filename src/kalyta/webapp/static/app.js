@@ -235,8 +235,9 @@ function txnList(items) {
 function summary(t) {
   if (t.status === 'cancelled') return 'скасовано банком';
   if (t.partner) {
+    // the reason first ("До 10₴"): the line is cut at the end on a narrow screen
     const arrow = t.amount < 0 ? '→' : '←';
-    return `${arrow} ${t.partner}` + (t.partner_description ? ` (${t.partner_description})` : '');
+    return (t.partner_description ? `${t.partner_description} ` : '') + `${arrow} ${t.partner}`;
   }
   if (t.status === 'unbalanced') return 'сума змінилась';
   if (t.status !== 'balanced') return t.comment ? `💬 ${t.comment}` : '';

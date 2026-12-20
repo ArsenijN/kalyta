@@ -7,6 +7,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from kalyta.mono import MonoClient
+
 MIN_WEBHOOK_SECRET_LENGTH = 32
 
 
@@ -24,6 +26,8 @@ class Settings:
     webhook_secret: str
     tg_bot_token: str = ""
     tg_owner_id: int | None = None
+    # monobank's API; another address only for a development stand-in (dev/fake_mono.py)
+    mono_api: str = "https://api.monobank.ua"
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -53,7 +57,11 @@ class Settings:
             port=port,
             public_url=get("KALYTA_PUBLIC_URL").rstrip("/"),
             webhook_secret=get("KALYTA_WEBHOOK_SECRET"),
+            mono_api=get("KALYTA_MONO_API", "https://api.monobank.ua").rstrip("/"),
         )
+
+    def mono_client(self) -> MonoClient:
+        return MonoClient(self.require_token(), base_url=self.mono_api)
 
     def require_token(self) -> str:
         if not self.mono_token:

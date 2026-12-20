@@ -36,7 +36,7 @@ from kalyta.ledger import (
     set_account_fund,
 )
 from kalyta.money import format_money
-from kalyta.mono import MonoClient, MonoError, StatementItem
+from kalyta.mono import MonoError, StatementItem
 from kalyta.mono.models import currency_alpha
 from kalyta.sync import (
     ImportStats,
@@ -101,7 +101,7 @@ def cmd_migrate(settings: Settings, _: argparse.Namespace) -> int:
 async def cmd_accounts(settings: Settings, _: argparse.Namespace) -> int:
     conn = _open_db(settings)
     try:
-        async with MonoClient(settings.require_token()) as client:
+        async with settings.mono_client() as client:
             info = await client.client_info()
         linked = link_accounts(conn, (*info.accounts, *info.jars))
         snapshot_opening_balances(conn, linked)
@@ -135,7 +135,7 @@ async def cmd_import(settings: Settings, args: argparse.Namespace) -> int:
 
     conn = _open_db(settings)
     try:
-        async with MonoClient(settings.require_token()) as client:
+        async with settings.mono_client() as client:
             stats = await import_history(conn, client, args.account, from_, to, on_page=on_page)
     finally:
         conn.close()
@@ -163,7 +163,7 @@ async def cmd_reconcile(settings: Settings, _: argparse.Namespace) -> int:
     except ConfigError:
         webhook = None  # no public URL: this instance runs on reconciliation alone
     try:
-        async with MonoClient(settings.require_token()) as client:
+        async with settings.mono_client() as client:
             results = await reconcile(conn, client, now=int(time.time()))
             if webhook is not None and await ensure_webhook(client, webhook):
                 log.warning("the monobank webhook was off (failed deliveries?): registered again")
@@ -175,7 +175,7 @@ async def cmd_reconcile(settings: Settings, _: argparse.Namespace) -> int:
 
 
 async def cmd_webhook(settings: Settings, args: argparse.Namespace) -> int:
-    async with MonoClient(settings.require_token()) as client:
+    async with settings.mono_client() as client:
         if args.action == "set":
             url = settings.webhook_url()
             await client.set_webhook(url)

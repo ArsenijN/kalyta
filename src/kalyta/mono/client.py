@@ -76,13 +76,16 @@ class MonoClient:
         http: httpx.AsyncClient | None = None,
         limiter: RateLimiter | None = None,
         max_attempts: int = 3,
+        base_url: str = BASE_URL,
     ) -> None:
         if not token or not token.strip():
             raise MonoAuthError("monobank token is empty")
         self._token = token.strip()
         self._own_http = http is None
-        self._http = http or httpx.AsyncClient(base_url=BASE_URL, timeout=30.0)
-        self._limiter = limiter or RateLimiter()
+        self._http = http or httpx.AsyncClient(base_url=base_url, timeout=30.0)
+        # The rate limit is monobank's; a stand-in for development does not need it.
+        real = base_url.rstrip("/") == BASE_URL
+        self._limiter = limiter or RateLimiter(REQUEST_INTERVAL if real else 1.0)
         self._max_attempts = max_attempts
 
     async def __aenter__(self) -> Self:

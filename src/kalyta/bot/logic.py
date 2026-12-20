@@ -306,8 +306,8 @@ def _hint(row: sqlite3.Row) -> str:
             " пожертва — «Особисті» або <code>я #благодійність</code>."
         )
     return (
-        "Собі — «Особисті». Частково для когось, хто поверне — «Розбити»:"
-        " <code>мама 120 хліб, я</code>. /guide — шпаргалка"
+        "Собі — «Особисті». Частково для когось, хто поверне — текстом:"
+        " <code>мама 120 хліб, я</code>."
     )
 
 
@@ -373,7 +373,7 @@ def render(view: TxnView) -> str:
     elif view.suggested_category:
         lines.append(f"🏷 {html.escape(view.suggested_category)}")
     if view.hint:
-        lines.append(f"<i>💡 {view.hint}</i>")
+        lines.append(f"<i>💡 {view.hint} /guide — шпаргалка</i>")
     if view.status is AllocationState.BALANCED:
         lines.append("✓ " + describe_allocations(view))
         lines.extend(settlement_line(s) for s in view.settlements)

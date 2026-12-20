@@ -1,0 +1,266 @@
+"""Look at the Mini App in a real (headless) browser, on made-up data.
+
+Starts the monobank stand-in (fake_mono.py), sets up a fresh database through
+Kalyta's own CLI (accounts, setup, jar, import), serves the Mini App with
+launch data signed for a test owner, then walks through every screen on a
+phone-sized viewport in a light and a dark Telegram theme. Screenshots go
+to dev/out/; browser errors and failed requests are reported and fail the run.
+
+    uv run --group ui playwright install chromium-headless-shell   # once
+    uv run --group ui python dev/ui_check.py
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import socket
+import sys
+import threading
+import time
+from collections.abc import Callable
+from datetime import date, timedelta
+from pathlib import Path
+from urllib.parse import quote, urlencode
+
+from aiohttp import web
+from fake_mono import TOKEN, FakeMono
+from playwright.sync_api import Page, sync_playwright
+
+ROOT = Path(__file__).resolve().parent.parent
+OUT = ROOT / "dev" / "out"
+BOT_TOKEN = "123456:" + "U" * 35  # never sent anywhere: only signs the launch data
+OWNER = 1_000_001
+THEMES = {
+    "light": {
+        "bg_color": "#ffffff",
+        "secondary_bg_color": "#efeff4",
+        "section_bg_color": "#ffffff",
+        "text_color": "#000000",
+        "hint_color": "#8e8e93",
+        "link_color": "#007aff",
+        "button_color": "#007aff",
+        "button_text_color": "#ffffff",
+        "destructive_text_color": "#ff3b30",
+    },
+    "dark": {
+        "bg_color": "#000000",
+        "secondary_bg_color": "#1c1c1d",
+        "section_bg_color": "#2c2c2e",
+        "text_color": "#ffffff",
+        "hint_color": "#98989e",
+        "link_color": "#3e88f7",
+        "button_color": "#3e88f7",
+        "button_text_color": "#ffffff",
+        "destructive_text_color": "#eb5545",
+    },
+}
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class Servers:
+    """The monobank stand-in and Kalyta's web app, on one loop in a thread."""
+
+    def __init__(self) -> None:
+        self.loop = asyncio.new_event_loop()
+        self.runners: list[web.AppRunner] = []
+        threading.Thread(target=self.loop.run_forever, daemon=True).start()
+
+    def start(self, app: web.Application, port: int) -> None:
+        async def go() -> None:
+            runner = web.AppRunner(app, access_log=None)
+            await runner.setup()
+            await web.TCPSite(runner, "127.0.0.1", port).start()
+            self.runners.append(runner)
+
+        asyncio.run_coroutine_threadsafe(go(), self.loop).result()
+
+    def call[T](self, fn: Callable[[], T]) -> T:
+        """Run ``fn`` on the servers' thread (where the app's database connection lives)."""
+
+        async def go() -> T:
+            return fn()
+
+        return asyncio.run_coroutine_threadsafe(go(), self.loop).result()
+
+    def stop(self) -> None:
+        async def go() -> None:
+            for runner in self.runners:
+                await runner.cleanup()
+
+        asyncio.run_coroutine_threadsafe(go(), self.loop).result()
+        self.loop.call_soon_threadsafe(self.loop.stop)
+
+
+def prepare_database(mono_port: int) -> Path:
+    from kalyta import cli
+
+    db = OUT / "ui.db"
+    for leftover in OUT.glob("ui.db*"):
+        leftover.unlink()
+    mono_url = f"http://127.0.0.1:{mono_port}"  # the stand-in started by main()
+    os.environ["KALYTA_DB"] = str(db)
+    os.environ["MONO_TOKEN"] = TOKEN  # the stand-in's made-up token
+    os.environ["KALYTA_MONO_API"] = mono_url
+    since = (date.today() - timedelta(days=60)).isoformat()
+    steps = [
+        ["migrate"],
+        ["accounts"],
+        ["setup", "--me", "Тест"],
+        ["jar", "2", "--kind", "savings", "--emergency"],
+        ["jar", "3", "--kind", "target"],
+        *(["import", "--account", str(n), "--since", since] for n in (1, 2, 3)),
+    ]
+    for step in steps:
+        if cli.main(step) != 0:
+            raise SystemExit(f"kalyta {' '.join(step)} failed")
+    return db
+
+
+def decide_some(db: Path) -> None:
+    """A few decisions, so that every screen has something to show."""
+    from kalyta import db as kdb
+    from kalyta.bot import logic
+    from kalyta.bot.parse import parse_allocation
+    from kalyta.ledger import create_person, personal_fund
+
+    conn = kdb.connect(db)
+    try:
+        create_person(conn, "Олена")
+        ids, _ = logic.todo(conn, limit=500, now=int(time.time()))
+        for txn_id in ids[: len(ids) // 2]:
+            view = logic.load_txn(conn, txn_id)
+            assert view is not None
+            if view.description.startswith("Від: Олена"):
+                logic.allocate_text(conn, txn_id, parse_allocation("олена"))
+            elif view.amount < -20_000 and txn_id % 3 == 0:
+                logic.allocate_text(conn, txn_id, parse_allocation("олена 100 за квитки; я"))
+            else:
+                logic.allocate_whole(conn, txn_id, personal_fund(conn))
+    finally:
+        conn.close()
+
+
+def app_url(port: int, theme: dict[str, str]) -> str:
+    from kalyta.webapp.auth import sign
+
+    fields = {
+        "auth_date": str(int(time.time())),
+        "query_id": "AAuicheck",
+        "user": json.dumps({"id": OWNER, "first_name": "Тест"}),
+    }
+    init_data = urlencode({**fields, "hash": sign(fields, BOT_TOKEN)})
+    return (
+        f"http://127.0.0.1:{port}/app/#tgWebAppData={quote(init_data, safe='')}"
+        f"&tgWebAppThemeParams={quote(json.dumps(theme), safe='')}"
+    )
+
+
+def walk(page: Page, name: str) -> None:
+    """Every screen once; one allocation through the UI."""
+
+    def shot(label: str) -> None:
+        page.wait_for_timeout(250)
+        page.screenshot(path=OUT / f"{name}-{label}.png", full_page=True)
+
+    def tab(label: str) -> None:
+        page.locator("#tabs button", has_text=label).click()
+        page.wait_for_selector("#view .list, #view .empty, #view .card", timeout=5000)
+
+    page.wait_for_selector("#view .list, #view .empty", timeout=10_000)
+    shot("1-todo")
+    page.locator("#view .list .row").first.click()
+    page.wait_for_selector("#view .hero")
+    shot("2-txn")
+    page.locator("#view .chips .chip", has_text="Особисті").first.click()
+    page.wait_for_selector("#toast:not([hidden])", timeout=5000)
+    shot("3-after-allocation")
+    page.locator("#view .back").click()
+    tab("Огляд")
+    shot("4-overview")
+    person = page.locator("#view button.row", has_text="Олена")
+    if person.count():
+        person.first.click()
+        page.wait_for_selector("#view .hero")
+        shot("5-person")
+        page.locator("#view .back").click()
+    tab("Операції")
+    shot("6-operations")
+    tab("Місяць")
+    shot("7-month")
+
+
+def main() -> int:
+    OUT.mkdir(parents=True, exist_ok=True)
+    servers = Servers()
+    mono_port, app_port = free_port(), free_port()
+    servers.start(FakeMono(seed=7, days=50).app(), mono_port)
+    db = prepare_database(mono_port)
+    decide_some(db)
+
+    from kalyta import db as kdb
+    from kalyta.webapp.api import WebApp, add_routes
+
+    conn = servers.call(lambda: kdb.connect(db))
+    app = web.Application()
+    add_routes(app, WebApp(conn, BOT_TOKEN, OWNER))
+    servers.start(app, app_port)
+
+    problems: list[str] = []
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch()
+            for name, theme in THEMES.items():
+                context = browser.new_context(
+                    viewport={"width": 390, "height": 844},
+                    device_scale_factor=2,
+                    is_mobile=True,
+                    has_touch=True,
+                    color_scheme="dark" if name == "dark" else "light",
+                    locale="uk-UA",
+                    timezone_id="Europe/Kyiv",
+                )
+                page = context.new_page()
+                page.on("pageerror", lambda e, n=name: problems.append(f"{n}: page error: {e}"))
+                page.on(
+                    "console",
+                    lambda m, n=name: (
+                        problems.append(f"{n}: console {m.type}: {m.text}")
+                        if m.type in ("error", "warning")
+                        else None
+                    ),
+                )
+                page.on(
+                    "response",
+                    lambda r, n=name: (
+                        problems.append(f"{n}: HTTP {r.status} {r.url}")
+                        if r.status >= 400
+                        else None
+                    ),
+                )
+                page.goto(app_url(app_port, theme))
+                try:
+                    walk(page, name)
+                except Exception as exc:
+                    page.screenshot(path=OUT / f"{name}-failed.png", full_page=True)
+                    problems.append(f"{name}: {type(exc).__name__}: {exc}")
+                context.close()
+            browser.close()
+    finally:
+        servers.call(conn.close)
+        servers.stop()
+
+    print(f"screenshots: {OUT}")
+    for problem in problems:
+        print("PROBLEM", problem)
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
