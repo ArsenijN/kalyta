@@ -38,6 +38,12 @@ class AllocationState(StrEnum):
     UNALLOCATED = "unallocated"
     BALANCED = "balanced"
     UNBALANCED = "unbalanced"
+    CANCELLED = "cancelled"  # a hold the bank dropped; never allocated
+
+
+class CategoryKind(StrEnum):
+    EXPENSE = "expense"
+    INCOME = "income"
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,9 +138,16 @@ def close_fund(conn: sqlite3.Connection, fund_id: int, *, at: int) -> None:
         conn.execute("UPDATE fund SET status = 'closed', closed_at = ? WHERE id = ?", (at, fund_id))
 
 
-def create_category(conn: sqlite3.Connection, name: str) -> int:
+def create_category(
+    conn: sqlite3.Connection,
+    name: str,
+    kind: CategoryKind = CategoryKind.EXPENSE,
+    *,
+    counted: bool = False,
+) -> int:
     cur = conn.execute(
-        "INSERT INTO category (name) VALUES (?)", (_require_name(name, "category name"),)
+        "INSERT INTO category (name, kind, counted) VALUES (?, ?, ?)",
+        (_require_name(name, "category name"), CategoryKind(kind).value, int(counted)),
     )
     return _rowid(cur)
 
@@ -173,7 +186,7 @@ def set_allocations(conn: sqlite3.Connection, txn_id: int, parts: Sequence[Alloc
     """
     with transaction(conn):
         row = conn.execute(
-            "SELECT t.amount, a.currency_code FROM txn AS t"
+            "SELECT t.amount, t.cancelled_at, a.currency_code FROM txn AS t"
             " JOIN account AS a ON a.id = t.account_id WHERE t.id = ?",
             (txn_id,),
         ).fetchone()
@@ -182,6 +195,8 @@ def set_allocations(conn: sqlite3.Connection, txn_id: int, parts: Sequence[Alloc
         total = int(row["amount"])
 
         if parts:
+            if row["cancelled_at"] is not None:
+                raise LedgerError(f"transaction {txn_id} was cancelled by the bank")
             if row["currency_code"] != FUND_CURRENCY:
                 # Mixing currencies in a fund would silently corrupt balances.
                 raise LedgerError(

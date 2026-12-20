@@ -60,6 +60,7 @@ class ImportStats:
     linked: int = 0
     allocated: int = 0
     balance_gaps: int = 0
+    cancelled: int = 0  # holds that vanished from the statement
     counts: dict[UpsertResult, int] = field(default_factory=lambda: dict.fromkeys(UpsertResult, 0))
 
     def add(self, result: UpsertResult) -> None:
@@ -136,7 +137,7 @@ def upsert_statement_item(
     values = _item_values(item)
     with transaction(conn):
         row = conn.execute(
-            f"SELECT id, account_id, {', '.join(_ITEM_COLUMNS)} FROM txn"
+            f"SELECT id, account_id, cancelled_at, {', '.join(_ITEM_COLUMNS)} FROM txn"
             " WHERE source = 'mono' AND external_id = ?",
             (item.id,),
         ).fetchone()
@@ -149,7 +150,8 @@ def upsert_statement_item(
             return UpsertResult.INSERTED
         if row["account_id"] != account_id:
             raise SyncError(f"operation {row['id']} already belongs to another account")
-        if tuple(row[c] for c in _ITEM_COLUMNS) == values:
+        cancelled = row["cancelled_at"] is not None
+        if tuple(row[c] for c in _ITEM_COLUMNS) == values and not cancelled:
             return UpsertResult.UNCHANGED
         # An allocated operation whose amount changed (a hold settling) needs a
         # new decision: announce it again.
@@ -157,6 +159,7 @@ def upsert_statement_item(
             f"UPDATE txn SET {', '.join(f'{c} = ?' for c in _ITEM_COLUMNS)},"
             " notified_at = CASE WHEN amount <> ? AND EXISTS"
             "   (SELECT 1 FROM allocation WHERE txn_id = txn.id) THEN NULL ELSE notified_at END,"
+            " cancelled_at = NULL,"  # back in the statement after all
             " updated_at = unixepoch() WHERE id = ?",
             (*values, item.amount, row["id"]),
         )
@@ -180,13 +183,16 @@ async def import_history(
         raise SyncError(f"account {account_id} is not a linked monobank account")
 
     stats = ImportStats()
+    seen: set[str] = set()
     async for page in client.statement_range(row["external_id"], from_, to):
         stats.requests += 1
         with transaction(conn):
             for item in page:
                 stats.add(upsert_statement_item(conn, account_id, item))
+                seen.add(item.id)
         if on_page is not None:
             on_page(page, stats)
+    stats.cancelled = cancel_vanished_holds(conn, account_id, seen, from_, to)
     stats.linked, stats.allocated = process_own_transfers(conn)
     stats.balance_gaps = refresh_opening_balance(conn, account_id)
     if stats.balance_gaps:
@@ -196,6 +202,37 @@ async def import_history(
             stats.balance_gaps,
         )
     return stats
+
+
+def cancel_vanished_holds(
+    conn: sqlite3.Connection, account_id: int, seen: set[str], from_: int, to: int
+) -> int:
+    """Mark holds of [from_, to] that the statement no longer has as cancelled.
+
+    A hold the bank drops (an order cancelled before it was booked, a declined
+    attempt) disappears from the statement instead of turning into a refund.
+    Its allocations are removed so it stops counting; if it had already been
+    announced, it is announced again as cancelled. Returns how many there were.
+    """
+    with transaction(conn):
+        rows = conn.execute(
+            "SELECT id, external_id, notified_at FROM txn"
+            " WHERE account_id = ? AND source = 'mono' AND hold = 1 AND cancelled_at IS NULL"
+            "   AND time BETWEEN ? AND ?",
+            (account_id, from_, to),
+        ).fetchall()
+        gone = [r for r in rows if r["external_id"] not in seen]
+        for r in gone:
+            conn.execute("DELETE FROM allocation WHERE txn_id = ?", (r["id"],))
+            conn.execute(
+                "UPDATE txn SET cancelled_at = unixepoch(), updated_at = unixepoch(),"
+                " notified_at = CASE WHEN notified_at IS NULL THEN unixepoch() ELSE NULL END"
+                " WHERE id = ?",
+                (r["id"],),
+            )
+    if gone:
+        log.info("account %d: %d hold(s) vanished from the statement", account_id, len(gone))
+    return len(gone)
 
 
 # How far back every reconciliation looks, so late changes (holds settling,
@@ -241,10 +278,11 @@ async def reconcile(
             )
         stats = results[account_id]
         log.info(
-            "reconciled account %d: %d new, %d updated",
+            "reconciled account %d: %d new, %d updated, %d cancelled",
             account_id,
             stats.counts[UpsertResult.INSERTED],
             stats.counts[UpsertResult.UPDATED],
+            stats.cancelled,
         )
     return results
 
@@ -262,7 +300,8 @@ def refresh_opening_balance(conn: sqlite3.Connection, account_id: int) -> int:
     """
     rows = conn.execute(
         "SELECT time, amount, balance FROM txn"
-        " WHERE account_id = ? AND source = 'mono' AND balance IS NOT NULL ORDER BY time",
+        " WHERE account_id = ? AND source = 'mono' AND balance IS NOT NULL"
+        "   AND cancelled_at IS NULL ORDER BY time",
         (account_id,),
     ).fetchall()
     if not rows:

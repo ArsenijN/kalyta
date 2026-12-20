@@ -37,10 +37,11 @@ from aiogram.types import (
     Message,
 )
 
-from kalyta import settlements
+from kalyta import deduction, settlements
 from kalyta.bot import logic
 from kalyta.bot.parse import ParseError, parse_allocation
-from kalyta.ledger import AllocationState, LedgerError, get_or_create_person
+from kalyta.categories import add_category
+from kalyta.ledger import AllocationState, CategoryKind, LedgerError, get_or_create_person
 
 log = logging.getLogger(__name__)
 
@@ -58,28 +59,44 @@ HELP = (
     "<code>мама 170 продукти, я 40</code> — 170 з маминих грошей, 40 мої\n"
     "Подарунок чи покупка для когось без боргу — з особистих:"
     " <code>особисті 300 подарунок тітці</code>\n\n"
+    "<b>Категорії</b> — хештегом у частині: <code>мама 113,50 хліб #продукти, я #кафе</code>."
+    " Категорію я підставляю сам (за магазином і вашими попередніми рішеннями) — її видно"
+    " рядком 🏷. Змінити вже розподілене: відповісти лише хештегом, <code>#кафе</code>.\n\n"
     "/todo — що ще не розподілено (по одній, у тому самому повідомленні)\n"
     "/funds — баланси фондів\n"
-    "/debts — хто кому винен\n"
+    "/month [місяць] — мої витрати й доходи за категоріями\n"
+    "/find текст — пошук за описом, коментарем, приміткою\n"
+    "/debts [ім'я] — хто кому винен; з іменем — історія розрахунку\n"
     "/owe Ім'я сума [за що] — я винен без руху грошей (річ у розстрочку, старий борг)\n"
-    "/owed Ім'я сума [за що] — мені винні без руху грошей"
+    "/owed Ім'я сума [за що] — мені винні без руху грошей\n"
+    "/categories — список категорій\n"
+    "/tithe — десятина чи інше відрахування, якщо увімкнене"
 )
 
 
 COMMANDS = (
     ("todo", "Що ще не розподілено"),
     ("funds", "Баланси фондів"),
+    ("month", "Витрати й доходи за місяць"),
+    ("find", "Пошук операцій"),
     ("debts", "Хто кому винен"),
     ("owe", "Я винен без руху грошей: Ім'я сума [за що]"),
     ("owed", "Мені винні без руху грошей: Ім'я сума [за що]"),
+    ("categories", "Категорії"),
+    ("tithe", "Відрахування (десятина)"),
     ("help", "Як розподіляти"),
 )
 
 
-async def publish_commands(bot: Bot) -> None:
-    """The command menu next to the input field; a failure only costs the menu."""
+async def publish_commands(bot: Bot, conn: sqlite3.Connection | None = None) -> None:
+    """The command menu next to the input field; a failure only costs the menu.
+
+    /tithe is listed only while the deduction is on.
+    """
+    enabled = conn is not None and deduction.config(conn) is not None
+    shown = [(c, d) for c, d in COMMANDS if c != "tithe" or enabled]
     try:
-        await bot.set_my_commands([BotCommand(command=c, description=d) for c, d in COMMANDS])
+        await bot.set_my_commands([BotCommand(command=c, description=d) for c, d in shown])
     except TelegramAPIError as exc:
         log.warning("could not publish the command menu: %s", exc)
 
@@ -102,6 +119,7 @@ class BotContext:
 @dataclass(frozen=True, slots=True)
 class PendingName:
     name: str
+    create: Callable[[], object]  # adds the person or the category
     retry: Callable[[], Awaitable[None]]
 
 
@@ -135,7 +153,8 @@ def keyboard(conn: sqlite3.Connection, txn_id: int) -> InlineKeyboardMarkup:
 
 
 def _markup_for(conn: sqlite3.Connection, view: logic.TxnView) -> InlineKeyboardMarkup | None:
-    return None if view.status is AllocationState.BALANCED else keyboard(conn, view.id)
+    done = view.status in (AllocationState.BALANCED, AllocationState.CANCELLED)
+    return None if done else keyboard(conn, view.id)
 
 
 async def send_txn(bot: Bot, ctx: BotContext, txn_id: int) -> None:
@@ -159,6 +178,8 @@ async def _after_allocation(
     transaction they show may be the one just allocated; a queue the action
     came from says on top how the item was allocated.
     """
+    # Prompts and asides of this transaction are done with, whichever way it was decided.
+    await _delete(bot, chat_id, logic.take_asides(ctx.conn, chat_id, txn_id))
     view = logic.load_txn(ctx.conn, txn_id)
     if view is not None and origin is not None:
         if origin in ctx.queues:
@@ -173,6 +194,12 @@ async def _after_allocation(
                 )
     for queue_id in list(ctx.queues):
         await _show_next(bot, ctx, chat_id, queue_id)
+
+
+async def _delete(bot: Bot, chat_id: int, message_ids: list[int]) -> None:
+    for message_id in sorted(set(message_ids)):
+        with contextlib.suppress(TelegramBadRequest):  # too old (48 h) or already gone
+            await bot.delete_message(chat_id, message_id)
 
 
 def _queue_text(ctx: BotContext, message_id: int) -> tuple[str, InlineKeyboardMarkup | None]:
@@ -285,6 +312,8 @@ def build_dispatcher(ctx: BotContext) -> Dispatcher:
     async def on_split(query: CallbackQuery, bot: Bot) -> None:
         txn_id = int((query.data or "").split(":")[1])
         assert ctx.owner_id is not None
+        # One prompt at a time, so an answer cannot land under an old one.
+        await _delete(bot, ctx.owner_id, logic.take_prompts(ctx.conn, ctx.owner_id))
         prompt = await bot.send_message(
             ctx.owner_id,
             "Напишіть розподіл у відповідь, наприклад:\n<code>тітка 720 лампи, я 180</code>",
@@ -320,18 +349,26 @@ def build_dispatcher(ctx: BotContext) -> Dispatcher:
     ) -> None:
         key = next(ctx.pending_ids)
         name = _person_name(exc.name)
-        ctx.pending[key] = PendingName(name, retry)
+        if exc.kind == "category" and target is not None:
+            amount = ctx.conn.execute(
+                "SELECT amount FROM txn WHERE id = ?", (target.txn_id,)
+            ).fetchone()[0]
+            kind = CategoryKind.INCOME if amount > 0 else CategoryKind.EXPENSE
+            name = " ".join(name.replace("_", " ").split())
+            create: Callable[[], object] = lambda: add_category(ctx.conn, name, kind)  # noqa: E731
+            label = f"➕ Нова категорія «{name}»"
+            hint = "Якщо це нова категорія — додайте її."
+        else:
+            create = lambda: get_or_create_person(ctx.conn, name)  # noqa: E731
+            label = f"➕ Нова людина «{name}»"
+            hint = "Якщо це людина, з якою ведеться розрахунок, — додайте її."
+        ctx.pending[key] = PendingName(name, create, retry)
         while len(ctx.pending) > MAX_PENDING:  # unanswered offers: keep the newest
             del ctx.pending[next(iter(ctx.pending))]
         markup = InlineKeyboardMarkup(
-            inline_keyboard=[
-                [InlineKeyboardButton(text=f"➕ Нова людина «{name}»", callback_data=f"p:{key}")]
-            ]
+            inline_keyboard=[[InlineKeyboardButton(text=label, callback_data=f"p:{key}")]]
         )
-        sent = await message.reply(
-            f"⚠️ {html.escape(str(exc))}\nЯкщо це людина, з якою ведеться розрахунок, — додайте її.",
-            reply_markup=markup,
-        )
+        sent = await message.reply(f"⚠️ {html.escape(str(exc))}\n{hint}", reply_markup=markup)
         if target is not None:
             remember_aside(sent, target)
 
@@ -380,6 +417,18 @@ def build_dispatcher(ctx: BotContext) -> Dispatcher:
         if target is None:
             await message.answer("Не знаю, до якої операції ця відповідь. Спробуйте /todo.")
             return
+        if target.role is logic.MessageRole.PROMPT:
+            state = logic.allocation_status(ctx.conn, target.txn_id).state
+            if state in (AllocationState.BALANCED, AllocationState.CANCELLED):
+                # A leftover prompt the client attached the answer to: applying it
+                # would silently redo a transaction that is already decided.
+                await _delete(bot, message.chat.id, [replied])
+                await message.reply(
+                    "⚠️ Відповідь потрапила на стару підказку — до операції, яку вже"
+                    " розподілено, тож я нічого не змінив. Відповідайте на потрібну операцію"
+                    " (або «✂️ Розбити» ще раз)."
+                )
+                return
         await allocate_reply(bot, message, target, message.text)
 
     @owner.callback_query(F.data.startswith("p:"))
@@ -388,7 +437,11 @@ def build_dispatcher(ctx: BotContext) -> Dispatcher:
         if pending is None:
             await query.answer("Це вже неактуально — напишіть ще раз", show_alert=True)
             return
-        get_or_create_person(ctx.conn, pending.name)
+        try:
+            pending.create()
+        except LedgerError as exc:
+            await query.answer(str(exc), show_alert=True)
+            return
         await query.answer(f"✓ {pending.name}")
         if isinstance(query.message, Message):
             with contextlib.suppress(TelegramBadRequest):
@@ -396,8 +449,36 @@ def build_dispatcher(ctx: BotContext) -> Dispatcher:
         await pending.retry()
 
     @owner.message(Command("debts"))
-    async def on_debts(message: Message) -> None:
-        await message.answer(logic.debts_report(ctx.conn))
+    async def on_debts(message: Message, command: CommandObject) -> None:
+        if not command.args:
+            await message.answer(logic.debts_report(ctx.conn))
+            return
+        try:
+            person = logic.find_person(ctx.conn, command.args)
+            await message.answer(logic.settlement_history(ctx.conn, person))
+        except (ParseError, LedgerError) as exc:
+            await message.answer(f"⚠️ {html.escape(str(exc))}")
+
+    @owner.message(Command("month"))
+    async def on_month(message: Message, command: CommandObject) -> None:
+        try:
+            year, month = logic.parse_month(command.args or "", now=int(time.time()))
+        except ParseError as exc:
+            await message.answer(f"⚠️ {html.escape(str(exc))}")
+            return
+        await message.answer(logic.month_report(ctx.conn, year, month))
+
+    @owner.message(Command("find"))
+    async def on_find(message: Message, command: CommandObject) -> None:
+        await message.answer(logic.find_report(ctx.conn, command.args or ""))
+
+    @owner.message(Command("categories"))
+    async def on_categories(message: Message) -> None:
+        await message.answer(logic.categories_report(ctx.conn))
+
+    @owner.message(Command("tithe"))
+    async def on_tithe(message: Message) -> None:
+        await message.answer(logic.deduction_report(ctx.conn))
 
     @owner.message(Command("owe", "owed"))
     async def on_debt(message: Message, command: CommandObject) -> None:
@@ -476,7 +557,7 @@ def make_bot(token: str) -> Bot:
     return Bot(token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 
 
-async def run_polling(bot: Bot, dp: Dispatcher) -> None:
+async def run_polling(bot: Bot, dp: Dispatcher, conn: sqlite3.Connection | None = None) -> None:
     """Poll Telegram. Waits out outages at start-up; a rejected token disables only the bot.
 
     Returns normally when the bot cannot work (bad token), so the webhook keeps
@@ -486,7 +567,7 @@ async def run_polling(bot: Bot, dp: Dispatcher) -> None:
         try:
             me = await bot.me()
             log.info("telegram bot @%s ready", me.username)
-            await publish_commands(bot)
+            await publish_commands(bot, conn)
             break
         except TelegramUnauthorizedError:
             log.error("TG_BOT_TOKEN was rejected by Telegram: the bot is disabled")

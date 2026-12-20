@@ -19,13 +19,13 @@ def env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
 def test_migrate_and_backup(env: Path, tmp_path: Path) -> None:
     assert cli.main(["migrate"]) == 0
     conn = db.connect(env)
-    conn.execute("INSERT INTO category (name) VALUES ('Транспорт')")
+    conn.execute("INSERT INTO person (name) VALUES ('Оксана')")
     conn.close()
 
     snap = tmp_path / "snaps" / "copy.db"
     assert cli.main(["backup", str(snap)]) == 0
     copy = sqlite3.connect(snap)
-    assert copy.execute("SELECT name FROM category").fetchall() == [("Транспорт",)]
+    assert copy.execute("SELECT name FROM person").fetchall() == [("Оксана",)]
     copy.close()
     with pytest.raises(SystemExit):  # never overwrite an existing snapshot
         cli.main(["backup", str(snap)])

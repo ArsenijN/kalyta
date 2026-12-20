@@ -82,3 +82,13 @@ def test_decimal_comma_is_not_a_separator(
 )
 def test_sign_before_amount_is_ignored(text: str) -> None:
     assert parse_allocation(text) == [TextPart("ілля", 100_000, "за телефон")]
+
+
+def test_hashtags_set_categories() -> None:
+    assert parse_allocation("мама 113,50 хліб #продукти, я #кафе") == [
+        TextPart("мама", 11_350, "хліб", tag="продукти"),
+        TextPart("я", None, None, tag="кафе"),
+    ]
+    assert parse_allocation("#кава_вдома") == [TextPart("", None, None, tag="кава_вдома")]
+    with pytest.raises(ParseError):
+        parse_allocation("я 10 #кафе #продукти")

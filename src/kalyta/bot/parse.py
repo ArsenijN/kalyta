@@ -7,6 +7,8 @@ The amount is the first token that is a plain number (``720``, ``72,50``,
 or with a currency suffix glued on); a separate currency word after it is
 ignored. Names may contain digits as long as they are not a plain number.
 A trailing ``!`` on a name confirms an emergency fund.
+A ``#tag`` anywhere in a part sets its category (``_`` for a space); a part
+that is only a tag (``#кафе``) puts the whole transaction under it.
 """
 
 from __future__ import annotations
@@ -32,6 +34,7 @@ class TextPart:
     amount: int | None  # kopiyky; None = remainder
     note: str | None
     confirmed: bool = False  # name ended with "!"
+    tag: str | None = None  # category, without "#"
 
 
 def _amount(token: str) -> int | None:
@@ -43,7 +46,12 @@ def parse_allocation(text: str) -> list[TextPart]:
     parts: list[TextPart] = []
     for chunk in _SEPARATORS.split(text):
         tokens = chunk.split()
-        if not tokens:
+        tags = [t[1:] for t in tokens if t.startswith("#") and len(t) > 1]
+        tokens = [t for t in tokens if not (t.startswith("#") and len(t) > 1)]
+        if len(tags) > 1:
+            raise ParseError(f"«{chunk.strip()}»: одна частина — одна категорія")
+        tag = tags[0] if tags else None
+        if not tokens and tag is None:
             continue
         index = next((i for i, t in enumerate(tokens) if _amount(t) is not None), None)
         if index is None:
@@ -58,9 +66,9 @@ def parse_allocation(text: str) -> list[TextPart]:
         name = name.rstrip("!").strip()
         if amount == 0:
             raise ParseError(f"«{chunk.strip()}»: сума не може бути нульовою")
-        if amount is None and not name:
+        if amount is None and not name and tag is None:
             continue
-        parts.append(TextPart(name, amount, " ".join(note_tokens) or None, confirmed))
+        parts.append(TextPart(name, amount, " ".join(note_tokens) or None, confirmed, tag))
 
     if not parts:
         raise ParseError("Не бачу жодної частини. Приклад: «тітка 720 лампи, я 180»")

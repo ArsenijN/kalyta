@@ -289,3 +289,35 @@ def test_command_menu_lists_every_command(conn: sqlite3.Connection, w: dict[str,
     commands = [update(i, text=f"/{c}") for i, (c, _) in enumerate(COMMANDS)]
     texts = [t for _, t in run_updates(conn, OWNER, *commands).calls]
     assert not any("відповідайте (reply)" in t for t in texts)
+
+
+def test_old_prompts_cannot_redo_a_decided_transaction(
+    conn: sqlite3.Connection, w: dict[str, int]
+) -> None:
+    a = op(conn, w["card"], "c1", T0, -1_000, description="Перша")
+    b = op(conn, w["card"], "c2", T0 + 1, -2_000, description="Друга")
+    logic.remember_message(conn, OWNER, 700, a)
+    logic.remember_message(conn, OWNER, 701, b)
+    bot = FakeBot()
+    ctx = BotContext(conn, OWNER)
+
+    async def go() -> None:
+        dp = build_dispatcher(ctx)
+        await dp.feed_update(bot, update(1, data=f"s:{a}", message_id=700))
+        prompt_a = bot.sent[-1]
+        await dp.feed_update(bot, update(2, data=f"s:{b}", message_id=701))
+        assert bot.deleted == [prompt_a]  # one prompt at a time
+        prompt_b = bot.sent[-1]
+        # `a` decided by a button: its prompt (already gone) and b's stay as they are
+        await dp.feed_update(bot, update(3, data=f"a:{a}:{w['personal']}", message_id=700))
+        await dp.feed_update(bot, update(4, text="особисті", reply_to=prompt_b))
+        assert prompt_b in bot.deleted
+        # an answer the client put under a leftover prompt of a decided transaction
+        logic.remember_message(conn, OWNER, 990, a, role=logic.MessageRole.PROMPT, origin=700)
+        await dp.feed_update(bot, update(5, text="тітка", reply_to=990))
+
+    asyncio.run(go())
+    assert allocations(conn, a) == [(-1_000, w["personal"], w["me"], None)]  # untouched
+    assert "стару підказку" in bot.calls[-1][1]
+    assert 990 in bot.deleted
+    assert allocation_status(conn, b).state is AllocationState.BALANCED

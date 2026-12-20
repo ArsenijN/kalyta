@@ -67,19 +67,19 @@ def test_migration_versions_must_be_contiguous() -> None:
 
 def test_transaction_rolls_back_on_error(conn: sqlite3.Connection) -> None:
     with pytest.raises(RuntimeError), db.transaction(conn):
-        conn.execute("INSERT INTO category (name) VALUES ('Транспорт')")
+        conn.execute("INSERT INTO person (name) VALUES ('Оксана')")
         raise RuntimeError("boom")
-    assert conn.execute("SELECT count(*) FROM category").fetchone()[0] == 0
+    assert conn.execute("SELECT count(*) FROM person").fetchone()[0] == 0
 
 
 def test_nested_transaction_rolls_back_only_inner(conn: sqlite3.Connection) -> None:
     with db.transaction(conn):
-        conn.execute("INSERT INTO category (name) VALUES ('Транспорт')")
+        conn.execute("INSERT INTO person (name) VALUES ('Оксана')")
         with pytest.raises(RuntimeError), db.transaction(conn):
-            conn.execute("INSERT INTO category (name) VALUES ('Книги')")
+            conn.execute("INSERT INTO person (name) VALUES ('Богдан')")
             raise RuntimeError("inner")
-    names = [r[0] for r in conn.execute("SELECT name FROM category")]
-    assert names == ["Транспорт"]
+    names = [r[0] for r in conn.execute("SELECT name FROM person")]
+    assert names == ["Оксана"]
 
 
 def test_upgrade_keeps_existing_rows(db_path: Path) -> None:

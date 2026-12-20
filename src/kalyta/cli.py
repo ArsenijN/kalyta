@@ -316,6 +316,81 @@ def cmd_funds(settings: Settings, _: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_deduction(settings: Settings, args: argparse.Namespace) -> int:
+    """Optional deduction (a tithe etc.): show, turn on, turn off."""
+    from kalyta import deduction
+
+    conn = _open_db(settings)
+    try:
+        if args.action == "on":
+            try:
+                points = deduction.parse_percent(args.percent)
+                since = args.since if args.since is not None else int(time.time())
+                deduction.enable(conn, args.name, points, since=since)
+            except LedgerError as exc:
+                raise SystemExit(str(exc)) from None
+            print(
+                f"Увімкнено: «{args.name}», {args.percent}%. Перезапустіть сервіс, щоб"
+                " команда /tithe з'явилась у меню бота."
+            )
+        elif args.action == "off":
+            deduction.disable(conn)
+            print("Вимкнено. Категорія та її платежі лишились як були.")
+        st = deduction.status(conn)
+        if st is None:
+            if args.action == "show":
+                print("Вимкнено. Увімкнути: deduction on --name Десятина --percent 10")
+            return 0
+        print(
+            f"{st.config.name} {st.config.percent}%: дохід {format_money(st.income)},"
+            f" нараховано {format_money(st.accrued)}, сплачено {format_money(st.paid)},"
+            f" до сплати {format_money(st.due)}; надходжень без категорії: {st.uncategorized}"
+        )
+    finally:
+        conn.close()
+    return 0
+
+
+def cmd_categories(settings: Settings, args: argparse.Namespace) -> int:
+    """List categories, or change one: rename it, mark income as counted for the deduction."""
+    from kalyta.categories import CategoryNotFoundError, categories, find_category
+
+    conn = _open_db(settings)
+    try:
+        if args.name is None:
+            for c in categories(conn):
+                flags = " ".join(
+                    f
+                    for f, on in (("враховується", c.counted), ("відрахування", c.deduction))
+                    if on
+                )
+                kind = "дохід" if c.kind == "income" else "витрата"
+                print(f"{c.id:>3}  {c.name:<24} {kind:<8} {flags}")
+            return 0
+        try:
+            category = find_category(conn, args.name)
+        except CategoryNotFoundError:
+            raise SystemExit(f"немає категорії «{args.name}»") from None
+        except LookupError as exc:
+            raise SystemExit(f"«{args.name}» неоднозначно: {', '.join(exc.options)}") from None
+        with db.transaction(conn):
+            if args.rename:
+                conn.execute(
+                    "UPDATE category SET name = ? WHERE id = ?", (args.rename.strip(), category.id)
+                )
+            if args.counted is not None:
+                if category.kind != "income":
+                    raise SystemExit("враховуватись для відрахування може лише категорія доходу")
+                conn.execute(
+                    "UPDATE category SET counted = ? WHERE id = ?",
+                    (int(args.counted), category.id),
+                )
+        print("Готово")
+    finally:
+        conn.close()
+    return 0
+
+
 async def cmd_serve(settings: Settings, _: argparse.Namespace) -> int:
     """Webhook receiver and, when TG_BOT_TOKEN is set, the Telegram bot, in one process."""
     from kalyta.bot.app import (
@@ -346,7 +421,7 @@ async def cmd_serve(settings: Settings, _: argparse.Namespace) -> int:
                     "TG_OWNER_ID is empty: the bot answers nobody. Message the bot once and"
                     " take your id from this log."
                 )
-            tasks.append(asyncio.create_task(run_polling(bot, dp)))
+            tasks.append(asyncio.create_task(run_polling(bot, dp, conn)))
             tasks.append(asyncio.create_task(notification_loop(bot, ctx)))
         else:
             log.info("TG_BOT_TOKEN is empty: running without the Telegram bot")
@@ -428,6 +503,27 @@ def build_parser() -> argparse.ArgumentParser:
     jar.set_defaults(func=cmd_jar)
 
     sub.add_parser("funds", help="баланси фондів").set_defaults(func=cmd_funds)
+
+    ded = sub.add_parser("deduction", help="відрахування з доходу (десятина), типово вимкнене")
+    ded.add_argument("action", choices=("show", "on", "off"))
+    ded.add_argument("--name", default="Десятина", help="назва й категорія сплати")
+    ded.add_argument("--percent", default="10", help="відсоток, напр. 10 або 2,5")
+    ded.add_argument("--since", type=_day_start, help="з якого дня враховувати, РРРР-ММ-ДД")
+    ded.set_defaults(func=cmd_deduction)
+
+    cat = sub.add_parser("categories", help="категорії: список або зміна однієї")
+    cat.add_argument("name", nargs="?", help="категорія, яку змінити")
+    cat.add_argument("--rename", help="нова назва")
+    counted = cat.add_mutually_exclusive_group()
+    counted.add_argument(
+        "--counted",
+        dest="counted",
+        action="store_true",
+        default=None,
+        help="дохід враховується для відрахування",
+    )
+    counted.add_argument("--not-counted", dest="counted", action="store_false")
+    cat.set_defaults(func=cmd_categories)
 
     sub.add_parser("serve", help="сервіс: вебхук monobank і Telegram-бот").set_defaults(
         func=cmd_serve
