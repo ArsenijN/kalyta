@@ -321,6 +321,13 @@ def test_menu_button_opens_the_app(conn: sqlite3.Connection) -> None:
     assert [name for name, _ in bot.calls][-1] == "SetChatMenuButton"
 
 
+def test_the_profile_photo_is_uploaded_once(conn: sqlite3.Connection) -> None:
+    for expected in (1, 0):  # the second start finds it unchanged
+        bot = FakeBot()
+        asyncio.run(publish_commands(bot, BotContext(conn, OWNER)))
+        assert [name for name, _ in bot.calls].count("SetMyProfilePhoto") == expected
+
+
 def test_a_round_up_into_a_jar_is_one_line(conn: sqlite3.Connection, w: dict[str, int]) -> None:
     card = op(conn, w["card"], "c1", T0, -440, description="На чорний день")
     op(conn, w["save"], "j1", T0 + 2, 440, description="До 10₴")

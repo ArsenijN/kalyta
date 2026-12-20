@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import html
 import itertools
 import logging
@@ -16,6 +17,7 @@ import sqlite3
 import time
 from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
@@ -32,8 +34,10 @@ from aiogram.types import (
     BotCommand,
     CallbackQuery,
     ForceReply,
+    FSInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    InputProfilePhotoStatic,
     MenuButtonDefault,
     MenuButtonWebApp,
     Message,
@@ -52,6 +56,7 @@ from kalyta.money import format_money
 
 log = logging.getLogger(__name__)
 
+AVATAR = Path(__file__).parent / "assets" / "avatar.jpg"  # drawn in avatar.svg
 NOTIFY_INTERVAL = 30.0
 MAX_FUND_BUTTONS = 8
 MAX_PENDING = 20
@@ -150,6 +155,8 @@ async def publish_commands(bot: Bot, ctx: BotContext | None = None) -> None:
         await bot.set_my_commands([BotCommand(command=c, description=d) for c, d in shown])
         await bot.set_my_description(DESCRIPTION)
         await bot.set_my_short_description(SHORT_DESCRIPTION)
+        if ctx is not None:
+            await _publish_avatar(bot, ctx.conn)
         if ctx is not None and ctx.owner_id is not None:
             button: MenuButtonWebApp | MenuButtonDefault = (
                 MenuButtonDefault()
@@ -159,6 +166,25 @@ async def publish_commands(bot: Bot, ctx: BotContext | None = None) -> None:
             await bot.set_chat_menu_button(chat_id=ctx.owner_id, menu_button=button)
     except TelegramAPIError as exc:
         log.warning("could not publish the command menu: %s", exc)
+
+
+async def _publish_avatar(bot: Bot, conn: sqlite3.Connection) -> None:
+    """Upload the profile photo once per version of the file (each upload is a new photo)."""
+    digest = hashlib.sha256(AVATAR.read_bytes()).hexdigest()
+    row = conn.execute("SELECT value FROM setting WHERE key = 'bot.avatar_sha256'").fetchone()
+    if row is not None and row[0] == digest:
+        return
+    try:
+        await bot.set_my_profile_photo(photo=InputProfilePhotoStatic(photo=FSInputFile(AVATAR)))
+    except TelegramAPIError as exc:  # retried on the next start; the menu still goes out
+        log.warning("could not update the bot's profile photo: %s", exc)
+        return
+    conn.execute(
+        "INSERT INTO setting (key, value) VALUES ('bot.avatar_sha256', ?)"
+        " ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        (digest,),
+    )
+    log.info("bot profile photo updated")
 
 
 def app_listener(bot: Bot, ctx: BotContext) -> Callable[[int], None]:
