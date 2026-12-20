@@ -29,6 +29,7 @@ from aiogram.exceptions import (
 )
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import (
+    BotCommand,
     CallbackQuery,
     ForceReply,
     InlineKeyboardButton,
@@ -63,6 +64,24 @@ HELP = (
     "/owe Ім'я сума [за що] — я винен без руху грошей (річ у розстрочку, старий борг)\n"
     "/owed Ім'я сума [за що] — мені винні без руху грошей"
 )
+
+
+COMMANDS = (
+    ("todo", "Що ще не розподілено"),
+    ("funds", "Баланси фондів"),
+    ("debts", "Хто кому винен"),
+    ("owe", "Я винен без руху грошей: Ім'я сума [за що]"),
+    ("owed", "Мені винні без руху грошей: Ім'я сума [за що]"),
+    ("help", "Як розподіляти"),
+)
+
+
+async def publish_commands(bot: Bot) -> None:
+    """The command menu next to the input field; a failure only costs the menu."""
+    try:
+        await bot.set_my_commands([BotCommand(command=c, description=d) for c, d in COMMANDS])
+    except TelegramAPIError as exc:
+        log.warning("could not publish the command menu: %s", exc)
 
 
 @dataclass
@@ -438,6 +457,7 @@ async def run_polling(bot: Bot, dp: Dispatcher) -> None:
         try:
             me = await bot.me()
             log.info("telegram bot @%s ready", me.username)
+            await publish_commands(bot)
             break
         except TelegramUnauthorizedError:
             log.error("TG_BOT_TOKEN was rejected by Telegram: the bot is disabled")

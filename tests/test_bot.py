@@ -8,7 +8,7 @@ import sqlite3
 import pytest
 
 from kalyta.bot import logic
-from kalyta.bot.app import BotContext, build_dispatcher
+from kalyta.bot.app import COMMANDS, BotContext, build_dispatcher, publish_commands
 from kalyta.bot.parse import ParseError, parse_allocation
 from kalyta.ledger import (
     AllocationState,
@@ -263,3 +263,13 @@ def test_failed_reply_keeps_the_prompt(conn: sqlite3.Connection, w: dict[str, in
     asyncio.run(go())
     assert "DeleteMessage" not in [name for name, _ in bot.calls]
     assert len(ctx.prompt_origin) == 1
+
+
+def test_command_menu_lists_every_command(conn: sqlite3.Connection, w: dict[str, int]) -> None:
+    bot = FakeBot()
+    asyncio.run(publish_commands(bot))
+    assert [name for name, _ in bot.calls] == ["SetMyCommands"]
+    # every advertised command is handled: none falls through to the "reply to..." hint
+    commands = [update(i, text=f"/{c}") for i, (c, _) in enumerate(COMMANDS)]
+    texts = [t for _, t in run_updates(conn, OWNER, *commands).calls]
+    assert not any("відповідайте (reply)" in t for t in texts)
