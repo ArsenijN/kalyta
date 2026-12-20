@@ -321,3 +321,35 @@ def test_old_prompts_cannot_redo_a_decided_transaction(
     assert "стару підказку" in bot.calls[-1][1]
     assert 990 in bot.deleted
     assert allocation_status(conn, b).state is AllocationState.BALANCED
+
+
+def test_hints_guide_and_their_switch(conn: sqlite3.Connection, w: dict[str, int]) -> None:
+    shop = op(conn, w["card"], "c1", T0, -1_000, mcc=5411)
+    incoming = op(conn, w["card"], "c2", T0 + 1, 5_000, mcc=4829)
+    shop_view, in_view = logic.load_txn(conn, shop), logic.load_txn(conn, incoming)
+    assert shop_view is not None and in_view is not None
+    assert "💡 Собі — «Особисті»" in logic.render(shop_view)
+    assert "Від людини" in logic.render(in_view)
+    logic.allocate_whole(conn, shop, w["personal"])
+    done = logic.load_txn(conn, shop)
+    assert done is not None and "💡" not in logic.render(done)  # only while undecided
+
+    bot = run_updates(
+        conn,
+        OWNER,
+        update(1, text="/guide"),
+        update(2, text="/hints off"),
+        update(3, text="/hints"),
+    )
+    texts = [t for _, t in bot.calls]
+    assert "Шпаргалка" in texts[0]
+    assert "вимкнені" in texts[2]
+    in_view = logic.load_txn(conn, incoming)
+    assert in_view is not None and "💡" not in logic.render(in_view)
+
+
+def test_owe_reply_explains_and_shows_the_undo(conn: sqlite3.Connection, w: dict[str, int]) -> None:
+    bot = run_updates(conn, OWNER, update(1, text="/owe тітка 20000,50 готівка"))
+    reply = bot.calls[-1][1]
+    assert "отримали готівку" in reply
+    assert "/owed Тітка 20000,50" in reply

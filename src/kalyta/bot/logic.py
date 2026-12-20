@@ -78,6 +78,7 @@ class TxnView:
     allocations: tuple[str, ...]
     settlements: tuple[Settlement, ...] = ()
     suggested_category: str | None = None
+    hint: str | None = None  # how to allocate this kind of transaction
 
 
 class UnknownNameError(ParseError):
@@ -151,7 +152,7 @@ def todo(
 
 def load_txn(conn: sqlite3.Connection, txn_id: int) -> TxnView | None:
     row = conn.execute(
-        "SELECT t.id, a.name AS account_name, a.is_jar, t.time, t.description, t.amount,"
+        "SELECT t.id, a.name AS account_name, a.is_jar, t.time, t.description, t.amount, t.mcc,"
         " t.hold, t.comment,"
         " (SELECT pa.name FROM txn_link l JOIN txn p"
         "    ON p.id = CASE WHEN l.out_txn_id = t.id THEN l.in_txn_id ELSE l.out_txn_id END"
@@ -201,6 +202,43 @@ def load_txn(conn: sqlite3.Connection, txn_id: int) -> TxnView | None:
         suggested_category=_suggested_name(conn, txn_id)
         if status.state is AllocationState.UNALLOCATED
         else None,
+        hint=_hint(row) if status.state is AllocationState.UNALLOCATED and hints_on(conn) else None,
+    )
+
+
+def hints_on(conn: sqlite3.Connection) -> bool:
+    row = conn.execute("SELECT value FROM setting WHERE key = 'bot.hints'").fetchone()
+    return row is None or row[0] != "0"
+
+
+def set_hints(conn: sqlite3.Connection, on: bool) -> None:
+    conn.execute(
+        "INSERT INTO setting (key, value) VALUES ('bot.hints', ?)"
+        " ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        ("1" if on else "0",),
+    )
+
+
+def _hint(row: sqlite3.Row) -> str:
+    """One line on how this kind of transaction is usually allocated."""
+    if row["partner_account"]:
+        return "Між своїми рахунками: кнопка — фонд, куди пішли гроші (напр. ціль, на яку зняли)."
+    transfer = row["mcc"] == TRANSFER_MCC
+    if row["amount"] > 0 and transfer:
+        return (
+            "Від людини на щось чи в борг — напишіть її ім'я (<code>мама</code>)."
+            " Ваш дохід — <code>особисті #робота</code>."
+        )
+    if row["amount"] > 0:
+        return "Повернення за покупку — так само, як саму покупку; кешбек — <code>#кешбек</code>."
+    if transfer:
+        return (
+            "Повертаєте чи позичаєте людині — її ім'я. Оплата послуги, подарунок,"
+            " пожертва — «Особисті» або <code>я #благодійність</code>."
+        )
+    return (
+        "Собі — «Особисті». Частково для когось, хто поверне — «Розбити»:"
+        " <code>мама 120 хліб, я</code>. /guide — шпаргалка"
     )
 
 
@@ -252,6 +290,8 @@ def render(view: TxnView) -> str:
         lines.append("❌ Банк скасував цю операцію — вона не враховується")
     elif view.suggested_category:
         lines.append(f"🏷 {html.escape(view.suggested_category)}")
+    if view.hint:
+        lines.append(f"<i>💡 {view.hint}</i>")
     if view.status is AllocationState.BALANCED:
         lines.append("✓ " + "; ".join(view.allocations))
         lines.extend(settlement_line(s) for s in view.settlements)

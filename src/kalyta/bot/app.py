@@ -50,6 +50,7 @@ from kalyta.ledger import (
     get_or_create_person,
     self_person,
 )
+from kalyta.money import format_money
 
 log = logging.getLogger(__name__)
 
@@ -70,6 +71,7 @@ HELP = (
     "<b>Категорії</b> — хештегом у частині: <code>мама 113,50 хліб #продукти, я #кафе</code>."
     " Категорію я підставляю сам (за магазином і вашими попередніми рішеннями) — її видно"
     " рядком 🏷. Змінити вже розподілене: відповісти лише хештегом, <code>#кафе</code>.\n\n"
+    "/guide — шпаргалка для типових випадків\n"
     "/todo — що ще не розподілено (по одній, у тому самому повідомленні)\n"
     "/funds — баланси фондів\n"
     "/month [місяць] — мої витрати й доходи за категоріями\n"
@@ -82,14 +84,39 @@ HELP = (
 )
 
 
+GUIDE = (
+    "<b>Шпаргалка: що писати</b> (відповіддю на операцію або через «✂️ Розбити»)\n\n"
+    "🛒 Купили собі → кнопка «Особисті» (категорія підставиться сама)\n"
+    "🛒 Купили комусь, і він поверне → <code>мама 120 хліб, я</code>"
+    " — 120 стане маминим боргом вам\n"
+    "🎁 Купили комусь у подарунок → <code>особисті 300 подарунок тітці</code>\n"
+    "💰 Оплата роботи, зарплата → <code>особисті #робота</code>\n"
+    "📥 Людина скинула гроші на щось чи в борг → її ім'я: <code>мама</code>\n"
+    "📤 Повернули людині гроші чи віддали борг → її ім'я\n"
+    "💵 Людина дала вам готівку (картка не бачить) → <code>/owe Ім'я сума</code>\n"
+    "💵 Ви дали людині готівку → <code>/owed Ім'я сума</code>\n"
+    "📱 Річ у розстрочку → один раз <code>/owe Ім'я повна_сума за що</code>,"
+    " далі кожен платіж — її ім'я\n"
+    "🏦 Зняли з банки на ціль → кнопка фонду цілі (напр. «Підписки»)\n"
+    "🙏 Десятина, пожертва → <code>я 20 #десятина, я 130 #цдака</code>\n"
+    "↩️ Повернення за покупку → так само, як саму покупку\n\n"
+    "<b>Як читати розрахунок:</b> «ви винні» — у вас гроші людини; «винні вам» — навпаки."
+    " /debts ім'я — історія з балансом після кожного запису.\n"
+    "<b>Помилились?</b> Відповідайте на операцію ще раз — розподіл заміниться."
+    " Помилковий /owe гасить /owed на ту саму суму (і навпаки).\n"
+    "Підказки під операціями: /hints off — вимкнути."
+)
+
+
 COMMANDS = (
     ("todo", "Що ще не розподілено"),
     ("funds", "Баланси фондів"),
     ("month", "Витрати й доходи за місяць"),
     ("find", "Пошук операцій"),
     ("debts", "Хто кому винен"),
-    ("owe", "Я винен без руху грошей: Ім'я сума [за що]"),
-    ("owed", "Мені винні без руху грошей: Ім'я сума [за що]"),
+    ("guide", "Шпаргалка: як позначати різні випадки"),
+    ("owe", "Я винен / отримав від людини готівку: Ім'я сума"),
+    ("owed", "Мені винні / дав людині готівку: Ім'я сума"),
     ("categories", "Категорії"),
     ("tithe", "Відрахування (десятина)"),
     ("help", "Як розподіляти"),
@@ -240,6 +267,11 @@ async def _show_next(bot: Bot, ctx: BotContext, chat_id: int, message_id: int) -
         )
 
 
+def _plain_amount(kop: int) -> str:
+    """An amount as typed back into the bot: 2000000 -> "20000", 12350 -> "123,50"."""
+    return f"{kop // 100}" + (f",{kop % 100:02d}" if kop % 100 else "")
+
+
 def _person_name(typed: str) -> str:
     """How a typed name is stored: "мама" -> "Мама"."""
     cleaned = " ".join(typed.split())
@@ -262,6 +294,20 @@ def build_dispatcher(ctx: BotContext) -> Dispatcher:
     @owner.message(Command("help"))
     async def on_help(message: Message) -> None:
         await message.answer(HELP)
+
+    @owner.message(Command("guide"))
+    async def on_guide(message: Message) -> None:
+        await message.answer(GUIDE)
+
+    @owner.message(Command("hints"))
+    async def on_hints(message: Message, command: CommandObject) -> None:
+        arg = (command.args or "").strip().casefold()
+        if arg not in ("on", "off"):
+            state = "увімкнені" if logic.hints_on(ctx.conn) else "вимкнені"
+            await message.answer(f"Підказки під операціями {state}. /hints on або /hints off")
+            return
+        logic.set_hints(ctx.conn, arg == "on")
+        await message.answer("Підказки увімкнено" if arg == "on" else "Підказки вимкнено")
 
     @owner.message(Command("funds"))
     async def on_funds(message: Message) -> None:
@@ -537,7 +583,18 @@ def build_dispatcher(ctx: BotContext) -> Dispatcher:
                 return
             fund = settlements.settlement_fund(ctx.conn, person)
             (state,) = settlements.settlements(ctx.conn, fund_ids={fund})
-            await message.reply("Записав.\n" + logic.settlement_line(state))
+            meaning = (
+                "у вас гроші людини: отримали готівку чи взяли в борг"
+                if i_owe
+                else "людина винна вам: дали їй готівку чи вона взяла в борг"
+            )
+            await message.reply(
+                f"Записав {format_money(part.amount)} — {meaning}.\n"
+                + logic.settlement_line(state)
+                + f"\n<i>Помилились — <code>/{'owed' if i_owe else 'owe'}"
+                f" {html.escape(state.person)} {_plain_amount(part.amount)}"
+                "</code> скасує.</i>"
+            )
 
         await run()
 
