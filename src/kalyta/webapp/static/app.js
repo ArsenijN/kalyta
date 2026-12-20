@@ -245,13 +245,17 @@ const TAB_VIEWS = {
   async todo() {
     const data = await api('txns?view=todo');
     state.todo = data.total;
+    const stale = data.stale
+      ? h('p', { class: 'muted small center' }, `Старіших за ${data.days} днів без розподілу: ${data.stale} — про них не нагадую. Знайти можна в «Операціях».`)
+      : null;
     if (!data.items.length) {
-      return h('div', { class: 'empty' }, h('div', { class: 'big' }, '✓'), h('p', null, 'Усе розподілено'));
+      return h('div', { class: 'empty' }, h('div', { class: 'big' }, '✓'), h('p', null, 'Усе розподілено'), stale);
     }
     return h('div', null,
       h('h2', null, `Нерозподілених: ${data.total}`),
       txnList(data.items),
-      data.total > data.items.length ? h('p', { class: 'muted small center' }, `Показано найстаріші ${data.items.length}`) : null);
+      data.total > data.items.length ? h('p', { class: 'muted small center' }, `Показано найстаріші ${data.items.length}`) : null,
+      stale);
   },
 
   async overview() {

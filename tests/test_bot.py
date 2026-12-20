@@ -353,3 +353,16 @@ def test_owe_reply_explains_and_shows_the_undo(conn: sqlite3.Connection, w: dict
     reply = bot.calls[-1][1]
     assert "отримали готівку" in reply
     assert "/owed Тітка 20000,50" in reply
+
+
+def test_old_unallocated_ones_are_not_asked_about(
+    conn: sqlite3.Connection, w: dict[str, int]
+) -> None:
+    old = op(conn, w["card"], "old", T0, -1_000)
+    recent = op(conn, w["card"], "new", T0 + 40 * 86_400, -2_000)
+    later = T0 + 41 * 86_400
+    assert logic.todo(conn, now=later) == ([recent], 1)
+    assert logic.stale_count(conn, now=later) == 1
+    logic.set_todo_days(conn, 0)  # no limit
+    assert logic.todo(conn, now=later) == ([old, recent], 2)
+    assert logic.stale_count(conn, now=later) == 0

@@ -281,11 +281,21 @@ def _queue_text(ctx: BotContext, message_id: int) -> tuple[str, InlineKeyboardMa
     if not ids:
         if total:
             return f"{top}Пропущено {total} — /todo, щоб пройтись ще раз.", None
-        return f"{top}Усе розподілено ✓", None
+        return f"{top}Усе розподілено ✓{_stale_note(ctx)}", None
     view = logic.load_txn(ctx.conn, ids[0])
     assert view is not None
     header = f"📋 <b>Нерозподілених: {total}</b>"
     return f"{top}{header}\n\n{logic.render(view)}", keyboard(ctx.conn, ids[0])
+
+
+def _stale_note(ctx: BotContext) -> str:
+    stale = logic.stale_count(ctx.conn)
+    if not stale:
+        return ""
+    return (
+        f"\n<i>Старіших за {logic.todo_days(ctx.conn)} днів без розподілу: {stale} — я про них"
+        " не нагадую. Знайти: /find або в застосунку.</i>"
+    )
 
 
 async def _show_next(bot: Bot, ctx: BotContext, chat_id: int, message_id: int) -> None:

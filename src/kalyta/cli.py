@@ -391,6 +391,24 @@ def cmd_categories(settings: Settings, args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_todo_days(settings: Settings, args: argparse.Namespace) -> int:
+    from kalyta.bot import logic
+
+    conn = _open_db(settings)
+    try:
+        if args.days is not None:
+            if args.days < 0:
+                raise SystemExit("Кількість днів не може бути від'ємною")
+            logic.set_todo_days(conn, args.days)
+        days = logic.todo_days(conn)
+        stale = logic.stale_count(conn)
+    finally:
+        conn.close()
+    window = "без обмеження" if days == 0 else f"за останні {days} днів"
+    print(f"Нерозподілені нагадуються {window}; старіших без розподілу: {stale}")
+    return 0
+
+
 def cmd_fund_from_person(settings: Settings, args: argparse.Namespace) -> int:
     """A name added as a person by mistake becomes the owner's fund, with its history."""
     from kalyta.settlements import convert_to_fund
@@ -570,6 +588,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="тип фонду (типово target — цільовий)",
     )
     fp.set_defaults(func=cmd_fund_from_person)
+
+    td = sub.add_parser("todo-days", help="за скільки днів нагадувати про нерозподілене")
+    td.add_argument("days", nargs="?", type=int, help="кількість днів; 0 — без обмеження")
+    td.set_defaults(func=cmd_todo_days)
 
     sub.add_parser("serve", help="сервіс: вебхук monobank і Telegram-бот").set_defaults(
         func=cmd_serve

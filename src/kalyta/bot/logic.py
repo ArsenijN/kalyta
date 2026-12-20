@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import html
 import sqlite3
+import time
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -138,28 +139,76 @@ def mark_notified(conn: sqlite3.Connection, txn_id: int, *, at: int) -> None:
     conn.execute("UPDATE txn SET notified_at = ? WHERE id = ?", (at, txn_id))
 
 
-def todo(
-    conn: sqlite3.Connection, *, limit: int = 10, skip: Collection[int] = ()
-) -> tuple[list[int], int]:
-    """Oldest transactions still needing a decision (minus ``skip``), and how many there are."""
-    where = (
-        " FROM txn t JOIN account a ON a.id = t.account_id"
-        " JOIN txn_allocation_status s ON s.txn_id = t.id"
-        " WHERE s.status NOT IN ('balanced', 'cancelled') AND a.currency_code = ?"
-        "   AND NOT (a.is_jar AND EXISTS (SELECT 1 FROM txn_link l"
-        "            WHERE t.id IN (l.out_txn_id, l.in_txn_id)))"
+# Unallocated transactions older than this many days stop being asked about:
+# nobody remembers what a payment from last year was for. 0 means no limit.
+TODO_DAYS_DEFAULT = 31
+
+_NEEDS_DECISION = (
+    " FROM txn t JOIN account a ON a.id = t.account_id"
+    " JOIN txn_allocation_status s ON s.txn_id = t.id"
+    " WHERE s.status NOT IN ('balanced', 'cancelled') AND a.currency_code = ?"
+    "   AND NOT (a.is_jar AND EXISTS (SELECT 1 FROM txn_link l"
+    "            WHERE t.id IN (l.out_txn_id, l.in_txn_id)))"
+)
+
+
+def todo_days(conn: sqlite3.Connection) -> int:
+    row = conn.execute("SELECT value FROM setting WHERE key = 'todo.days'").fetchone()
+    return TODO_DAYS_DEFAULT if row is None else int(row[0])
+
+
+def set_todo_days(conn: sqlite3.Connection, days: int) -> None:
+    if days < 0:
+        raise ValueError("days must not be negative")
+    conn.execute(
+        "INSERT INTO setting (key, value) VALUES ('todo.days', ?)"
+        " ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        (str(days),),
     )
-    total = conn.execute("SELECT count(*)" + where, (FUND_CURRENCY,)).fetchone()[0]
+
+
+def _todo_since(conn: sqlite3.Connection, now: int | None) -> int:
+    days = todo_days(conn)
+    if days == 0:
+        return 0
+    return (int(time.time()) if now is None else now) - days * 86_400
+
+
+def todo(
+    conn: sqlite3.Connection,
+    *,
+    limit: int = 10,
+    skip: Collection[int] = (),
+    now: int | None = None,
+) -> tuple[list[int], int]:
+    """Oldest transactions still needing a decision (minus ``skip``), and how many there are.
+
+    Only those within the last ``todo_days``; older ones are left alone (they
+    can still be found and allocated, e.g. through search).
+    """
+    where = _NEEDS_DECISION + " AND t.time >= ?"
+    args = (FUND_CURRENCY, _todo_since(conn, now))
+    total = conn.execute("SELECT count(*)" + where, args).fetchone()[0]
     skipped = set(skip)
     ids: list[int] = []
-    for (txn_id,) in conn.execute(
-        "SELECT t.id" + where + " ORDER BY t.time, t.id", (FUND_CURRENCY,)
-    ):
+    for (txn_id,) in conn.execute("SELECT t.id" + where + " ORDER BY t.time, t.id", args):
         if len(ids) >= limit:
             break
         if txn_id not in skipped:
             ids.append(txn_id)
     return ids, int(total)
+
+
+def stale_count(conn: sqlite3.Connection, *, now: int | None = None) -> int:
+    """Unallocated transactions too old to be asked about."""
+    since = _todo_since(conn, now)
+    if since == 0:
+        return 0
+    return int(
+        conn.execute(
+            "SELECT count(*)" + _NEEDS_DECISION + " AND t.time < ?", (FUND_CURRENCY, since)
+        ).fetchone()[0]
+    )
 
 
 # --- how it reads ------------------------------------------------------------

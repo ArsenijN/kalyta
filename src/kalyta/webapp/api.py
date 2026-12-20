@@ -179,13 +179,15 @@ async def _overview(_: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:
 async def _txns(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:
     """?view=todo, or the latest operations, optionally of ?month=YYYY-MM and matching ?q=."""
     query = request.query
+    extra: dict[str, Any] = {}
     if query.get("view") == "todo":
         ids, total = logic.todo(conn, limit=MAX_ITEMS)
+        extra = {"stale": logic.stale_count(conn), "days": logic.todo_days(conn)}
     else:
         ids, total = _search(conn, query.get("q", ""), query.get("month", ""))
     views = [logic.load_txn(conn, txn_id) for txn_id in ids]
     items = [_txn_json(view) for view in views if view is not None]
-    return {"items": items, "total": total}
+    return {"items": items, "total": total, **extra}
 
 
 def _search(conn: sqlite3.Connection, q: str, month: str) -> tuple[list[int], int]:
