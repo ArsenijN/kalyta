@@ -253,6 +253,29 @@ def walk(page: Page, name: str) -> None:
         arg=before,
     )
     shot("8-deduction")
+    # An income -> its place in the statement -> back the same way.
+    page.locator("#view button.row", has_text="ТОВ «Приклад»").first.click()
+    page.get_by_role("button", name="Перейти до виписки").click()
+    row = page.locator("#view .row.focus")
+    row.wait_for()
+    page.wait_for_timeout(250)
+    assert page.evaluate(
+        """() => { const r = document.querySelector('.row.focus').getBoundingClientRect();
+          return r.top > 0 && r.bottom < innerHeight; }"""
+    ), "the operation is not on screen"
+    page.screenshot(path=OUT / f"{name}-18-statement.png")
+    page.locator("#view .row:not(.focus)").first.click()
+    page.wait_for_selector("#view .hero .amount")
+    page.locator("#view .back").click()
+    row.wait_for()
+    newer = page.get_by_role("button", name="Новіші")
+    if newer.count():
+        newer.click()
+        row.wait_for()
+    page.locator("#view .back").click()
+    page.get_by_role("button", name="Перейти до виписки").wait_for()
+    page.locator("#view .back").click()
+    page.wait_for_selector("#view .navbar .title:text-is('Десятина, 10%')")
     page.locator("#view .back").click()
     tab("Операції")
     shot("6-operations")

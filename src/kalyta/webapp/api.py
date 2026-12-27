@@ -87,6 +87,7 @@ def add_routes(app: web.Application, webapp: WebApp) -> None:
     r.add_get("/api/overview", _api(_overview))
     r.add_get("/api/txns", _api(_txns))
     r.add_get("/api/txns/{id:\\d+}", _api(_txn))
+    r.add_get("/api/txns/{id:\\d+}/around", _api(_around))
     r.add_post("/api/txns/{id:\\d+}/allocate", _api(_allocate))
     r.add_post("/api/names", _api(_add_name))
     r.add_get("/api/month", _api(_month))
@@ -225,7 +226,7 @@ _OPEN = f" AND s.status NOT IN ('balanced', 'cancelled') AND a.currency_code = {
 
 
 def _search(
-    conn: sqlite3.Connection, q: str, month: str, *, only_open: bool, limit: int
+    conn: sqlite3.Connection, q: str, month: str, *, only_open: bool, limit: int | None
 ) -> tuple[list[int], int]:
     """Latest first. Automatic jar top-ups (round-ups, "1 %") are not listed:
     they are in the details of the payment that caused them, which a search
@@ -272,6 +273,34 @@ def _months(conn: sqlite3.Connection) -> list[dict[str, Any]]:
         undecided = status not in ("balanced", "cancelled") and currency == FUND_CURRENCY
         counts[month] = counts.get(month, 0) + undecided
     return [{"month": month, "open": n} for month, n in counts.items()]
+
+
+async def _around(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:
+    """The list of operations where this one is: ?newer= and ?older= of them on each side."""
+    view = _load(conn, request)
+    ids, _ = _search(conn, "", "", only_open=False, limit=None)
+    # Not listed themselves: the jar side of a transfer (its card side is) and an
+    # automatic top-up, either side of it (the payment it came from is).
+    row = conn.execute(
+        "SELECT out_txn_id + in_txn_id - ? FROM txn_link WHERE ? IN (out_txn_id, in_txn_id)",
+        (view.id, view.id),
+    ).fetchone()
+    parent_of = automatic_top_ups(conn)
+    sides = [view.id] if row is None else [view.id, int(row[0])]
+    shown = set(ids)
+    focus = next((i for i in (*sides, *(parent_of.get(s) for s in sides)) if i in shown), None)
+    if focus is None:
+        raise ApiError(404, "Операції немає у виписці")
+    at = ids.index(focus)
+    first = max(0, at - _limit(request, "newer", 20))
+    last = min(len(ids), at + 1 + _limit(request, "older", 20))
+    views = [logic.load_txn(conn, txn_id) for txn_id in ids[first:last]]
+    return {
+        "focus": focus,
+        "items": [_txn_json(v) for v in views if v is not None],
+        "newer": first,
+        "older": len(ids) - last,
+    }
 
 
 async def _txn(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:
@@ -608,10 +637,10 @@ async def _start_import(request: web.Request, conn: sqlite3.Connection) -> dict[
 # --- helpers -----------------------------------------------------------------
 
 
-def _limit(request: web.Request) -> int:
-    limit = request.query.get("limit", str(MAX_ITEMS))
+def _limit(request: web.Request, key: str = "limit", default: int = MAX_ITEMS) -> int:
+    limit = request.query.get(key, str(default))
     if not re.fullmatch(r"\d{1,5}", limit):
-        raise ApiError(400, "limit — число")
+        raise ApiError(400, f"{key} — число")
     return int(limit)
 
 

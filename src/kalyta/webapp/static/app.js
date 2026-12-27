@@ -217,6 +217,8 @@ async function show(scroll = 0) {
   view.replaceChildren(...bar, node);
   renderTabs();
   window.scrollTo(0, scroll);
+  const focus = top && top.scroll === undefined && node.querySelector('.focus');
+  if (focus) focus.scrollIntoView({ block: 'center' });
   if (top) titleOnScroll(node, title);
 }
 
@@ -241,9 +243,9 @@ function failure(error) {
 
 // --- lists ------------------------------------------------------------------
 
-function txnList(items) {
+function txnList(items, focus) {
   return h('div', { class: 'list' }, items.map((t) => h('button', {
-    class: 'row',
+    class: 'row' + (t.id === focus ? ' picked focus' : ''),
     onclick: () => open({ kind: 'txn', id: t.id }),
   },
   h('span', { class: 'dot' + (t.status === 'balanced' || t.status === 'cancelled' ? ' done' : '') }),
@@ -448,6 +450,27 @@ function showOpen() {
   state.search = { q: '', month: '', open: true, limit: 100 };
   selectTab('txns');
 }
+
+// The list of operations opened at one of them; "back" returns to that operation.
+SCREENS.statement = async (screen) => {
+  const newer = screen.newer || 20;
+  const older = screen.older || 20;
+  const s = await api(`txns/${screen.id}/around?newer=${newer}&older=${older}`);
+  const more = async (part) => {
+    // What is on screen stays put, also when rows are added above it.
+    const page = document.documentElement;
+    const below = page.scrollHeight - window.scrollY;
+    screen.scroll = window.scrollY;
+    Object.assign(screen, part);
+    await show(window.scrollY);
+    if (part.newer) window.scrollTo(0, page.scrollHeight - below);
+  };
+  return h('div', null,
+    h('div', { class: 'hero' }, h('div', { class: 'desc' }, 'Виписка')),
+    s.newer ? h('button', { class: 'primary', onclick: () => more({ newer: newer + 50 }) }, `Новіші (${s.newer})`) : null,
+    byDay(s.items, (items) => txnList(items, s.focus)),
+    s.older ? h('button', { class: 'primary', onclick: () => more({ older: older + 50 }) }, `Старіші (${s.older})`) : null);
+};
 
 SCREENS.category = async (screen) => {
   const params = new URLSearchParams({ month: screen.month, kind: screen.of });
@@ -729,6 +752,8 @@ function txnScreen(data, screen) {
   const part = t.status !== 'balanced' ? null : t.allocations.find((a) => a.id === screen.part)
     || t.allocations.find((a) => !a.category) || t.allocations[0];
   const split = t.allocations.length > 1;
+  const under = state.stack[state.stack.length - 2];
+  const fromStatement = under && under.kind === 'statement';
   const parts = [
     h('div', { class: 'hero' },
       h('div', { class: 'desc' }, t.description || t.counterparty || 'Без назви'),
@@ -736,7 +761,10 @@ function txnScreen(data, screen) {
         ? h('div', { class: 'muted small' }, `${t.amount > 0 ? 'Від' : 'Кому'}: ${t.counterparty}`)
         : null,
       h('div', { class: 'amount ' + (t.amount > 0 ? 'plus' : '') }, money(t.amount, true)),
-      h('div', { class: 'muted small' }, `${when(t.time)} · ${t.account}`)),
+      h('div', { class: 'muted small' }, `${when(t.time)} · ${t.account}`),
+      fromStatement ? null : h('button', {
+        class: 'chip tag', onclick: () => open({ kind: 'statement', id: t.id }),
+      }, 'Перейти до виписки ›')),
   ];
   const notes = [];
   if (t.partner) {

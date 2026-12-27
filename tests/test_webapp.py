@@ -626,3 +626,25 @@ def test_deduction_is_not_guessed_for_parts_of_a_split(
     logic.allocate_text(conn, second, parse_allocation("я 20 #десятина; я 10 інше щось"))
     view = logic.load_txn(conn, second)
     assert view is not None and [a.category for a in view.allocations] == ["Десятина", None]
+
+
+def test_statement_around_an_operation(conn: sqlite3.Connection, w: dict[str, int]) -> None:
+    ids = [op(conn, w["card"], f"a{n}", T0 + 1_000 * n, -10_000 - n) for n in range(5)]
+    child = op(conn, w["card"], "c1", T0 + 2_001, -100)  # 1 % of the third
+    jar_side = op(conn, w["save"], "j1", T0 + 2_002, 100, description="1%")
+    process_own_transfers(conn)
+
+    async def scenario(client: TestClient) -> None:
+        path = f"/api/txns/{ids[2]}/around?newer=1&older=1"
+        data = await get(client, path)
+        assert [t["id"] for t in data["items"]] == [ids[3], ids[2], ids[1]]
+        assert (data["focus"], data["newer"], data["older"]) == (ids[2], 1, 1)
+        everything = await get(client, f"/api/txns/{ids[4]}/around")
+        assert len(everything["items"]) == 5 and everything["older"] == 0
+        # What is folded into the payment leads to the payment.
+        for folded in (child, jar_side):
+            assert (await get(client, f"/api/txns/{folded}/around"))["focus"] == ids[2]
+        await get(client, "/api/txns/99999/around", status=404)
+        await get(client, f"/api/txns/{ids[2]}/around?newer=x", status=400)
+
+    run(conn, scenario)
