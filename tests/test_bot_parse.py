@@ -92,3 +92,25 @@ def test_hashtags_set_categories() -> None:
     assert parse_allocation("#кава_вдома") == [TextPart("", None, None, tag="кава_вдома")]
     with pytest.raises(ParseError):
         parse_allocation("я 10 #кафе #продукти")
+
+
+@pytest.mark.parametrize(
+    ("text", "part"),
+    [
+        ("к: подарунок", TextPart("", None, "подарунок")),
+        ("K: 2 кави, булочка", TextPart("", None, "2 кави, булочка")),
+        ("Коментар: кава #кафе", TextPart("", None, "кава", tag="кафе")),
+        ("я подарунок другу", TextPart("я", None, "подарунок другу")),
+        ("мама: за квитки", TextPart("мама", None, "за квитки")),
+        ("мама: 120 хліб", TextPart("мама", 12_000, "хліб")),
+        ("мама 120 хліб: білий", TextPart("мама", 12_000, "хліб: білий")),
+        ("я 180 к: лампа", TextPart("я", 18_000, "к: лампа")),
+    ],
+)
+def test_a_note_without_an_amount(text: str, part: TextPart) -> None:
+    assert parse_allocation(text) == [part]
+
+
+def test_a_comment_takes_the_rest_next_to_other_parts() -> None:
+    parts = parse_allocation("мама 113,50 хліб, к: решта, моя")
+    assert set(parts) == {TextPart("мама", 11_350, "хліб"), TextPart("", None, "решта, моя")}

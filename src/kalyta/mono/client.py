@@ -85,7 +85,7 @@ class MonoClient:
         self._http = http or httpx.AsyncClient(base_url=base_url, timeout=30.0)
         # The rate limit is monobank's; a stand-in for development does not need it.
         real = base_url.rstrip("/") == BASE_URL
-        self._limiter = limiter or RateLimiter(REQUEST_INTERVAL if real else 1.0)
+        self._limiter = limiter or RateLimiter(REQUEST_INTERVAL if real else 0.0)
         self._max_attempts = max_attempts
 
     async def __aenter__(self) -> Self:

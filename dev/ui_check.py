@@ -137,7 +137,9 @@ def decide_some(db: Path) -> None:
         for txn_id in ids[: len(ids) // 2]:
             view = logic.load_txn(conn, txn_id)
             assert view is not None
-            if view.description.startswith("Від: Олена"):
+            if view.amount == 2_500_000:
+                logic.allocate_text(conn, txn_id, parse_allocation("я #робота"))
+            elif view.description.startswith("Від: Олена"):
                 logic.allocate_text(conn, txn_id, parse_allocation("олена"))
             elif view.amount < -20_000 and txn_id % 3 == 0:
                 logic.allocate_text(conn, txn_id, parse_allocation("олена 100 за квитки; я"))
@@ -178,6 +180,7 @@ def walk(page: Page, name: str) -> None:
     page.locator("#view .list .row").first.click()
     page.wait_for_selector("#view .hero")
     shot("2-txn")
+    page.get_by_placeholder("Коментар (").fill("2 кави, булочка")
     page.locator("#view .chips .chip", has_text="Особисті").first.click()
     page.wait_for_selector("#toast:not([hidden])", timeout=5000)
     shot("3-after-allocation")
@@ -190,8 +193,27 @@ def walk(page: Page, name: str) -> None:
         page.wait_for_selector("#view .hero")
         shot("5-person")
         page.locator("#view .back").click()
+    page.locator("#view button.row", has_text="Відрахування").or_(
+        page.locator("#view button.row", has_text="Десятина")
+    ).first.click()
+    page.wait_for_selector("#view .hero")
+    if page.get_by_text("Рахувати доходи з").is_visible():
+        page.locator("#view input[type=date]").fill((date.today() - timedelta(days=60)).isoformat())
+        page.get_by_role("button", name="Зберегти").click()
+    page.get_by_role("button", name="Увесь час").click()
+    page.wait_for_selector("#view .chip.on:has-text('Увесь час')")
+    shot("8-deduction")
+    page.locator("#view .back").click()
     tab("Операції")
     shot("6-operations")
+    with_top_ups = page.locator("#view button.row", has_text="2 кави, булочка").first
+    with_top_ups.click()
+    page.wait_for_selector("#view .hero")
+    shot("9-decided")
+    page.locator("#view .back").click()
+    page.get_by_role("button", name="Нерозподілені").click()
+    page.wait_for_selector("#view .chip.on:has-text('Нерозподілені')")
+    shot("10-open")
     tab("Місяць")
     shot("7-month")
 
@@ -227,6 +249,7 @@ def main() -> int:
                     timezone_id="Europe/Kyiv",
                 )
                 page = context.new_page()
+                page.set_default_timeout(5000)
                 page.on("pageerror", lambda e, n=name: problems.append(f"{n}: page error: {e}"))
                 page.on(
                     "console",

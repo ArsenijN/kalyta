@@ -227,6 +227,15 @@ def set_allocations(conn: sqlite3.Connection, txn_id: int, parts: Sequence[Alloc
         )
 
 
+def set_note(conn: sqlite3.Connection, txn_id: int, note: str | None) -> None:
+    """Change the note of a transaction allocated as one part."""
+    with transaction(conn):
+        ids = [r[0] for r in conn.execute("SELECT id FROM allocation WHERE txn_id = ?", (txn_id,))]
+        if len(ids) != 1:
+            raise LedgerError(f"transaction {txn_id} has {len(ids)} parts, not one")
+        conn.execute("UPDATE allocation SET note = ? WHERE id = ?", (note, ids[0]))
+
+
 def _check_parts(total: int, parts: Sequence[AllocationPart]) -> None:
     if total == 0:
         raise LedgerError("a zero-amount transaction cannot be allocated")

@@ -9,7 +9,7 @@ import pytest
 from kalyta.mono import StatementItem
 from kalyta.mono.models import MonoAccount, MonoJar
 from kalyta.sync import link_accounts, upsert_statement_item
-from kalyta.transfers import MATCH_WINDOW, link_own_transfers
+from kalyta.transfers import MATCH_WINDOW, automatic_top_ups, link_own_transfers
 from tests.mono_fakes import account, item, jar
 
 T0 = 1_900_000_000
@@ -28,8 +28,11 @@ def ids(conn: sqlite3.Connection) -> dict[str, int]:
     return {"card": linked[0].local_id, "a": linked[1].local_id, "b": linked[2].local_id}
 
 
-def op(conn: sqlite3.Connection, account_id: int, op_id: str, time: int, amount: int) -> int:
-    upsert_statement_item(conn, account_id, StatementItem.from_json(item(op_id, time, amount)))
+def op(
+    conn: sqlite3.Connection, account_id: int, op_id: str, time: int, amount: int, **extra: str
+) -> int:
+    data = item(op_id, time, amount, **extra)
+    upsert_statement_item(conn, account_id, StatementItem.from_json(data))
     return conn.execute("SELECT id FROM txn WHERE external_id = ?", (op_id,)).fetchone()[0]
 
 
@@ -115,3 +118,19 @@ def test_a_transaction_cannot_sit_in_two_links(
     conn.execute("INSERT INTO txn_link (out_txn_id, in_txn_id) VALUES (?, ?)", (c1, j1))
     with pytest.raises(sqlite3.IntegrityError, match="already linked"):
         conn.execute("INSERT INTO txn_link (out_txn_id, in_txn_id) VALUES (?, ?)", (j2, c1))
+
+
+def test_automatic_top_ups_belong_to_their_payment(
+    conn: sqlite3.Connection, ids: dict[str, int]
+) -> None:
+    shop = op(conn, ids["card"], "p1", T0, -22_707)
+    other = op(conn, ids["card"], "p2", T0 + 3, -1_111)
+    share = op(conn, ids["card"], "c1", T0 + 2, -227)
+    op(conn, ids["a"], "j1", T0 + 4, 227, description="1%")
+    rest = op(conn, ids["card"], "c2", T0 + 3, -293)
+    op(conn, ids["b"], "j2", T0 + 5, 293, description="До 10₴")
+    op(conn, ids["card"], "c3", T0 + 4, -50_000)  # by hand: stays on its own
+    op(conn, ids["a"], "j3", T0 + 6, 50_000, description="Поповнення")
+    assert link_own_transfers(conn) == 3
+    assert automatic_top_ups(conn) == {share: shop, rest: shop}
+    assert other not in automatic_top_ups(conn).values()

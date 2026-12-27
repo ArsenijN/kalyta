@@ -110,6 +110,10 @@ class FakeMono:
             rest = -amount % 1_000 or 1_000
             made.append((self.card, self._add(self.card, at + 1, -rest, "Відкладаю", 4829)))
             made.append((self.save, self._add(self.save, at + 2, rest, "До 10₴", 4829)))
+            part = round(amount / 100)  # and 1 % into the other one
+            if part:
+                made.append((self.card, self._add(self.card, at + 1, -part, "На подорож", 4829)))
+                made.append((self.trip, self._add(self.trip, at + 2, part, "1%", 4829)))
         return made
 
     def transfer_in(self, at: int) -> Made:

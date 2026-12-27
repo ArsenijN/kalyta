@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
+import time
 
 import pytest
 
@@ -14,6 +15,7 @@ from kalyta.ledger import (
     AllocationState,
     allocation_status,
     create_person,
+    fund_balance,
 )
 from kalyta.settlements import settlement_fund
 from kalyta.transfers import process_own_transfers
@@ -35,7 +37,7 @@ def test_purchases_now_transfers_after_settling(
 def test_auto_handled_jar_side_and_foreign_are_silent(
     conn: sqlite3.Connection, w: dict[str, int]
 ) -> None:
-    later = T0 + 10**6
+    later = T0 + 10**5
     op(conn, w["eur"], "e1", T0, -2_500)
     # savings withdrawal: the card side is asked, the jar side is not
     out = op(conn, w["save"], "j1", T0 + 100, -20_000, mcc=4829)
@@ -370,3 +372,43 @@ def test_old_unallocated_ones_are_not_asked_about(
     logic.set_todo_days(conn, 0)  # no limit
     assert logic.todo(conn, now=later) == ([old, recent], 2)
     assert logic.stale_count(conn, now=later) == 0
+
+
+def test_a_comment_alone_allocates_or_annotates(
+    conn: sqlite3.Connection, w: dict[str, int]
+) -> None:
+    txn = op(conn, w["card"], "c1", T0, -184_925)
+    logic.allocate_text(conn, txn, parse_allocation("к: 2 кави, булочка"))
+    assert allocations(conn, txn) == [(-184_925, w["personal"], w["me"], "2 кави, булочка")]
+    logic.allocate_whole(conn, txn, w["brakes"])
+    logic.allocate_text(conn, txn, parse_allocation("к: колодки"))  # the fund stays
+    assert allocations(conn, txn) == [(-184_925, w["brakes"], None, "колодки")]
+    logic.allocate_text(conn, txn, parse_allocation("тітка 100, я"))
+    with pytest.raises(ParseError, match="на частини"):
+        logic.allocate_text(conn, txn, parse_allocation("к: щось"))
+
+
+def test_imported_history_is_not_announced(conn: sqlite3.Connection, w: dict[str, int]) -> None:
+    now = T0 + 60 * 86_400
+    op(conn, w["card"], "old", T0, -1_000)
+    new = op(conn, w["card"], "new", now - 3600, -2_000)
+    assert logic.due_notifications(conn, now=now) == [new]
+
+
+def test_old_undecided_operations_stay_in_the_balance(
+    conn: sqlite3.Connection, w: dict[str, int]
+) -> None:
+    now = int(time.time())
+    before = fund_balance(conn, w["personal"])
+    old = op(conn, w["card"], "old", now - 60 * 86_400, -1_000)
+    op(conn, w["card"], "new", now, -5_000)
+    assert fund_balance(conn, w["personal"]) == before - 1_000  # the recent one waits
+    logic.allocate_whole(conn, old, w["brakes"])
+    assert fund_balance(conn, w["personal"]) == before
+    assert fund_balance(conn, w["brakes"]) == -1_000
+
+
+def test_the_split_prompt_names_the_payment(conn: sqlite3.Connection, w: dict[str, int]) -> None:
+    txn = op(conn, w["card"], "c1", T0, -184_925, description="Крамниця")
+    (_, text), *_ = run_updates(conn, OWNER, update(1, data=f"s:{txn}")).calls
+    assert "Крамниця" in text and "тітка" not in text

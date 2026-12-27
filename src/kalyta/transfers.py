@@ -12,6 +12,7 @@ candidate; anything ambiguous is left alone for the owner to resolve.
 from __future__ import annotations
 
 import logging
+import re
 import sqlite3
 from collections import defaultdict
 
@@ -129,6 +130,55 @@ def allocate_own_transfers(conn: sqlite3.Connection) -> int:
                 continue
             done += 1
     return done
+
+
+# What the jar's side of an automatic top-up says: "До 10₴" (round up) or "1%".
+_ROUND_UP = re.compile(r"До\s+(\d+)\s*₴")
+_SHARE = re.compile(r"(\d+(?:[.,]\d+)?)\s*%")
+# Without matching arithmetic (the payment's amount changed since) only a
+# payment this close, in seconds, is taken for the cause.
+_CLOSE = 10
+
+_TOP_UPS = """
+SELECT c.id AS child, -c.amount AS amount, j.description AS reason,
+       p.id AS parent, abs(p.amount) AS paid, abs(p.time - c.time) AS dt
+FROM txn_link AS l
+JOIN txn AS c ON c.id = l.out_txn_id
+JOIN account AS ca ON ca.id = c.account_id AND ca.is_jar = 0
+JOIN txn AS j ON j.id = l.in_txn_id
+JOIN txn AS p ON p.account_id = c.account_id AND p.id <> c.id
+             AND p.time BETWEEN c.time - :w AND c.time + :w
+WHERE (j.description LIKE 'До %₴' OR j.description LIKE '%\\%' ESCAPE '\\')
+  AND NOT EXISTS (SELECT 1 FROM txn_link WHERE p.id IN (out_txn_id, in_txn_id))
+"""
+
+
+def _follows(reason: str, paid: int, amount: int) -> bool | None:
+    """Whether ``amount`` is what this rule sets aside for ``paid``; None if not such a rule."""
+    if match := _ROUND_UP.fullmatch(reason.strip()):
+        step = int(match[1]) * 100
+        return step > 0 and (paid + amount) % step == 0
+    if match := _SHARE.fullmatch(reason.strip()):
+        return abs(paid * float(match[1].replace(",", ".")) / 100 - amount) <= 1
+    return None
+
+
+def automatic_top_ups(conn: sqlite3.Connection) -> dict[int, int]:
+    """Card side of every automatic jar top-up -> the payment that caused it.
+
+    monobank reports a round-up or a "1 %" as a separate transfer with no
+    reference to the payment. It is recognised by the jar's wording, the
+    moment, and the arithmetic; the nearest fitting payment wins.
+    """
+    best: dict[int, tuple[bool, int, int]] = {}
+    for r in conn.execute(_TOP_UPS, {"w": MATCH_WINDOW}):
+        fits = _follows(r["reason"], int(r["paid"]), int(r["amount"]))
+        if fits is None or (not fits and r["dt"] > _CLOSE):
+            continue
+        rank = (not fits, int(r["dt"]), int(r["parent"]))
+        if r["child"] not in best or rank < best[r["child"]]:
+            best[int(r["child"])] = rank
+    return {child: rank[2] for child, rank in best.items()}
 
 
 def process_own_transfers(conn: sqlite3.Connection) -> tuple[int, int]:

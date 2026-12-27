@@ -11,7 +11,6 @@ messages for that transaction up to date (``WebApp.on_allocated``).
 
 from __future__ import annotations
 
-import html
 import logging
 import re
 import sqlite3
@@ -28,8 +27,15 @@ from kalyta import deduction
 from kalyta.bot import logic
 from kalyta.bot.parse import ParseError, parse_allocation
 from kalyta.categories import categories
-from kalyta.ledger import CategoryKind, LedgerError, get_or_create_person
+from kalyta.ledger import (
+    FUND_CURRENCY,
+    AllocationState,
+    CategoryKind,
+    LedgerError,
+    get_or_create_person,
+)
 from kalyta.settlements import settlements, suggested_settlement
+from kalyta.transfers import automatic_top_ups
 from kalyta.webapp.auth import AuthError, verify_init_data
 
 log = logging.getLogger(__name__)
@@ -80,6 +86,8 @@ def add_routes(app: web.Application, webapp: WebApp) -> None:
     r.add_post("/api/txns/{id:\\d+}/allocate", _api(_allocate))
     r.add_post("/api/names", _api(_add_name))
     r.add_get("/api/month", _api(_month))
+    r.add_get("/api/deduction", _api(_deduction))
+    r.add_post("/api/deduction", _api(_set_deduction))
     r.add_get("/api/people/{id:\\d+}", _api(_person))
     app.on_response_prepare.append(_headers)
 
@@ -177,26 +185,51 @@ async def _overview(_: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:
 
 
 async def _txns(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:
-    """?view=todo, or the latest operations, optionally of ?month=YYYY-MM and matching ?q=."""
+    """?view=todo, or operations latest first: ?month=YYYY-MM, ?q=, ?open=1 (undecided), ?limit=."""
     query = request.query
     extra: dict[str, Any] = {}
     if query.get("view") == "todo":
         ids, total = logic.todo(conn, limit=MAX_ITEMS)
         extra = {"stale": logic.stale_count(conn), "days": logic.todo_days(conn)}
     else:
-        ids, total = _search(conn, query.get("q", ""), query.get("month", ""))
+        limit = query.get("limit", str(MAX_ITEMS))
+        if not re.fullmatch(r"\d{1,5}", limit):
+            raise ApiError(400, "limit — число")
+        ids, total = _search(
+            conn,
+            query.get("q", ""),
+            query.get("month", ""),
+            only_open=query.get("open") == "1",
+            limit=int(limit),
+        )
+        extra = {"months": _months(conn)}
     views = [logic.load_txn(conn, txn_id) for txn_id in ids]
     items = [_txn_json(view) for view in views if view is not None]
     return {"items": items, "total": total, **extra}
 
 
-def _search(conn: sqlite3.Connection, q: str, month: str) -> tuple[list[int], int]:
-    """Latest first. Of a transfer between own card and jar only the card side
-    is listed; the jar side (with its reason, e.g. "1%") is in its details."""
+# The jar side of an own transfer is not listed: it is in the card side's details.
+_LISTED = (
+    " FROM txn t JOIN account a ON a.id = t.account_id"
+    " JOIN txn_allocation_status s ON s.txn_id = t.id"
+    " WHERE NOT (a.is_jar AND EXISTS (SELECT 1 FROM txn_link l"
+    "            WHERE t.id IN (l.out_txn_id, l.in_txn_id)))"
+)
+_OPEN = f" AND s.status NOT IN ('balanced', 'cancelled') AND a.currency_code = {FUND_CURRENCY}"
+
+
+def _search(
+    conn: sqlite3.Connection, q: str, month: str, *, only_open: bool, limit: int
+) -> tuple[list[int], int]:
+    """Latest first. Automatic jar top-ups (round-ups, "1 %") are not listed:
+    they are in the details of the payment that caused them, which a search
+    for their wording finds."""
     where, args = "", ()
     if month:
         year, number = _month_arg(month)
         where, args = " AND t.time >= ? AND t.time < ?", logic.month_bounds(year, number)
+    if only_open:
+        where += _OPEN
     rows = conn.execute(
         "SELECT t.id, t.description, coalesce(t.comment, '') AS comment,"
         " coalesce((SELECT group_concat(coalesce(al.note, ''), ' ') FROM allocation al"
@@ -204,20 +237,35 @@ def _search(conn: sqlite3.Connection, q: str, month: str) -> tuple[list[int], in
         " coalesce((SELECT p.description FROM txn_link l JOIN txn p ON p.id ="
         "           CASE WHEN l.out_txn_id = t.id THEN l.in_txn_id ELSE l.out_txn_id END"
         "           WHERE t.id IN (l.out_txn_id, l.in_txn_id)), '') AS partner"
-        " FROM txn t JOIN account a ON a.id = t.account_id"
-        " WHERE NOT (a.is_jar AND EXISTS (SELECT 1 FROM txn_link l"
-        "            WHERE t.id IN (l.out_txn_id, l.in_txn_id)))"
+        + _LISTED
         + where
         + " ORDER BY t.time DESC, t.id DESC",
         args,
     ).fetchall()
-    needle = " ".join(q.split()).casefold()
-    hits = [
-        int(r["id"])
+    # When asking for undecided ones a top-up is listed itself: it needs a decision.
+    parent_of = {} if only_open else automatic_top_ups(conn)
+    text = {
+        int(r["id"]): f"{r['description']} {r['comment']} {r['notes']} {r['partner']}".casefold()
         for r in rows
-        if needle in f"{r['description']} {r['comment']} {r['notes']} {r['partner']}".casefold()
-    ]
-    return hits[:MAX_ITEMS], len(hits)
+    }
+    for child, parent in parent_of.items():
+        if child in text and parent in text:
+            text[parent] += " " + text.pop(child)
+    needle = " ".join(q.split()).casefold()
+    hits = [txn_id for txn_id, haystack in text.items() if needle in haystack]
+    return hits[:limit], len(hits)
+
+
+def _months(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    """Months with operations, latest first, and how many in each are undecided."""
+    counts: dict[str, int] = {}
+    for time_, status, currency in conn.execute(
+        "SELECT t.time, s.status, a.currency_code" + _LISTED + " ORDER BY t.time DESC"
+    ):
+        month = datetime.fromtimestamp(time_, logic.LOCAL_TZ).strftime("%Y-%m")
+        undecided = status not in ("balanced", "cancelled") and currency == FUND_CURRENCY
+        counts[month] = counts.get(month, 0) + undecided
+    return [{"month": month, "open": n} for month, n in counts.items()]
 
 
 async def _txn(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:
@@ -236,16 +284,34 @@ async def _txn(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any]
         for c in categories(conn)
         if c.kind is kind
     ]
-    return {"txn": _txn_json(view), "choices": choices, "categories": tags}
+    parent_of = automatic_top_ups(conn)
+    children = [
+        logic.load_txn(conn, child) for child, parent in parent_of.items() if parent == view.id
+    ]
+    cause = logic.load_txn(conn, parent_of[view.id]) if view.id in parent_of else None
+    return {
+        "txn": _txn_json(view),
+        "choices": choices,
+        "categories": tags,
+        "top_ups": [_txn_json(c) for c in children if c is not None],
+        "cause": None if cause is None else _txn_json(cause),
+    }
 
 
 async def _allocate(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:
-    """Body {"fund_id": 3} (the whole amount, like a button) or {"text": "мама 120; я"}.
+    """One of:
+
+    * {"fund_id": 3} — the whole amount, like a button; "note" and "tag" optional;
+    * {"text": "мама 120; я"} — as in the bot;
+    * {"note": ..., "tag": ...} — change those of an allocated transaction.
 
     An emergency fund also needs ``"confirmed": true``, as its bot button asks again.
     """
     view = _load(conn, request)
     body = await _json(request)
+    note, tag = _short(body, "note"), _short(body, "tag")
+    if note is not None:
+        note = " ".join(note.split())
     try:
         if "fund_id" in body:
             fund_id = body["fund_id"]
@@ -254,7 +320,11 @@ async def _allocate(request: web.Request, conn: sqlite3.Connection) -> dict[str,
                 raise ApiError(400, "Такого фонду немає або він закритий")
             if fund.emergency and body.get("confirmed") is not True:
                 raise ApiError(400, f"«{fund.name}» — на крайній випадок. Підтвердіть.")
-            logic.allocate_whole(conn, view.id, fund.id)
+            logic.allocate_whole(conn, view.id, fund.id, note=note or None, tag=tag or None)
+        elif "text" not in body and (note is not None or tag):
+            if view.status is not AllocationState.BALANCED:
+                raise ApiError(400, "Спершу розподіліть операцію")
+            logic.annotate(conn, view.id, note=note, tag=tag or None)
         else:
             text = body.get("text")
             if not isinstance(text, str) or not text.strip():
@@ -325,6 +395,68 @@ async def _month(request: web.Request, conn: sqlite3.Connection) -> dict[str, An
     }
 
 
+async def _deduction(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:
+    """?period=payment (since the last one, the default) | week | month | all."""
+    st = deduction.status(conn)
+    if st is None:
+        return {"on": False}
+    now = int(request.app[WEBAPP_KEY].clock())
+    paid = deduction.payments(conn, st.config)
+    today = datetime.fromtimestamp(now, logic.LOCAL_TZ)
+    starts = {
+        "payment": paid[0].time + 1 if paid else 0,
+        "week": now - 7 * 86_400,
+        "month": logic.month_bounds(today.year, today.month)[0],
+        "all": 0,
+    }
+    period = request.query.get("period", "payment")
+    if period not in starts:
+        raise ApiError(400, "Невідомий період")
+    since = max(starts[period], st.config.since)
+    incomes = deduction.incomes(conn, st.config, since=since)
+    income = sum(e.amount for e in incomes)
+    return {
+        "on": True,
+        "name": st.config.name,
+        "tag": "_".join(st.config.name.split()),
+        "percent": st.config.percent,
+        "started": st.config.since,
+        "due": st.due,
+        "accrued": st.accrued,
+        "paid": st.paid,
+        "since": since,
+        "income": income,
+        "share": deduction.share(st.config, income),
+        "incomes": [
+            {**asdict(e), "share": deduction.share(st.config, e.amount)}
+            for e in incomes[:MAX_ITEMS]
+        ],
+        "uncategorized": [asdict(e) for e in deduction.uncategorized(conn, st.config)[:MAX_ITEMS]],
+        "payments": [asdict(e) for e in paid[:MAX_ITEMS]],
+    }
+
+
+async def _set_deduction(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:
+    """Body {"name": "Десятина", "percent": "10", "since": "2026-12-01"}: turn on or change."""
+    body = await _json(request)
+    name, percent, since = (_short(body, key) for key in ("name", "percent", "since"))
+    if not name or len(name) > 100:
+        raise ApiError(400, "Потрібна назва")
+    try:
+        points = deduction.parse_percent(percent or "")
+    except LedgerError:
+        raise ApiError(400, "Відсоток — число від 0 до 100, напр. 10 або 2,5") from None
+    try:
+        start = datetime.strptime(since or "", "%Y-%m-%d").replace(tzinfo=logic.LOCAL_TZ)
+    except ValueError:
+        raise ApiError(400, "Вкажіть дату, з якої рахувати") from None
+    try:
+        deduction.enable(conn, name, points, since=int(start.timestamp()))
+    except LedgerError:
+        raise ApiError(400, f"«{name}» — категорія доходів, виберіть іншу назву") from None
+    return {"ok": True}
+
+
 async def _person(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:
     person_id = int(request.match_info["id"])
     # Only people with a settlement: looking must not open one.
@@ -357,14 +489,20 @@ async def _json(request: web.Request) -> dict[str, Any]:
     return body
 
 
+def _short(body: dict[str, Any], key: str) -> str | None:
+    value = body.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, str) or len(value) > MAX_TEXT:
+        raise ApiError(400, "Задовгий текст")
+    return value.strip()
+
+
 def _month_arg(text: str) -> tuple[int, int]:
     match = re.fullmatch(r"(\d{4})-(\d{2})", text)
     if match is None or not 1 <= int(match[2]) <= 12:
         raise ApiError(400, "Місяць у форматі РРРР-ММ")
     return int(match[1]), int(match[2])
-
-
-_TAG = re.compile(r"<[^>]+>")
 
 
 def _txn_json(view: logic.TxnView) -> dict[str, Any]:
@@ -384,6 +522,4 @@ def _txn_json(view: logic.TxnView) -> dict[str, Any]:
         "allocations": [asdict(a) for a in view.allocations],
         "settlements": [asdict(s) for s in view.settlements],
         "suggested_category": view.suggested_category,
-        # The bot's hints are Telegram HTML; the page shows plain text.
-        "hint": html.unescape(_TAG.sub("", view.hint)) if view.hint else None,
     }

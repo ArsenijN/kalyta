@@ -27,7 +27,7 @@ class DeductionConfig:
 
     @property
     def percent(self) -> str:
-        return f"{Decimal(self.basis_points) / 100:f}".rstrip("0").rstrip(".")
+        return f"{self.basis_points / 100:.2f}".rstrip("0").rstrip(".")  # "10", "2.5"
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,6 +110,53 @@ _OWN_INCOME = (
 )
 
 
+_PAYMENTS = (
+    " FROM allocation al JOIN txn t ON t.id = al.txn_id JOIN category c ON c.id = al.category_id"
+    " WHERE c.deduction = 1 AND al.amount < 0 AND t.time >= ? AND t.cancelled_at IS NULL"
+)
+
+
+@dataclass(frozen=True, slots=True)
+class Entry:
+    txn_id: int
+    time: int
+    description: str
+    note: str | None
+    amount: int  # positive
+
+
+def share(cfg: DeductionConfig, income: int) -> int:
+    """The deduction from an income, rounded half up to a kopiyka."""
+    return (income * cfg.basis_points + 5_000) // 10_000
+
+
+def _entries(conn: sqlite3.Connection, query: str, args: tuple[int, ...]) -> list[Entry]:
+    rows = conn.execute(
+        "SELECT t.id, t.time, t.description, al.note, abs(al.amount) AS amount"
+        + query
+        + " ORDER BY t.time DESC, al.id DESC",
+        args,
+    )
+    return [Entry(r["id"], r["time"], r["description"], r["note"], r["amount"]) for r in rows]
+
+
+def incomes(conn: sqlite3.Connection, cfg: DeductionConfig, *, since: int = 0) -> list[Entry]:
+    """Counted incomes from ``since`` on (never before the deduction started), latest first."""
+    me = self_person(conn)
+    return _entries(conn, _OWN_INCOME + " AND c.counted = 1", (me or 0, max(since, cfg.since)))
+
+
+def uncategorized(conn: sqlite3.Connection, cfg: DeductionConfig) -> list[Entry]:
+    """Incomes with no category: it is not known yet whether they count."""
+    return _entries(
+        conn, _OWN_INCOME + " AND al.category_id IS NULL", (self_person(conn) or 0, cfg.since)
+    )
+
+
+def payments(conn: sqlite3.Connection, cfg: DeductionConfig) -> list[Entry]:
+    return _entries(conn, _PAYMENTS, (cfg.since,))
+
+
 def status(conn: sqlite3.Connection) -> DeductionStatus | None:
     cfg = config(conn)
     me = self_person(conn)
@@ -119,15 +166,11 @@ def status(conn: sqlite3.Connection) -> DeductionStatus | None:
         "SELECT coalesce(sum(al.amount), 0)" + _OWN_INCOME + " AND c.counted = 1",
         (me, cfg.since),
     ).fetchone()[0]
-    uncategorized = conn.execute(
+    unknown = conn.execute(
         "SELECT count(*)" + _OWN_INCOME + " AND al.category_id IS NULL", (me, cfg.since)
     ).fetchone()[0]
-    paid = conn.execute(
-        "SELECT coalesce(-sum(al.amount), 0) FROM allocation al"
-        " JOIN txn t ON t.id = al.txn_id JOIN category c ON c.id = al.category_id"
-        " WHERE c.deduction = 1 AND al.amount < 0 AND t.time >= ? AND t.cancelled_at IS NULL",
-        (cfg.since,),
-    ).fetchone()[0]
-    # Rounded half up to a kopiyka, on the total so parts do not accumulate errors.
-    accrued = (int(income) * cfg.basis_points + 5_000) // 10_000
-    return DeductionStatus(cfg, int(income), accrued, int(paid), int(uncategorized))
+    paid = conn.execute("SELECT coalesce(-sum(al.amount), 0)" + _PAYMENTS, (cfg.since,)).fetchone()[
+        0
+    ]
+    accrued = share(cfg, int(income))  # on the total, so parts do not accumulate errors
+    return DeductionStatus(cfg, int(income), accrued, int(paid), int(unknown))

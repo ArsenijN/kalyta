@@ -158,12 +158,15 @@ const state = {
   tab: 'todo',
   stack: [], // open screens on top of the tab: {kind: 'txn' | 'person', id}
   todo: null,
-  search: { q: '', month: '' },
+  search: { q: '', month: '', open: false, limit: 100 },
   month: thisMonth(),
+  period: 'payment', // of the deduction screen
+  scroll: 0, // of the tab, to return to after looking at an operation
 };
 let generation = 0;
 
 function open(screen) {
+  if (!state.stack.length) state.scroll = window.scrollY;
   state.stack.push(screen);
   show();
 }
@@ -171,7 +174,7 @@ function open(screen) {
 function back() {
   if (!state.stack.length) return;
   state.stack.pop();
-  show();
+  show(state.stack.length ? 0 : state.scroll);
 }
 
 function selectTab(id) {
@@ -191,7 +194,7 @@ function renderTabs() {
   tab.id === 'todo' && state.todo ? h('span', { class: 'badge' }, state.todo) : null)));
 }
 
-async function show() {
+async function show(scroll = 0) {
   const mine = ++generation;
   const top = state.stack[state.stack.length - 1];
   document.body.classList.toggle('sub', Boolean(top));
@@ -208,13 +211,13 @@ async function show() {
   if (mine !== generation) return; // the owner moved on meanwhile
   view.replaceChildren(...(top ? [h('button', { class: 'back', onclick: back }, '‹ Назад'), node] : [node]));
   renderTabs();
-  window.scrollTo(0, 0);
+  window.scrollTo(0, scroll);
 }
 
 function failure(error) {
   const message = error instanceof ApiError ? error.message : 'Немає зв\u2019язку з сервером';
   return h('div', { class: 'empty' }, h('p', null, message),
-    h('button', { class: 'chip', onclick: show }, 'Спробувати ще'));
+    h('button', { class: 'chip', onclick: () => show() }, 'Спробувати ще'));
 }
 
 // --- lists ------------------------------------------------------------------
@@ -232,6 +235,23 @@ function txnList(items) {
     t.status === 'cancelled' ? h('s', null, money(t.amount, true)) : money(t.amount, true)))));
 }
 
+function byDay(items) {
+  const days = [];
+  for (const t of items) {
+    const label = new Date(t.time * 1000).toLocaleDateString('uk-UA', {
+      timeZone: 'Europe/Kyiv', weekday: 'short', day: 'numeric', month: 'long', year: 'numeric',
+    });
+    if (!days.length || days[days.length - 1].label !== label) days.push({ label, items: [] });
+    days[days.length - 1].items.push(t);
+  }
+  return days.map((d) => [h('h2', null, d.label), txnList(d.items)]);
+}
+
+function monthName(value) {
+  const [year, m] = value.split('-').map(Number);
+  return new Date(Date.UTC(year, m - 1, 15)).toLocaleString('uk-UA', { month: 'long', timeZone: 'UTC' });
+}
+
 function summary(t) {
   if (t.status === 'cancelled') return 'скасовано банком';
   if (t.partner) {
@@ -241,7 +261,8 @@ function summary(t) {
   }
   if (t.status === 'unbalanced') return 'сума змінилась';
   if (t.status !== 'balanced') return t.comment ? `💬 ${t.comment}` : '';
-  return t.allocations.map((a) => (a.settlement ? '👤 ' : '') + a.label).join(', ');
+  return t.allocations
+    .map((a) => (a.settlement ? '👤 ' : '') + a.label + (a.note ? ` (${a.note})` : '')).join(', ');
 }
 
 // --- tabs -------------------------------------------------------------------
@@ -251,7 +272,9 @@ const TAB_VIEWS = {
     const data = await api('txns?view=todo');
     state.todo = data.total;
     const stale = data.stale
-      ? h('p', { class: 'muted small center' }, `Старіших за ${data.days} днів без розподілу: ${data.stale} — про них не нагадую. Знайти можна в «Операціях».`)
+      ? h('div', { class: 'center' },
+        h('p', { class: 'muted small' }, `Старіших за ${data.days} днів без розподілу: ${data.stale}. Про них не нагадую, розподіляти їх не обов\u2019язково.`),
+        h('button', { class: 'chip', onclick: () => showOpen() }, 'Переглянути за місяцями'))
       : null;
     if (!data.items.length) {
       return h('div', { class: 'empty' }, h('div', { class: 'big' }, '✓'), h('p', null, 'Усе розподілено'), stale);
@@ -287,40 +310,52 @@ const TAB_VIEWS = {
       parts.push(h('div', { class: 'card muted' }, 'Ніхто нікому не винен ✓'));
     }
     const d = data.deduction;
-    if (d) {
-      const due = d.due > 0 ? `До сплати: ${money(d.due)}`
-        : d.due < 0 ? `Сплачено наперед: ${money(-d.due)}` : 'Сплачено повністю ✓';
-      parts.push(h('h2', null, `${d.name} (${d.percent}%)`), h('div', { class: 'card' },
-        h('div', null, h('strong', null, due)),
-        h('div', { class: 'muted small' }, `Нараховано ${money(d.accrued)} · сплачено ${money(d.paid)}`),
-        d.uncategorized ? h('div', { class: 'small danger note' }, `Надходжень без категорії: ${d.uncategorized} — вони не враховані`) : null));
-    }
+    const due = !d ? 'Налаштувати' : d.due > 0 ? `До сплати ${money(d.due)}`
+      : d.due < 0 ? `Наперед ${money(-d.due)}` : d.accrued ? 'Сплачено ✓' : '—';
+    parts.push(h('h2', null, 'Відрахування з доходу'), h('div', { class: 'list' }, h('button', {
+      class: 'row',
+      onclick: () => open({ kind: 'deduction' }),
+    },
+    h('span', { class: 'main' },
+      h('div', { class: 'title' }, d ? `${d.name}, ${d.percent}%` : 'Десятина чи благодійність'),
+      h('div', { class: 'sub' }, !d ? 'вимкнене' : d.uncategorized ? `без категорії: ${d.uncategorized}` : 'за тиждень, після сплати…')),
+    h('span', { class: 'amount' }, due))));
     return h('div', null, parts);
   },
 
   async txns() {
-    const params = new URLSearchParams();
-    if (state.search.q) params.set('q', state.search.q);
-    if (state.search.month) params.set('month', state.search.month);
+    const s = state.search;
+    const params = new URLSearchParams({ limit: s.limit });
+    if (s.q) params.set('q', s.q);
+    if (s.month) params.set('month', s.month);
+    if (s.open) params.set('open', '1');
     const data = await api('txns?' + params);
-    const q = h('input', { type: 'search', placeholder: 'Пошук: опис, коментар, примітка', value: state.search.q, enterkeyhint: 'search' });
-    const month = h('select', { 'aria-label': 'Місяць' }, h('option', { value: '' }, 'Усі місяці'),
-      Array.from({ length: 24 }, (_, i) => {
-        const value = shiftMonth(thisMonth(), -i);
-        const [year, m] = value.split('-').map(Number);
-        const label = new Date(Date.UTC(year, m - 1, 15)).toLocaleString('uk-UA', { month: 'long', year: 'numeric', timeZone: 'UTC' });
-        return h('option', { value, selected: value === state.search.month }, label);
-      }));
-    const apply = () => {
-      state.search = { q: q.value.trim(), month: month.value };
+    const change = (part) => {
+      state.search = { ...state.search, q: q.value.trim(), limit: 100, ...part };
       show();
     };
-    q.addEventListener('keydown', (e) => { if (e.key === 'Enter') { q.blur(); apply(); } });
-    month.addEventListener('change', apply);
+    const q = h('input', { type: 'search', placeholder: 'Пошук', value: s.q, enterkeyhint: 'search' });
+    q.addEventListener('keydown', (e) => { if (e.key === 'Enter') { q.blur(); change({}); } });
+    const years = [...new Set(data.months.map((m) => m.month.slice(0, 4)))];
+    const month = h('select', { 'aria-label': 'Місяць', onchange: () => change({ month: month.value }) },
+      h('option', { value: '' }, 'Усі місяці'),
+      years.map((year) => h('optgroup', { label: year },
+        data.months.filter((m) => m.month.startsWith(year)).map((m) => h('option', {
+          value: m.month, selected: m.month === s.month,
+        }, `${monthName(m.month)} ${year}` + (s.open ? ` (${m.open})` : ''))))));
+    const filter = (label, value) => h('button', {
+      class: 'chip' + (s.open === value ? ' on' : ''),
+      'aria-pressed': String(s.open === value),
+      onclick: () => change({ open: value }),
+    }, label);
     return h('div', null,
       h('div', { class: 'toolbar' }, q, month),
-      data.items.length ? txnList(data.items) : h('p', { class: 'empty' }, 'Нічого не знайдено'),
-      data.total > data.items.length ? h('p', { class: 'muted small center' }, `Показано ${data.items.length} з ${data.total}`) : null);
+      h('div', { class: 'chips' }, filter('Усі', false), filter('Нерозподілені', true)),
+      data.items.length ? byDay(data.items) : h('p', { class: 'empty' }, 'Нічого не знайдено'),
+      data.total > data.items.length ? h('button', {
+        class: 'primary',
+        onclick: () => { state.search.limit += 100; show(window.scrollY); },
+      }, `Показати ще (${data.items.length} з ${data.total})`) : null);
   },
 
   async month() {
@@ -376,6 +411,87 @@ const SCREENS = {
   },
 };
 
+function showOpen() {
+  state.search = { q: '', month: '', open: true, limit: 100 };
+  selectTab('txns');
+}
+
+const PERIODS = [['payment', 'Після сплати'], ['week', '7 днів'], ['month', 'Цей місяць'], ['all', 'Увесь час']];
+
+SCREENS.deduction = async () => {
+  const d = await api('deduction?period=' + state.period);
+  if (!d.on) {
+    return h('div', null,
+      h('div', { class: 'hero' }, h('div', { class: 'desc' }, 'Відрахування з доходу')),
+      h('p', { class: 'muted' }, 'Частка доходу на десятину, благодійність чи заощадження. Калита рахує, скільки набігло й скільки вже сплачено. Враховуються надходження в категоріях доходу (робота, донати, подаровані гроші), а не перекази від людей у борг.'),
+      deductionForm({ name: 'Десятина', percent: '10', since: `${thisMonth()}-01` }));
+  }
+  const entry = (e, right) => h('button', { class: 'row', onclick: () => open({ kind: 'txn', id: e.txn_id }) },
+    h('span', { class: 'main' },
+      h('div', { class: 'title' }, e.description + (e.note ? ` (${e.note})` : '')),
+      h('div', { class: 'sub' }, `${when(e.time, true)} · ${money(e.amount)}`)),
+    right ? h('span', { class: 'amount' }, right) : null);
+  const status = d.due > 0 ? `До сплати ${money(d.due)}`
+    : d.due < 0 ? `Сплачено наперед ${money(-d.due)}` : d.accrued ? 'Сплачено повністю ✓' : 'Поки нічого сплачувати';
+  return h('div', null,
+    h('div', { class: 'hero' },
+      h('div', { class: 'desc' }, `${d.name}, ${d.percent}%`),
+      h('div', { class: 'amount' }, status),
+      h('div', { class: 'muted small' }, `З ${when(d.started, true)}: нараховано ${money(d.accrued)}, сплачено ${money(d.paid)}`)),
+    d.uncategorized.length ? [
+      h('h2', null, 'Без категорії — ще не враховані'),
+      h('div', { class: 'list' }, d.uncategorized.map((e) => entry(e))),
+    ] : null,
+    h('h2', null, 'Скільки набігло'),
+    h('div', { class: 'chips' }, PERIODS.map(([id, label]) => h('button', {
+      class: 'chip' + (id === state.period ? ' on' : ''),
+      'aria-pressed': String(id === state.period),
+      onclick: () => { state.period = id; show(window.scrollY); },
+    }, label))),
+    h('div', { class: 'card spaced' },
+      h('strong', null, money(d.share)),
+      h('div', { class: 'muted small' }, `з доходу ${money(d.income)} від ${when(d.since, true)}`)),
+    d.incomes.length ? h('div', { class: 'list' }, d.incomes.map((e) => entry(e, money(e.share)))) : null,
+    h('h2', null, 'Сплати'),
+    d.payments.length ? h('div', { class: 'list' }, d.payments.map((e) => entry(e))) : null,
+    h('p', { class: 'muted small' }, `Сплата — це витрата з категорією #${d.tag}.`),
+    h('details', null, h('summary', null, 'Змінити відсоток чи дату початку'),
+      deductionForm({ name: d.name, percent: d.percent, since: isoDay(d.started) })));
+};
+
+function isoDay(seconds) {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Kyiv' }).format(new Date(seconds * 1000));
+}
+
+function deductionForm(values) {
+  const error = h('div', { class: 'error', hidden: true });
+  const name = h('input', { value: values.name, maxlength: 100 });
+  const percent = h('input', { value: values.percent, inputmode: 'decimal' });
+  const since = h('input', { type: 'date', value: values.since });
+  const save = h('button', {
+    class: 'primary',
+    onclick: async () => {
+      save.disabled = true;
+      error.hidden = true;
+      try {
+        await api('deduction', { name: name.value, percent: percent.value, since: since.value });
+        haptic('success');
+        toast('✓ Збережено');
+        show();
+      } catch (e) {
+        error.textContent = '⚠️ ' + e.message;
+        error.hidden = false;
+        save.disabled = false;
+      }
+    },
+  }, 'Зберегти');
+  return h('div', { class: 'card form' },
+    h('label', null, 'Назва', name),
+    h('label', null, 'Відсоток', percent),
+    h('label', null, 'Рахувати доходи з', since),
+    save, error);
+}
+
 function txnScreen(data) {
   const t = data.txn;
   const parts = [
@@ -389,14 +505,15 @@ function txnScreen(data) {
     const why = t.partner_description ? ` — «${t.partner_description}»` : '';
     notes.push(h('div', null, `🏦 Переказ між своїми рахунками: ${t.partner}${why}`));
   }
+  if (data.cause) {
+    notes.push(h('div', { class: 'muted small' }, `Автоматично з платежу «${data.cause.description}» ${money(data.cause.amount)}`));
+  }
   if (t.hold) notes.push(h('div', null, '⏳ Ще не проведено банком — сума може змінитися'));
   if (t.comment) notes.push(h('div', null, `💬 ${t.comment}`));
   if (t.status === 'cancelled') notes.push(h('div', { class: 'danger' }, '❌ Банк скасував цю операцію — вона не враховується'));
   if (t.status === 'unbalanced') {
     notes.push(h('div', { class: 'danger' }, `⚠️ Сума змінилась: розподілено ${money(Math.abs(t.allocated))} з ${money(Math.abs(t.amount))}. Розподіліть заново.`));
   }
-  if (t.suggested_category) notes.push(h('div', { class: 'muted' }, `🏷 ${t.suggested_category}`));
-  if (t.hint) notes.push(h('div', { class: 'muted small' }, `💡 ${t.hint}`));
   if (notes.length) parts.push(h('div', { class: 'card' }, notes));
 
   if (t.status === 'balanced') {
@@ -411,6 +528,16 @@ function txnScreen(data) {
     }
   }
   if (t.status !== 'cancelled') parts.push(allocationForm(data));
+  if (data.top_ups.length) {
+    parts.push(h('h2', null, 'На банки з цього платежу'), h('div', { class: 'list' }, data.top_ups.map((c) => h('button', {
+      class: 'row',
+      onclick: () => open({ kind: 'txn', id: c.id }),
+    },
+    h('span', { class: 'main' },
+      h('div', { class: 'title' }, c.partner),
+      h('div', { class: 'sub' }, c.partner_description)),
+    h('span', { class: 'amount' }, money(c.amount))))));
+  }
   return h('div', null, parts);
 }
 
@@ -418,7 +545,12 @@ function allocationForm(data) {
   const t = data.txn;
   const balanced = t.status === 'balanced';
   const error = h('div', { class: 'error', hidden: true });
-  const input = h('textarea', { rows: 2, placeholder: 'мама 120 хліб; я', enterkeyhint: 'done' });
+  const input = h('textarea', { rows: 2, placeholder: 'хто або фонд, сума, коментар' });
+  const single = t.allocations.length === 1 ? t.allocations[0] : null;
+  const note = h('input', {
+    placeholder: 'Коментар (необов\u2019язково)', maxlength: 300, enterkeyhint: 'done', value: single && single.note,
+  });
+  let chosen = null; // the category to send along with a fund
   const controls = [];
 
   async function submit(body) {
@@ -476,24 +608,30 @@ function allocationForm(data) {
         button.textContent = `Точно з «${c.name}»?`;
         return;
       }
-      submit({ fund_id: c.fund_id, confirmed: c.emergency || undefined });
+      submit({
+        fund_id: c.fund_id,
+        confirmed: c.emergency || undefined,
+        note: note.value.trim() || undefined,
+        tag: chosen || undefined,
+      });
     });
     controls.push(button);
     return button;
   });
 
+  const current = balanced ? single && single.category : t.suggested_category;
   const tags = data.categories.map((c) => {
     const button = h('button', {
-      class: 'chip tag',
+      class: 'chip tag' + (c.name === current ? ' on' : ''),
       onclick: () => {
         if (balanced) {
-          submit({ text: '#' + c.tag });
-        } else {
-          input.value = `${input.value.trim()} #${c.tag}`.trim();
-          input.focus();
+          submit({ tag: c.tag });
+          return;
         }
+        chosen = c.tag;
+        for (const other of tags) other.classList.toggle('on', other === button);
       },
-    }, '#' + c.tag);
+    }, c.name);
     controls.push(button);
     return button;
   });
@@ -504,21 +642,30 @@ function allocationForm(data) {
       if (input.value.trim()) submit({ text: input.value });
     },
   }, 'Розподілити');
-  controls.push(send, input);
+  controls.push(send, input, note);
 
-  const body = [
-    h('h2', null, 'Усю суму — одним дотиком'),
-    h('div', { class: 'chips' }, funds),
-    h('h2', null, 'Або текстом'),
+  const split = [
     input,
-    h('p', { class: 'muted small' }, 'Хто/фонд, сума, примітка, #категорія; частини — через «;» або з нового рядка. Частина без суми забирає решту. Приклад: «мама 120 хліб #продукти; я»'),
+    h('p', { class: 'muted small' }, 'Борг чи гроші людини — її ім\u2019я. Частини — через «;» або з нового рядка. Частина без суми забирає решту, «я» — ваша. Категорія частини — #хештегом.'),
     send,
-    error,
-    h('h2', null, balanced ? 'Змінити категорію' : 'Категорії (додаються в текст)'),
-    h('div', { class: 'chips' }, tags),
   ];
-  if (!balanced) return h('div', null, body);
-  return h('details', null, h('summary', null, 'Змінити розподіл чи категорію'), body);
+  if (balanced) {
+    const save = h('button', { class: 'primary', onclick: () => submit({ note: note.value.trim() }) }, 'Зберегти коментар');
+    controls.push(save);
+    return h('div', null,
+      single ? [h('h2', null, 'Коментар'), note, save] : null,
+      error,
+      h('h2', null, 'Категорія'), h('div', { class: 'chips' }, tags),
+      h('details', null, h('summary', null, 'Розподілити інакше'),
+        h('h2', null, 'Уся сума'), h('div', { class: 'chips' }, funds),
+        h('h2', null, 'Або частинами'), split));
+  }
+  return h('div', null,
+    h('div', { class: 'form' }, note),
+    h('h2', null, 'Категорія'), h('div', { class: 'chips' }, tags),
+    h('h2', null, 'Уся сума — чиї це гроші'), h('div', { class: 'chips' }, funds),
+    error,
+    h('details', null, h('summary', null, 'Розбити на частини'), split));
 }
 
 async function afterAllocation(txnId, wasBalanced) {

@@ -15,6 +15,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from kalyta.bot import logic
 from kalyta.bot.app import BotContext, app_listener, publish_commands
+from kalyta.bot.parse import parse_allocation
 from kalyta.ledger import AllocationState, allocation_status
 from kalyta.transfers import link_own_transfers
 from kalyta.webapp.api import WebApp, add_routes
@@ -341,3 +342,78 @@ def test_a_round_up_into_a_jar_is_one_line(conn: sqlite3.Connection, w: dict[str
         assert [t["id"] for t in (await get(client, "/api/txns?q=до 10"))["items"]] == [card]
 
     run(conn, scenario)
+
+
+def test_top_ups_are_inside_their_payment(conn: sqlite3.Connection, w: dict[str, int]) -> None:
+    shop = op(conn, w["card"], "p1", T0, -22_707)
+    child = op(conn, w["card"], "c1", T0 + 1, -293)
+    op(conn, w["save"], "j1", T0 + 2, 293, description="До 10₴")
+    link_own_transfers(conn)
+
+    async def scenario(client: TestClient) -> None:
+        for path in ("/api/txns", "/api/txns?q=до 10"):
+            assert [t["id"] for t in (await get(client, path))["items"]] == [shop]
+        detail = await get(client, f"/api/txns/{shop}")
+        assert [t["id"] for t in detail["top_ups"]] == [child]
+        assert (await get(client, f"/api/txns/{child}"))["cause"]["id"] == shop
+
+    run(conn, scenario)
+
+
+def test_undecided_ones_by_month(conn: sqlite3.Connection, w: dict[str, int]) -> None:
+    done = op(conn, w["card"], "a1", T0, -100)
+    undecided = op(conn, w["card"], "a2", T0 + 1, -200)
+    old = op(conn, w["card"], "a3", T0 - 400 * 86_400, -300)
+    logic.allocate_whole(conn, done, w["personal"])
+
+    async def scenario(client: TestClient) -> None:
+        data = await get(client, "/api/txns?open=1")
+        assert [t["id"] for t in data["items"]] == [undecided, old]
+        assert [m["open"] for m in data["months"]] == [1, 1]
+        page = await get(client, "/api/txns?limit=1")
+        assert len(page["items"]) == 1 and page["total"] == 3
+        await get(client, "/api/txns?limit=x", status=400)
+
+    run(conn, scenario)
+
+
+def test_comment_and_category_go_with_the_fund(conn: sqlite3.Connection, w: dict[str, int]) -> None:
+    txn = op(conn, w["card"], "a1", T0, -184_925)
+
+    async def scenario(client: TestClient) -> None:
+        url = f"/api/txns/{txn}/allocate"
+        await post(client, url, {"note": "рано"}, status=400)
+        body = {"fund_id": w["personal"], "note": "2 кави, булочка", "tag": "Кафе"}
+        (part,) = (await post(client, url, body))["txn"]["allocations"]
+        assert (part["note"], part["category"]) == ("2 кави, булочка", "Кафе")
+        (part,) = (await post(client, url, {"note": ""}))["txn"]["allocations"]
+        assert (part["note"], part["category"]) == (None, "Кафе")
+
+    run(conn, scenario)
+
+
+def test_deduction_from_the_app(conn: sqlite3.Connection, w: dict[str, int]) -> None:
+    first = op(conn, w["card"], "i1", NOW - 20 * 86_400, 100_000)
+    paid = op(conn, w["card"], "o1", NOW - 10 * 86_400, -10_000)
+    second = op(conn, w["card"], "i2", NOW - 86_400, 50_000)
+
+    async def scenario(client: TestClient) -> None:
+        assert (await get(client, "/api/deduction")) == {"on": False}
+        body = {"name": "Десятина", "percent": "10", "since": "2030-01-01"}
+        await post(client, "/api/deduction", {**body, "percent": "багато"}, status=400)
+        await post(client, "/api/deduction", {**body, "since": "колись"}, status=400)
+        await post(client, "/api/deduction", body)
+        for txn in (first, second):
+            logic.allocate_text(conn, txn, parse_allocation("я #робота"))
+        logic.allocate_text(conn, paid, parse_allocation("я #десятина"))
+        data = await get(client, "/api/deduction")  # since the last payment
+        assert (data["due"], data["income"], data["share"]) == (5_000, 50_000, 5_000)
+        assert data["percent"] == "10"
+        assert [e["txn_id"] for e in data["incomes"]] == [second]
+        assert [e["txn_id"] for e in data["payments"]] == [paid]
+        assert (await get(client, "/api/deduction?period=week"))["share"] == 5_000
+        assert (await get(client, "/api/deduction?period=all"))["share"] == 15_000
+        await get(client, "/api/deduction?period=era", status=400)
+
+    run(conn, scenario)
+    assert "Після сплати" in logic.deduction_report(conn)

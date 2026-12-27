@@ -65,6 +65,8 @@ HELP = (
     "Я пишу про кожну нову операцію. Розподілити її можна кнопкою (уся сума в один фонд)"
     " або відповіддю на повідомлення:\n"
     "<code>гальма 4000, тусовка 1500, тижневики</code> — частина без суми забирає залишок\n"
+    "Уся сума собі, але з коментарем: <code>к: коментар</code> (або <code>я коментар</code>) —"
+    " суму писати не треба. Так само можна додати коментар до вже розподіленої.\n"
     "Фонд «на крайній випадок» — з «!» після назви: <code>мрію! 200</code>\n\n"
     "<b>Розрахунки з людьми.</b> Ім'я людини замість фонду — це її розрахунок:"
     " гроші від неї, покупки для неї й повернення їй.\n"
@@ -91,6 +93,7 @@ HELP = (
 GUIDE = (
     "<b>Шпаргалка: що писати</b> (відповіддю на операцію або через «✂️ Розбити»)\n\n"
     "🛒 Купили собі → кнопка «Особисті» (категорія підставиться сама)\n"
+    "✏️ Собі, але з коментарем → <code>к: подарунок другу</code>\n"
     "🛒 Купили комусь, і він поверне → <code>мама 120 хліб, я</code>"
     " — 120 стане маминим боргом вам\n"
     "🎁 Купили комусь у подарунок → <code>особисті 300 подарунок тітці</code>\n"
@@ -351,6 +354,18 @@ async def _show_next(bot: Bot, ctx: BotContext, chat_id: int, message_id: int) -
         )
 
 
+def _split_prompt(conn: sqlite3.Connection, txn_id: int) -> str:
+    """Says which transaction is being split and the format; no made-up example,
+    which reads like a suggestion for this very payment."""
+    view = logic.load_txn(conn, txn_id)
+    assert view is not None
+    return (
+        f"✂️ <b>{html.escape(view.description)} {format_money(view.amount, sign=True)}</b>\n"
+        "Частини — через кому, кожна: хто або фонд, сума, коментар."
+        " Частина без суми забирає решту (<code>я</code> — решта ваша)."
+    )
+
+
 def _plain_amount(kop: int) -> str:
     """An amount as typed back into the bot: 2000000 -> "20000", 12350 -> "123,50"."""
     return f"{kop // 100}" + (f",{kop % 100:02d}" if kop % 100 else "")
@@ -462,8 +477,8 @@ def build_dispatcher(ctx: BotContext) -> Dispatcher:
         await _delete(bot, ctx.owner_id, logic.take_prompts(ctx.conn, ctx.owner_id))
         prompt = await bot.send_message(
             ctx.owner_id,
-            "Напишіть розподіл у відповідь, наприклад:\n<code>тітка 720 лампи, я 180</code>",
-            reply_markup=ForceReply(input_field_placeholder="фонд або людина, сума, примітка"),
+            _split_prompt(ctx.conn, txn_id),
+            reply_markup=ForceReply(input_field_placeholder="хто або фонд, сума, коментар"),
         )
         origin = query.message.message_id if isinstance(query.message, Message) else None
         logic.remember_message(

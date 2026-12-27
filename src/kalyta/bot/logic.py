@@ -39,6 +39,7 @@ from kalyta.ledger import (
     personal_fund,
     self_person,
     set_allocations,
+    set_note,
 )
 from kalyta.money import format_money
 from kalyta.settlements import (
@@ -50,6 +51,10 @@ from kalyta.settlements import (
 )
 
 LOCAL_TZ = ZoneInfo("Europe/Kyiv")
+
+# Operations that turn up later than this (an import of old history) are not
+# announced one by one; the recent ones among them are in /todo.
+ANNOUNCE_MAX_AGE = 3 * 86_400
 
 # Transfers (MCC 4829) wait this long before being announced, so the jar half of
 # a card <-> jar transfer can arrive and the pair is recognised as internal.
@@ -113,7 +118,7 @@ class UnknownNameError(ParseError):
 def due_notifications(conn: sqlite3.Connection, *, now: int) -> list[int]:
     """Transactions to tell the owner about; the rest of the due ones are marked silently."""
     rows = conn.execute(
-        "SELECT t.id, a.is_jar, a.currency_code, s.status,"
+        "SELECT t.id, t.time, a.is_jar, a.currency_code, s.status,"
         " EXISTS (SELECT 1 FROM txn_link l WHERE t.id IN (l.out_txn_id, l.in_txn_id)) AS linked"
         " FROM txn t JOIN account a ON a.id = t.account_id"
         " JOIN txn_allocation_status s ON s.txn_id = t.id"
@@ -128,6 +133,8 @@ def due_notifications(conn: sqlite3.Connection, *, now: int) -> list[int]:
             r["status"] == AllocationState.BALANCED  # handled automatically
             or r["currency_code"] != FUND_CURRENCY  # cannot be allocated yet
             or (r["linked"] and r["is_jar"])  # asked about via the card side
+            # old history; a changed or cancelled operation is news at any age
+            or (r["status"] == AllocationState.UNALLOCATED and r["time"] < now - ANNOUNCE_MAX_AGE)
         )
         if silent:
             mark_notified(conn, r["id"], at=now)
@@ -295,7 +302,7 @@ def _hint(row: sqlite3.Row) -> str:
     transfer = row["mcc"] == TRANSFER_MCC
     if row["amount"] > 0 and transfer:
         return (
-            "Від людини на щось чи в борг — напишіть її ім'я (<code>мама</code>)."
+            "Від людини на щось чи в борг — напишіть її ім'я."
             " Ваш дохід — <code>особисті #робота</code>."
         )
     if row["amount"] > 0:
@@ -306,8 +313,8 @@ def _hint(row: sqlite3.Row) -> str:
             " пожертва — «Особисті» або <code>я #благодійність</code>."
         )
     return (
-        "Собі — «Особисті». Частково для когось, хто поверне — текстом:"
-        " <code>мама 120 хліб, я</code>."
+        "Собі — «Особисті», з коментарем — <code>к: коментар</code>."
+        " Частково для когось, хто поверне: ім'я, сума, а далі через кому — <code>я</code>."
     )
 
 
@@ -419,8 +426,15 @@ def open_fund(conn: sqlite3.Connection, fund_id: int) -> FundChoice | None:
 # --- allocating --------------------------------------------------------------
 
 
-def allocate_whole(conn: sqlite3.Connection, txn_id: int, fund_id: int) -> None:
-    """One tap: the whole amount to one fund.
+def allocate_whole(
+    conn: sqlite3.Connection,
+    txn_id: int,
+    fund_id: int,
+    *,
+    note: str | None = None,
+    tag: str | None = None,
+) -> None:
+    """One tap: the whole amount to one fund, optionally with a note and a category.
 
     Spending from my own funds is for me; spending from a settlement is for
     that person; from anyone else's fund it is for nobody in particular.
@@ -433,18 +447,37 @@ def allocate_whole(conn: sqlite3.Connection, txn_id: int, fund_id: int) -> None:
         ).fetchone()
         if owner is not None and (owner[1] or owner[0] == self_person(conn)):
             beneficiary = owner[0]
-    apply(conn, txn_id, [AllocationPart(amount, fund_id, beneficiary)])
+    category = None if tag is None else _resolve_category(conn, tag, amount)
+    apply(conn, txn_id, [AllocationPart(amount, fund_id, beneficiary, category, note=note)])
+
+
+def annotate(
+    conn: sqlite3.Connection, txn_id: int, *, note: str | None = None, tag: str | None = None
+) -> None:
+    """Change the note (``""`` clears it) and/or the category; the split stays."""
+    amount = int(conn.execute("SELECT amount FROM txn WHERE id = ?", (txn_id,)).fetchone()[0])
+    with transaction(conn):
+        if tag is not None:
+            recategorize(conn, txn_id, _resolve_category(conn, tag, amount))
+        if note is not None:
+            count = conn.execute(
+                "SELECT count(*) FROM allocation WHERE txn_id = ?", (txn_id,)
+            ).fetchone()[0]
+            if count != 1:
+                raise ParseError(
+                    "Операцію розбито на частини — коментар пишеться до кожної:"
+                    " напишіть розподіл заново"
+                )
+            set_note(conn, txn_id, note or None)
 
 
 def allocate_text(conn: sqlite3.Connection, txn_id: int, parts: Sequence[TextPart]) -> None:
     amount = int(conn.execute("SELECT amount FROM txn WHERE id = ?", (txn_id,)).fetchone()[0])
-    only_tag = len(parts) == 1 and not parts[0].name and parts[0].amount is None
-    if only_tag and parts[0].tag is not None:
-        state = allocation_status(conn, txn_id).state
-        if state is AllocationState.BALANCED:
-            # "#кафе" on an allocated transaction: keep the split, change the category.
-            recategorize(conn, txn_id, _resolve_category(conn, parts[0].tag, amount))
-            return
+    unnamed = len(parts) == 1 and not parts[0].name and parts[0].amount is None
+    if unnamed and allocation_status(conn, txn_id).state is AllocationState.BALANCED:
+        # "#кафе" or "к: подарунок" on an allocated transaction: the split stays.
+        annotate(conn, txn_id, note=parts[0].note, tag=parts[0].tag)
+        return
     # One transaction: a settlement opened while resolving names is rolled back
     # with the rest if the text turns out to be wrong.
     with transaction(conn):
@@ -915,11 +948,19 @@ def settlement_history(conn: sqlite3.Connection, person_id: int, *, limit: int =
     return "\n".join(lines)
 
 
+def _period_line(
+    conn: sqlite3.Connection, cfg: deduction.DeductionConfig, title: str, since: int
+) -> str:
+    income = sum(e.amount for e in deduction.incomes(conn, cfg, since=since))
+    return f"{title}: дохід {format_money(income)} → {format_money(deduction.share(cfg, income))}"
+
+
 def deduction_report(conn: sqlite3.Connection) -> str:
     st = deduction.status(conn)
     if st is None:
         return (
-            "Відрахування (десятина тощо) вимкнене. Увімкнути на сервері:\n"
+            "Відрахування (десятина тощо) вимкнене. Увімкнути можна в застосунку"
+            " (/app → «Огляд» → «Відрахування») або на сервері:\n"
             "<code>sudo kalyta-admin deduction on --name Десятина --percent 10</code>"
         )
     name = html.escape(st.config.name)
@@ -936,6 +977,13 @@ def deduction_report(conn: sqlite3.Connection) -> str:
         lines.append(f"<b>Сплачено наперед: {format_money(-st.due)}</b>")
     else:
         lines.append("<b>Сплачено повністю ✓</b>")
+    lines.append("")
+    paid = deduction.payments(conn, st.config)
+    if paid:
+        last = datetime.fromtimestamp(paid[0].time, LOCAL_TZ).strftime("%d.%m")
+        lines.append(_period_line(conn, st.config, f"Після сплати {last}", paid[0].time + 1))
+    week = int(time.time()) - 7 * 86_400
+    lines.append(_period_line(conn, st.config, "За 7 днів", week))
     if st.uncategorized:
         lines.append(
             f"\n⚠️ Надходжень без категорії: {st.uncategorized} — вони не враховані."
