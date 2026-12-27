@@ -175,6 +175,48 @@ class Entry:
     amount: int  # positive
 
 
+@dataclass(frozen=True, slots=True)
+class Skipped:
+    """Money that came in but does not count, and why."""
+
+    txn_id: int
+    time: int
+    description: str
+    amount: int
+    reason: str  # "early", "undecided", "held", "no category" or "category"
+    category: str | None
+
+
+def skipped(
+    conn: sqlite3.Connection, cfg: DeductionConfig, *, since: int, until: int | None = None
+) -> list[Skipped]:
+    """Every income in [since, until) that ``incomes`` leaves out; latest first."""
+    rows = conn.execute(
+        "SELECT t.id AS txn_id, t.time, t.description, coalesce(al.amount, t.amount) AS amount,"
+        " CASE WHEN al.id IS NULL THEN 'undecided'"
+        "      WHEN f.is_settlement = 1 OR f.owner_id <> :me THEN 'held'"
+        "      WHEN c.id IS NULL THEN 'no category'"
+        "      WHEN c.counted = 0 THEN 'category'"
+        "      ELSE 'early' END AS reason, c.name AS category"
+        " FROM txn t JOIN account a ON a.id = t.account_id"
+        " LEFT JOIN allocation al ON al.txn_id = t.id"
+        " LEFT JOIN fund f ON f.id = al.fund_id LEFT JOIN category c ON c.id = al.category_id"
+        " WHERE t.amount > 0 AND t.cancelled_at IS NULL AND a.currency_code = 980"
+        "   AND t.time >= :since AND t.time < :until"
+        "   AND NOT EXISTS (SELECT 1 FROM txn_link l WHERE t.id IN (l.out_txn_id, l.in_txn_id))"
+        "   AND (al.id IS NULL OR f.is_settlement = 1 OR f.owner_id <> :me"
+        "        OR coalesce(c.counted, 0) = 0 OR t.time < :start)"
+        " ORDER BY t.time DESC, al.id DESC",
+        {
+            "me": self_person(conn) or 0,
+            "since": since,
+            "until": 1 << 62 if until is None else until,
+            "start": cfg.since,
+        },
+    )
+    return [Skipped(**dict(r)) for r in rows]
+
+
 def share(cfg: DeductionConfig, income: int) -> int:
     """The deduction from an income, rounded half up to a kopiyka."""
     return (income * cfg.basis_points + 5_000) // 10_000

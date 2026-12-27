@@ -248,10 +248,18 @@ def save_draft_note(conn: sqlite3.Connection, txn_id: int, note: str | None) -> 
     conn.execute("UPDATE txn SET draft_note = ? WHERE id = ?", (note or None, txn_id))
 
 
-def set_note(conn: sqlite3.Connection, txn_id: int, note: str | None) -> None:
-    """Change the note of a transaction allocated as one part."""
+def set_note(
+    conn: sqlite3.Connection, txn_id: int, note: str | None, *, part: int | None = None
+) -> None:
+    """Change the note of ``part``, or of a transaction allocated as one part."""
     with transaction(conn):
-        ids = [r[0] for r in conn.execute("SELECT id FROM allocation WHERE txn_id = ?", (txn_id,))]
+        ids = [
+            r[0]
+            for r in conn.execute(
+                "SELECT id FROM allocation WHERE txn_id = ? AND id = coalesce(?, id)",
+                (txn_id, part),
+            )
+        ]
         if len(ids) != 1:
             raise LedgerError(f"transaction {txn_id} has {len(ids)} parts, not one")
         conn.execute("UPDATE allocation SET note = ? WHERE id = ?", (note, ids[0]))

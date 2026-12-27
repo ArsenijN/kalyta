@@ -87,6 +87,7 @@ h2 {
 }
 
 .row:last-child { border-bottom: 0; }
+.row.picked { box-shadow: inset 3px 0 0 var(--button); }
 button.row:active { background: var(--sep); }
 .row .main { flex: 1; min-width: 0; }
 .row .title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -225,7 +226,7 @@ textarea { resize: vertical; min-height: 64px; }
 .monthnav button { border: 0; background: none; color: var(--link); font-size: 24px; padding: 4px 14px; }
 .monthnav strong { font-size: 18px; }
 
-.bar { margin: 8px 0; }
+.bar { display: block; width: 100%; padding: 8px 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; }
 .bar .label { display: flex; justify-content: space-between; gap: 8px; font-size: 15px; }
 .bar .track { height: 6px; border-radius: 3px; background: var(--sep); margin-top: 4px; overflow: hidden; }
 .bar .fill { height: 100%; background: var(--button); border-radius: 3px; }

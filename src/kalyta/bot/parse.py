@@ -118,3 +118,28 @@ def parse_allocation(text: str) -> list[TextPart]:
     if sum(p.amount is None for p in parts) > 1:
         raise ParseError("Без суми може бути лише одна частина — вона забирає залишок")
     return parts
+
+
+_THOUSANDS = re.compile(r"(?<=\d)[ \u00a0](?=\d{3}(?!\d))")
+_COMMENT_SEPARATORS = re.compile(r"[+;\n]|(?<!\d),|,(?!\d)")
+
+
+def parse_comment(text: str) -> list[tuple[str, int]]:
+    """A payment's own comment that says what it consists of: names with amounts.
+
+    "Десятина 1 200,50₴ + Цдака (100 грн)" -> both; [] if it is any other text.
+    """
+    text = _THOUSANDS.sub("", text.replace("(", " ").replace(")", " "))
+    parts = []
+    for chunk in _COMMENT_SEPARATORS.split(text):
+        words = chunk.split()
+        if len(words) > 2 and words[-1].casefold().rstrip(".") in _CURRENCY_WORDS:
+            words.pop()
+        if len(words) < 2:
+            return []
+        amount = parse_amount(words[-1].rstrip("."))
+        name = " ".join(words[:-1]).strip(" :—–-")
+        if not amount or not name:
+            return []
+        parts.append((name, amount))
+    return parts

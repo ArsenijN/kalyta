@@ -26,7 +26,7 @@ from aiohttp import web
 from kalyta import deduction, history
 from kalyta.bot import logic
 from kalyta.bot.parse import ParseError, parse_allocation
-from kalyta.categories import categories
+from kalyta.categories import categories, get_category
 from kalyta.ledger import (
     FUND_CURRENCY,
     AllocationState,
@@ -90,6 +90,7 @@ def add_routes(app: web.Application, webapp: WebApp) -> None:
     r.add_post("/api/txns/{id:\\d+}/allocate", _api(_allocate))
     r.add_post("/api/names", _api(_add_name))
     r.add_get("/api/month", _api(_month))
+    r.add_get("/api/month/category", _api(_month_category))
     r.add_get("/api/deduction", _api(_deduction))
     r.add_post("/api/deduction", _api(_set_deduction))
     r.add_get("/api/people/{id:\\d+}", _api(_person))
@@ -293,8 +294,10 @@ async def _txn(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any]
         logic.load_txn(conn, child) for child, parent in parent_of.items() if parent == view.id
     ]
     cause = logic.load_txn(conn, parent_of[view.id]) if view.id in parent_of else None
+    proposal = logic.comment_split(conn, view.id)
     return {
         "txn": _txn_json(view),
+        "proposal": logic.comment_split_label(conn, proposal) if proposal else None,
         "choices": choices,
         "categories": tags,
         "top_ups": [_txn_json(c) for c in children if c is not None],
@@ -307,7 +310,9 @@ async def _allocate(request: web.Request, conn: sqlite3.Connection) -> dict[str,
 
     * {"fund_id": 3} — the whole amount, like a button; "note" and "tag" optional;
     * {"text": "мама 120; я"} — as in the bot;
-    * {"note": ..., "tag": ...} — change those of an allocated transaction.
+    * {"proposal": true} — the split the payment's own comment spells out;
+    * {"note": ..., "tag": ..., "part": 7} — change those of an allocated
+      transaction, or of one part of it.
 
     A note for a transaction not allocated yet is kept even alone, until the
     allocation takes it over.
@@ -331,9 +336,17 @@ async def _allocate(request: web.Request, conn: sqlite3.Connection) -> dict[str,
             if fund.emergency and body.get("confirmed") is not True:
                 raise ApiError(400, f"«{fund.name}» — на крайній випадок. Підтвердіть.")
             logic.allocate_whole(conn, view.id, fund.id, note=note or None, tag=tag or None)
+        elif body.get("proposal") is True:
+            proposal = logic.comment_split(conn, view.id)
+            if not proposal:
+                raise ApiError(400, "Коментар чи сума вже змінились")
+            logic.apply(conn, view.id, proposal)
         elif "text" not in body and (note is not None or tag):
             if view.status is AllocationState.BALANCED:
-                logic.annotate(conn, view.id, note=note, tag=tag or None)
+                part = body.get("part")
+                if part is not None and type(part) is not int:
+                    raise ApiError(400, "part — число")
+                logic.annotate(conn, view.id, note=note, tag=tag or None, part=part)
             elif tag or not undecided:
                 raise ApiError(400, "Спершу розподіліть операцію")
         else:
@@ -400,9 +413,33 @@ async def _month(request: web.Request, conn: sqlite3.Connection) -> dict[str, An
     return {
         "month": f"{year:04d}-{number:02d}",
         "title": totals.title,
-        "expense": [{"name": n, "total": t} for n, t in totals.expense],
-        "income": [{"name": n, "total": t} for n, t in totals.income],
+        "expense": [asdict(c) for c in totals.expense],
+        "income": [asdict(c) for c in totals.income],
         "held": totals.held,
+    }
+
+
+async def _month_category(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:
+    """?month=YYYY-MM&kind=expense|income&id=3, without id: what has no category."""
+    query = request.query
+    year, number = _month_arg(query.get("month", ""))
+    raw = query.get("id", "")
+    if (raw and not re.fullmatch(r"\d{1,9}", raw)) or query.get("kind") not in (
+        "expense",
+        "income",
+    ):
+        raise ApiError(400, "Невідома категорія")
+    category = get_category(conn, int(raw)) if raw else None
+    if raw and category is None:
+        raise ApiError(404, "Такої категорії немає")
+    entries = logic.month_category(
+        conn, year, number, category.id if category else None, income=query["kind"] == "income"
+    )
+    return {
+        "name": category.name if category else "Без категорії",
+        "month": logic.month_title(year, number),
+        "total": sum(abs(e.amount) for e in entries),
+        "entries": [asdict(e) for e in entries],
     }
 
 
@@ -427,8 +464,9 @@ async def _deduction(request: web.Request, conn: sqlite3.Connection) -> dict[str
     if period not in spans:
         raise ApiError(400, "Невідомий період")
     start, until = spans[period]
-    since = max(start, st.config.since)
+    since = start or st.config.since
     incomes = deduction.incomes(conn, st.config, since=since, until=until)
+    skipped = deduction.skipped(conn, st.config, since=since, until=until)
     current, previous = deduction.PERIODS[every]
     income = sum(e.amount for e in incomes)
     return {
@@ -450,6 +488,7 @@ async def _deduction(request: web.Request, conn: sqlite3.Connection) -> dict[str
             {**asdict(e), "share": deduction.share(st.config, e.amount)}
             for e in incomes[:MAX_ITEMS]
         ],
+        "skipped": [asdict(e) for e in skipped[:MAX_ITEMS]],
         "uncategorized": [asdict(e) for e in deduction.uncategorized(conn, st.config)[:MAX_ITEMS]],
         "payments": [asdict(e) for e in paid[:MAX_ITEMS]],
     }

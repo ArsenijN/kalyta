@@ -262,7 +262,15 @@ def test_search_and_month(conn: sqlite3.Connection, w: dict[str, int]) -> None:
         assert [t["id"] for t in found["items"]] == [lamp]
         assert (await get(client, f"/api/txns?month={which}"))["total"] == 2
         report = await get(client, f"/api/month?month={which}")
-        assert report["expense"][0]["total"] == 5_000
+        (line,) = report["expense"]
+        assert line["total"] == 5_000
+        url = f"/api/month/category?month={which}&kind=expense"
+        category = await get(client, f"{url}&id={line['id']}")
+        assert [(e["txn_id"], e["amount"]) for e in category["entries"]] == [(lamp, -5_000)]
+        assert category["total"] == line["total"]
+        assert (await get(client, url))["entries"] == []  # nothing without a category
+        await get(client, f"{url}&id=99999", status=404)
+        await get(client, f"{url}&id=x", status=400)
 
     run(conn, scenario)
 
@@ -488,6 +496,21 @@ def test_deduction_from_the_app(conn: sqlite3.Connection, w: dict[str, int]) -> 
         before = await get(client, "/api/deduction?period=previous")
         assert before["until"] == data["since"]
         assert (await get(client, "/api/deduction?period=all"))["share"] == 15_000
+        # Last week's income is there; what does not count says why.
+        week = before["since"] + 86_400
+        good = op(conn, w["card"], "w1", week, 70_000)
+        logic.allocate_text(conn, good, parse_allocation("я #робота"))
+        back = op(conn, w["card"], "w2", week + 1, 3_000)
+        logic.allocate_text(conn, back, parse_allocation("я #повернення"))
+        op(conn, w["card"], "w3", week + 2, 4_000)
+        before = await get(client, "/api/deduction?period=previous")
+        assert [e["txn_id"] for e in before["incomes"]] == [good]
+        assert [e["reason"] for e in before["skipped"]] == ["undecided", "category"]
+        await post(client, "/api/deduction", {**body, "since": "2030-03-17"})
+        early = await get(client, "/api/deduction?period=previous")
+        assert early["until"] <= early["started"] and early["incomes"] == []
+        assert "early" in [e["reason"] for e in early["skipped"]]
+        await post(client, "/api/deduction", body)
         await get(client, "/api/deduction?period=era", status=400)
 
     run(conn, scenario)
@@ -547,3 +570,50 @@ def test_import_from_the_app(conn: sqlite3.Connection, w: dict[str, int]) -> Non
         assert not data["running"] and data["tasks"][0]["status"] == "stopped"
 
     run(conn, scenario)
+
+
+def test_split_payment_with_a_deduction(conn: sqlite3.Connection, w: dict[str, int]) -> None:
+    deduction.enable(conn, "Десятина", 1_000, since=T0 - 1)
+    comment = "Десятина 1 200,50₴ + Цдака (100 грн)"
+    txn = op(conn, w["card"], "p1", T0, -130_050, mcc=4829, comment=comment)
+    url = f"/api/txns/{txn}"
+
+    def paid() -> int:
+        status = deduction.status(conn)
+        assert status is not None
+        return status.paid
+
+    async def scenario(client: TestClient) -> None:
+        data = await get(client, url)
+        assert data["proposal"].startswith("Десятина") and "Цдака" in data["proposal"]
+        parts = (await post(client, url + "/allocate", {"proposal": True}))["txn"]["allocations"]
+        assert [(p["amount"], p["category"], p["note"]) for p in parts] == [
+            (-120_050, "Десятина", None),
+            (-10_000, None, "Цдака"),
+        ]
+        assert paid() == 120_050
+        # A category for all parts at once would count the other one as paid, too.
+        await post(client, url + "/allocate", {"tag": "Десятина"}, status=400)
+        body = {"tag": "Благодійність", "note": "цдака за тиждень", "part": parts[1]["id"]}
+        parts = (await post(client, url + "/allocate", body))["txn"]["allocations"]
+        assert [p["category"] for p in parts] == ["Десятина", "Благодійність"]
+        await post(client, url + "/allocate", {**body, "part": 999}, status=400)
+        # Named only in the comments of the parts.
+        text = {"text": "особисті 1200,50 десятина; особисті 100 цдака"}
+        parts = (await post(client, url + "/allocate", text))["txn"]["allocations"]
+        assert [p["category"] for p in parts] == ["Десятина", None]
+        assert paid() == 120_050
+
+    run(conn, scenario)
+
+
+def test_deduction_is_not_guessed_for_parts_of_a_split(
+    conn: sqlite3.Connection, w: dict[str, int]
+) -> None:
+    deduction.enable(conn, "Десятина", 1_000, since=T0 - 1)
+    first = op(conn, w["card"], "p1", T0, -1_000, mcc=4829, description="Фонд Приклад")
+    logic.allocate_text(conn, first, parse_allocation("я #десятина"))  # learned for this payee
+    second = op(conn, w["card"], "p2", T0 + 1, -3_000, mcc=4829, description="Фонд Приклад")
+    logic.allocate_text(conn, second, parse_allocation("я 20 #десятина; я 10 інше щось"))
+    view = logic.load_txn(conn, second)
+    assert view is not None and [a.category for a in view.allocations] == ["Десятина", None]

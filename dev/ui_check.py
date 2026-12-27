@@ -128,11 +128,21 @@ def decide_some(db: Path) -> None:
     from kalyta import db as kdb
     from kalyta.bot import logic
     from kalyta.bot.parse import parse_allocation
-    from kalyta.ledger import create_person, personal_fund
+    from kalyta.ledger import add_manual_transaction, create_person, personal_fund
 
     conn = kdb.connect(db)
     try:
         create_person(conn, "Олена")
+        card = conn.execute("SELECT id FROM account WHERE is_jar = 0").fetchone()[0]
+        comment = "Благодійність 200,50₴ + Цдака 100₴"
+        add_manual_transaction(
+            conn,
+            card,
+            time=int(time.time()) - 60,
+            amount=-30_050,
+            description="Фонд «Приклад»",
+            comment=comment,
+        )
         ids, _ = logic.todo(conn, limit=500, now=int(time.time()))
         for txn_id in ids[: len(ids) // 2]:
             view = logic.load_txn(conn, txn_id)
@@ -246,6 +256,27 @@ def walk(page: Page, name: str) -> None:
     shot("10-open")
     tab("Місяць")
     shot("7-month")
+    page.locator("#view button.bar.expense").first.click()
+    page.wait_for_selector("#view .hero")
+    shot("14-category")
+    page.locator("#view .list .row").first.click()
+    page.wait_for_selector("#view .chip.tag.on")
+    page.locator("#view .back").click()
+    page.wait_for_selector("#view .hero")
+    page.locator("#view .back").click()
+    # A payment whose comment spells out its parts.
+    tab("Операції")
+    page.get_by_role("button", name="Усі", exact=True).click()
+    page.wait_for_selector("#view .chip.on:has-text('Усі')")
+    page.locator("#view button.row", has_text="Фонд «Приклад»").first.click()
+    page.wait_for_selector("#view .hero")
+    if name == "light":
+        shot("15-proposal")
+        page.get_by_role("button", name="💬").click()
+    page.locator("#view .list button.row.picked").wait_for()
+    page.locator("#view .list button.row", has_text="Цдака").click()
+    page.wait_for_selector("#view .list button.row.picked:has-text('Цдака')")
+    shot("16-split-parts")
 
 
 def main() -> int:

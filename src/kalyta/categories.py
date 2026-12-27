@@ -114,6 +114,13 @@ def find_category(
     raise CategoryNotFoundError(typed)
 
 
+def named_exactly(conn: sqlite3.Connection, text: str, kind: CategoryKind) -> Category | None:
+    needle = _clean(text).casefold()
+    return next(
+        (c for c in categories(conn) if c.kind is kind and c.name.casefold() == needle), None
+    )
+
+
 def add_category(conn: sqlite3.Connection, typed: str, kind: CategoryKind) -> int:
     """Create a category from a typed name ("кава_вдома" -> "Кава вдома"); reuse an equal one."""
     name = _clean(typed)
@@ -201,11 +208,14 @@ def learn_category(conn: sqlite3.Connection, txn_id: int) -> None:
             )
 
 
-def recategorize(conn: sqlite3.Connection, txn_id: int, category_id: int) -> None:
-    """Put every part of an allocated transaction under one category."""
+def recategorize(
+    conn: sqlite3.Connection, txn_id: int, category_id: int, *, part: int | None = None
+) -> None:
+    """Put every part of an allocated transaction, or only ``part``, under one category."""
     with transaction(conn):
         changed = conn.execute(
-            "UPDATE allocation SET category_id = ? WHERE txn_id = ?", (category_id, txn_id)
+            "UPDATE allocation SET category_id = ? WHERE txn_id = ? AND id = coalesce(?, id)",
+            (category_id, txn_id, part),
         ).rowcount
         if not changed:
             raise LedgerError(f"transaction {txn_id} is not allocated yet")

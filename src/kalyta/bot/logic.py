@@ -15,13 +15,15 @@ from enum import StrEnum
 from zoneinfo import ZoneInfo
 
 from kalyta import deduction, history
-from kalyta.bot.parse import ParseError, TextPart
+from kalyta.bot.parse import ParseError, TextPart, parse_comment
 from kalyta.categories import (
     AmbiguousCategoryError,
     CategoryNotFoundError,
     add_category,
     find_category,
+    get_category,
     learn_category,
+    named_exactly,
     recategorize,
     suggest_category,
 )
@@ -82,6 +84,7 @@ class AllocationLine:
     beneficiary: str | None  # who it was for, when not obvious from the label
     note: str | None
     category: str | None
+    id: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -245,7 +248,7 @@ def load_txn(conn: sqlite3.Connection, txn_id: int) -> TxnView | None:
     allocations = tuple(
         _allocation_line(r)
         for r in conn.execute(
-            "SELECT al.amount, f.name AS fund, f.is_settlement, o.name AS owner,"
+            "SELECT al.id, al.amount, f.name AS fund, f.is_settlement, o.name AS owner,"
             " p.name AS person, al.note, c.name AS category"
             " FROM allocation al JOIN fund f ON f.id = al.fund_id"
             " JOIN person o ON o.id = f.owner_id"
@@ -344,6 +347,7 @@ def _allocation_line(r: sqlite3.Row) -> AllocationLine:
         beneficiary=None if settlement else r["person"],
         note=r["note"],
         category=r["category"],
+        id=int(r["id"]),
     )
 
 
@@ -464,23 +468,42 @@ def allocate_whole(
 
 
 def annotate(
-    conn: sqlite3.Connection, txn_id: int, *, note: str | None = None, tag: str | None = None
+    conn: sqlite3.Connection,
+    txn_id: int,
+    *,
+    note: str | None = None,
+    tag: str | None = None,
+    part: int | None = None,
 ) -> None:
-    """Change the note (``""`` clears it) and/or the category; the split stays."""
+    """Change the note (``""`` clears it) and/or the category; the split stays.
+
+    ``part`` is the id of one part; None means the whole transaction.
+    """
     amount = int(conn.execute("SELECT amount FROM txn WHERE id = ?", (txn_id,)).fetchone()[0])
     with transaction(conn):
+        count = conn.execute(
+            "SELECT count(*) FROM allocation WHERE txn_id = ? AND id = coalesce(?, id)",
+            (txn_id, part),
+        ).fetchone()[0]
+        if part is not None and count != 1:
+            raise ParseError("Цієї частини вже немає — розподіл змінився")
         if tag is not None:
-            recategorize(conn, txn_id, _resolve_category(conn, tag, amount))
+            category_id = _resolve_category(conn, tag, amount)
+            category = get_category(conn, category_id)
+            if count > 1 and category is not None and category.deduction:
+                # All parts at once would count the whole payment as the deduction.
+                raise ParseError(
+                    f"Операцію розбито на частини. Яка з них «{category.name}»?"
+                    " Виберіть частину в застосунку або напишіть розподіл заново"
+                )
+            recategorize(conn, txn_id, category_id, part=part)
         if note is not None:
-            count = conn.execute(
-                "SELECT count(*) FROM allocation WHERE txn_id = ?", (txn_id,)
-            ).fetchone()[0]
             if count != 1:
                 raise ParseError(
                     "Операцію розбито на частини — коментар пишеться до кожної:"
                     " напишіть розподіл заново"
                 )
-            set_note(conn, txn_id, note or None)
+            set_note(conn, txn_id, note or None, part=part)
 
 
 def allocate_text(conn: sqlite3.Connection, txn_id: int, parts: Sequence[TextPart]) -> None:
@@ -502,11 +525,7 @@ def apply(conn: sqlite3.Connection, txn_id: int, parts: Sequence[AllocationPart]
     The other half stays in its account's home fund: e.g. money taken out of a
     savings jar leaves the savings fund and lands where the owner said.
     """
-    suggested = suggest_category(conn, txn_id)
-    if suggested is not None:
-        parts = [
-            p if p.category_id is not None else replace(p, category_id=suggested) for p in parts
-        ]
+    parts = [_with_category(conn, p, suggest_category(conn, txn_id), len(parts)) for p in parts]
     with transaction(conn):
         set_allocations(conn, txn_id, parts)
         learn_counterparty(conn, txn_id)
@@ -610,6 +629,60 @@ def _resolve_name(
         part.name,
         f"Не знайшов фонд чи людину «{part.name}». Фонди: " + ", ".join(f"«{f[1]}»" for f in funds),
     )
+
+
+def _with_category(
+    conn: sqlite3.Connection, part: AllocationPart, suggested: int | None, count: int
+) -> AllocationPart:
+    """A part without a category gets the one its note names, or the suggested one."""
+    if part.category_id is not None:
+        return part
+    if part.note:
+        kind = CategoryKind.INCOME if part.amount > 0 else CategoryKind.EXPENSE
+        named = named_exactly(conn, part.note, kind)
+        if named is not None:
+            return replace(part, category_id=named.id)
+    if suggested is None:
+        return part
+    category = get_category(conn, suggested)
+    if count > 1 and category is not None and category.deduction:
+        return part  # one part of a split may be the deduction; which one is not a guess
+    return replace(part, category_id=suggested)
+
+
+def comment_split(conn: sqlite3.Connection, txn_id: int) -> list[AllocationPart]:
+    """A split the payment's own comment spells out ("Десятина 100₴ + Цдака 20₴").
+
+    Only a proposal, and only when the amounts add up and at least one name is
+    a category. A name that is not becomes the note of its part.
+    """
+    row = conn.execute(
+        "SELECT amount, comment, description FROM txn WHERE id = ?", (txn_id,)
+    ).fetchone()
+    total = int(row["amount"])
+    if total >= 0:
+        return []
+    for text in (row["comment"], row["description"]):
+        named = parse_comment(text or "")
+        if not named or sum(amount for _, amount in named) != -total:
+            continue
+        found = [named_exactly(conn, name, CategoryKind.EXPENSE) for name, _ in named]
+        if not any(found):
+            continue
+        fund, me = personal_fund(conn), self_person(conn)
+        return [
+            AllocationPart(-amount, fund, me, c.id if c else None, note=None if c else name)
+            for (name, amount), c in zip(named, found, strict=True)
+        ]
+    return []
+
+
+def comment_split_label(conn: sqlite3.Connection, parts: Sequence[AllocationPart]) -> str:
+    def name(part: AllocationPart) -> str:
+        category = None if part.category_id is None else get_category(conn, part.category_id)
+        return category.name if category is not None else part.note or ""
+
+    return " + ".join(f"{name(p)} {format_money(-p.amount)}" for p in parts)
 
 
 def new_fund(conn: sqlite3.Connection, typed: str) -> int:
@@ -824,30 +897,41 @@ _MINE = (
 
 
 @dataclass(frozen=True, slots=True)
+class CategoryTotal:
+    id: int | None  # None: no category
+    name: str
+    total: int  # positive
+
+
+@dataclass(frozen=True, slots=True)
 class MonthTotals:
     year: int
     month: int
-    expense: list[tuple[str, int]]  # category, amount spent (positive), largest first
-    income: list[tuple[str, int]]
+    expense: list[CategoryTotal]  # largest first
+    income: list[CategoryTotal]
     held: int  # spent from other people's money and settlements
 
     @property
     def title(self) -> str:
-        return f"{MONTHS[self.month - 1].capitalize()} {self.year}"
+        return month_title(self.year, self.month)
+
+
+def month_title(year: int, month: int) -> str:
+    return f"{MONTHS[month - 1].capitalize()} {year}"
 
 
 def month_totals(conn: sqlite3.Connection, year: int, month: int) -> MonthTotals:
     me = self_person(conn)
     start, end = month_bounds(year, month)
-    groups: dict[str, list[tuple[str, int]]] = {}
+    groups: dict[str, list[CategoryTotal]] = {}
     for key, sign in (("expense", "<"), ("income", ">")):
         rows = conn.execute(
-            "SELECT coalesce(c.name, 'Без категорії') AS name, sum(al.amount) AS total"
+            "SELECT c.id, coalesce(c.name, 'Без категорії') AS name, sum(al.amount) AS total"
             + _MINE
             + f" AND al.amount {sign} 0 GROUP BY c.id ORDER BY abs(sum(al.amount)) DESC",
             (me, start, end),
         ).fetchall()
-        groups[key] = [(r["name"], abs(int(r["total"]))) for r in rows]
+        groups[key] = [CategoryTotal(r["id"], r["name"], abs(int(r["total"]))) for r in rows]
     held = conn.execute(
         "SELECT coalesce(sum(-al.amount), 0) FROM allocation al JOIN txn t ON t.id = al.txn_id"
         " JOIN fund f ON f.id = al.fund_id"
@@ -858,12 +942,36 @@ def month_totals(conn: sqlite3.Connection, year: int, month: int) -> MonthTotals
     return MonthTotals(year, month, groups["expense"], groups["income"], int(held))
 
 
+@dataclass(frozen=True, slots=True)
+class CategoryEntry:
+    txn_id: int
+    part: int  # allocation id
+    time: int
+    description: str
+    note: str | None
+    amount: int
+
+
+def month_category(
+    conn: sqlite3.Connection, year: int, month: int, category_id: int | None, *, income: bool
+) -> list[CategoryEntry]:
+    """The parts behind one line of ``month_totals``, latest first."""
+    rows = conn.execute(
+        "SELECT t.id AS txn_id, al.id AS part, t.time, t.description, al.note, al.amount"
+        + _MINE
+        + f" AND al.amount {'>' if income else '<'} 0 AND al.category_id IS ?"
+        " ORDER BY t.time DESC, al.id DESC",
+        (self_person(conn), *month_bounds(year, month), category_id),
+    )
+    return [CategoryEntry(**dict(r)) for r in rows]
+
+
 def month_report(conn: sqlite3.Connection, year: int, month: int) -> str:
     totals = month_totals(conn, year, month)
     lines = [f"<b>{totals.title}</b>"]
     for title, rows in (("Витрати", totals.expense), ("Доходи", totals.income)):
-        lines.append(f"\n<b>{title}: {format_money(sum(t for _, t in rows))}</b>")
-        lines.extend(f"{html.escape(name)}: {format_money(total)}" for name, total in rows)
+        lines.append(f"\n<b>{title}: {format_money(sum(r.total for r in rows))}</b>")
+        lines.extend(f"{html.escape(r.name)}: {format_money(r.total)}" for r in rows)
         if not rows:
             lines.append("—")
     if totals.held:

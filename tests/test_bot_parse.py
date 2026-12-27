@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from kalyta.bot.parse import ParseError, TextPart, parse_allocation
+from kalyta.bot.parse import ParseError, TextPart, parse_allocation, parse_comment
 from kalyta.money import format_money, parse_amount
 
 
@@ -114,3 +114,18 @@ def test_a_note_without_an_amount(text: str, part: TextPart) -> None:
 def test_a_comment_takes_the_rest_next_to_other_parts() -> None:
     parts = parse_allocation("мама 113,50 хліб, к: решта, моя")
     assert set(parts) == {TextPart("мама", 11_350, "хліб"), TextPart("", None, "решта, моя")}
+
+
+@pytest.mark.parametrize(
+    ("text", "parts"),
+    [
+        ("Десятина 12389,59₴ + Цдака 100₴", [("Десятина", 1_238_959), ("Цдака", 10_000)]),
+        ("Десятина (12 389,59грн) + Цдака (5 грн.)", [("Десятина", 1_238_959), ("Цдака", 500)]),
+        ("Десятина: 100, Цдака: 20", [("Десятина", 10_000), ("Цдака", 2_000)]),
+        ("дякую!", []),
+        ("Десятина + Цдака", []),
+        ("", []),
+    ],
+)
+def test_comment_that_spells_out_a_split(text: str, parts: list[tuple[str, int]]) -> None:
+    assert parse_comment(text) == parts

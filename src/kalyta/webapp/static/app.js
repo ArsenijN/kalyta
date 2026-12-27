@@ -398,8 +398,11 @@ const TAB_VIEWS = {
         h('div', { class: 'card' }, rows.length ? rows.map((r) => {
           const fill = h('div', { class: 'fill' });
           fill.style.width = `${Math.max(2, Math.round((r.total / top) * 100))}%`;
-          return h('div', { class: 'bar ' + kind },
-            h('div', { class: 'label' }, h('span', null, r.name), h('span', null, money(r.total))),
+          return h('button', {
+            class: 'bar ' + kind,
+            onclick: () => open({ kind: 'category', month: state.month, of: kind, id: r.id }),
+          },
+            h('div', { class: 'label' }, h('span', null, r.name), h('span', null, `${money(r.total)} ›`)),
             h('div', { class: 'track' }, fill));
         }) : h('span', { class: 'muted' }, '—')),
       ];
@@ -420,7 +423,7 @@ const TAB_VIEWS = {
 const SCREENS = {
   async txn(screen) {
     const data = await api('txns/' + screen.id);
-    return txnScreen(data);
+    return txnScreen(data, screen);
   },
 
   async person(screen) {
@@ -444,6 +447,25 @@ function showOpen() {
   state.search = { q: '', month: '', open: true, limit: 100 };
   selectTab('txns');
 }
+
+SCREENS.category = async (screen) => {
+  const params = new URLSearchParams({ month: screen.month, kind: screen.of });
+  if (screen.id) params.set('id', screen.id);
+  const c = await api('month/category?' + params);
+  return h('div', null,
+    h('div', { class: 'hero' },
+      h('div', { class: 'desc' }, c.name),
+      h('div', { class: 'amount' }, money(c.total)),
+      h('div', { class: 'muted small' }, c.month)),
+    h('p', { class: 'muted small center' }, 'Відкрийте операцію, щоб змінити її категорію.'),
+    c.entries.length ? byDay(c.entries, (items) => h('div', { class: 'list' }, items.map((e) => h('button', {
+      class: 'row',
+      onclick: () => open({ kind: 'txn', id: e.txn_id, part: e.part }),
+    },
+    h('span', { class: 'main' }, h('div', { class: 'title' }, e.description || 'Без назви'),
+      e.note ? h('div', { class: 'sub' }, e.note) : null),
+    h('span', { class: 'amount' }, money(Math.abs(e.amount))))))) : h('p', { class: 'empty' }, 'Тут уже нічого немає'));
+};
 
 SCREENS.fund = async (screen) => {
   const limit = screen.limit || 100;
@@ -576,6 +598,14 @@ function importForm(data, update) {
 
 const EVERY = [['day', 'Щодня'], ['week', 'Щотижня'], ['month', 'Щомісяця'], ['quarter', 'Щокварталу'], ['year', 'Щороку']];
 
+const SKIPPED = {
+  early: () => 'до початку відліку',
+  undecided: () => 'ще не розподілено',
+  held: () => 'гроші іншої людини',
+  'no category': () => 'без категорії',
+  category: (e) => `категорія «${e.category}» не враховується`,
+};
+
 SCREENS.deduction = async () => {
   const d = await api('deduction?period=' + state.period);
   if (!d.on) {
@@ -613,6 +643,16 @@ SCREENS.deduction = async () => {
       h('div', { class: 'muted small' }, `з доходу ${money(d.income)}, `
         + (d.until ? `${when(d.since, true)} – ${when(Math.max(d.since, d.until - 1), true)}` : `від ${when(d.since, true)}`))),
     d.incomes.length ? h('div', { class: 'list' }, d.incomes.map((e) => entry(e, money(e.share)))) : null,
+    d.until && d.until <= d.started
+      ? h('p', { class: 'small' }, `Цей період раніший за початок відліку (${when(d.started, true)}). Дату можна змінити внизу.`)
+      : !d.incomes.length ? h('p', { class: 'muted small' }, 'Врахованих доходів за цей час немає.') : null,
+    d.skipped.length ? h('details', { open: !d.incomes.length }, h('summary', null, `Надходження, що не враховані: ${d.skipped.length}`),
+      h('div', { class: 'list' }, d.skipped.map((e) => h('button', {
+        class: 'row', onclick: () => open({ kind: 'txn', id: e.txn_id }),
+      },
+      h('span', { class: 'main' }, h('div', { class: 'title' }, e.description),
+        h('div', { class: 'sub' }, `${when(e.time, true)} · ${SKIPPED[e.reason](e)}`)),
+      h('span', { class: 'amount' }, money(e.amount)))))) : null,
     h('h2', null, 'Сплати'),
     d.payments.length ? h('div', { class: 'list' }, d.payments.map((e) => entry(e))) : null,
     h('p', { class: 'muted small' }, `Сплата — це витрата з категорією #${d.tag}.`),
@@ -655,8 +695,12 @@ function deductionForm(values) {
     save, error);
 }
 
-function txnScreen(data) {
+function txnScreen(data, screen) {
   const t = data.txn;
+  // The part whose category and comment are being changed.
+  const part = t.status !== 'balanced' ? null : t.allocations.find((a) => a.id === screen.part)
+    || t.allocations.find((a) => !a.category) || t.allocations[0];
+  const split = t.allocations.length > 1;
   const parts = [
     h('div', { class: 'hero' },
       h('div', { class: 'desc' }, t.description || t.counterparty || 'Без назви'),
@@ -683,17 +727,22 @@ function txnScreen(data) {
   if (notes.length) parts.push(h('div', { class: 'card' }, notes));
 
   if (t.status === 'balanced') {
-    parts.push(h('h2', null, 'Розподіл'), h('div', { class: 'list' }, t.allocations.map((a) => h('div', { class: 'row' },
+    parts.push(h('h2', null, 'Розподіл'), h('div', { class: 'list' }, t.allocations.map((a) => h(split ? 'button' : 'div', {
+      class: 'row' + (split && a === part ? ' picked' : ''),
+      'aria-pressed': split ? String(a === part) : null,
+      onclick: split ? () => { screen.part = a.id; show(window.scrollY); } : null,
+    },
       h('span', { class: 'main' },
         h('div', { class: 'title' }, (a.settlement ? '👤 ' : '') + a.label),
         h('div', { class: 'sub' }, [a.category, a.beneficiary, a.note].filter(Boolean).join(' · '))),
       h('span', { class: 'amount' }, money(Math.abs(a.amount)))))));
+    if (split) parts.push(h('p', { class: 'muted small' }, 'Торкніться частини, щоб змінити її коментар чи категорію.'));
     for (const s of t.settlements) {
       const line = s.balance > 0 ? `ви винні ${money(s.balance)}` : s.balance < 0 ? `винні вам ${money(-s.balance)}` : 'розрахувалися ✓';
       parts.push(h('p', { class: 'small' }, `👤 ${s.person}: ${line}`));
     }
   }
-  if (t.status !== 'cancelled') parts.push(allocationForm(data));
+  if (t.status !== 'cancelled') parts.push(allocationForm(data, part));
   if (data.top_ups.length) {
     parts.push(h('h2', null, 'На банки з цього платежу'), h('div', { class: 'list' }, data.top_ups.map((c) => h('button', {
       class: 'row',
@@ -707,12 +756,14 @@ function txnScreen(data) {
   return h('div', null, parts);
 }
 
-function allocationForm(data) {
+function allocationForm(data, part) {
   const t = data.txn;
   const balanced = t.status === 'balanced';
   const error = h('div', { class: 'error', hidden: true });
   const input = h('textarea', { rows: 2, placeholder: 'хто або фонд, сума, коментар' });
-  const single = t.allocations.length === 1 ? t.allocations[0] : null;
+  const single = part || (t.allocations.length === 1 ? t.allocations[0] : null);
+  const partId = part && t.allocations.length > 1 ? part.id : undefined;
+  const of = partId ? `: ${part.note || part.label}, ${money(Math.abs(part.amount))}` : '';
   const note = h('input', {
     placeholder: 'Коментар (необов\u2019язково)', maxlength: 300, enterkeyhint: 'done',
     value: t.note || (single && single.note),
@@ -792,7 +843,7 @@ function allocationForm(data) {
       class: 'chip tag' + (c.name === current ? ' on' : ''),
       onclick: () => {
         if (balanced) {
-          submit({ tag: c.tag });
+          submit({ tag: c.tag, part: partId });
           return;
         }
         chosen = c.tag;
@@ -811,19 +862,26 @@ function allocationForm(data) {
   }, 'Розподілити');
   controls.push(send, input, note);
 
+  const proposal = data.proposal ? h('button', {
+    class: 'primary',
+    onclick: () => submit({ proposal: true }),
+  }, `💬 ${data.proposal}`) : null;
+  if (proposal) controls.push(proposal);
+
   const split = [
     input,
     h('p', { class: 'muted small' }, 'Борг чи гроші людини — її ім\u2019я. Частини — через «;» або з нового рядка. Частина без суми забирає решту, «я» — ваша. Категорія частини — #хештегом.'),
     send,
   ];
   if (balanced) {
-    const save = h('button', { class: 'primary', onclick: () => submit({ note: note.value.trim() }) }, 'Зберегти коментар');
+    const save = h('button', { class: 'primary', onclick: () => submit({ note: note.value.trim(), part: partId }) }, 'Зберегти коментар');
     controls.push(save);
     return h('div', null,
-      single ? [h('h2', null, 'Коментар'), note, save] : null,
+      h('h2', null, 'Коментар' + of), note, save,
       error,
-      h('h2', null, 'Категорія'), h('div', { class: 'chips' }, tags),
+      h('h2', null, 'Категорія' + of), h('div', { class: 'chips' }, tags),
       h('details', null, h('summary', null, 'Розподілити інакше'),
+        proposal ? [h('h2', null, 'Як у коментарі до платежу'), proposal] : null,
         h('h2', null, 'Уся сума'), h('div', { class: 'chips' }, funds),
         h('h2', null, 'Або частинами'), split));
   }
@@ -857,6 +915,7 @@ function allocationForm(data) {
     keepNote();
   });
   return h('div', null,
+    proposal ? [h('h2', null, 'Як у коментарі до платежу'), proposal] : null,
     h('h2', null, 'Коментар'), note, keep,
     h('h2', null, 'Категорія'), h('div', { class: 'chips' }, tags),
     h('h2', null, 'Уся сума — чиї це гроші'), h('div', { class: 'chips' }, funds),

@@ -258,6 +258,10 @@ def keyboard(conn: sqlite3.Connection, txn_id: int) -> InlineKeyboardMarkup:
                 )
             ],
         )
+    proposal = logic.comment_split(conn, txn_id)
+    if proposal:
+        label = "💬 " + logic.comment_split_label(conn, proposal)
+        rows.insert(0, [InlineKeyboardButton(text=label, callback_data=f"c:{txn_id}")])
     rows.append(
         [
             InlineKeyboardButton(text="✂️ Розбити", callback_data=f"s:{txn_id}"),
@@ -465,6 +469,24 @@ def build_dispatcher(ctx: BotContext) -> Dispatcher:
         await query.answer(f"✓ {fund.name}")
         if message is not None:
             await _after_allocation(bot, ctx, message.chat.id, txn_id, message.message_id)
+
+    @owner.callback_query(F.data.startswith("c:"))
+    async def on_comment_split(query: CallbackQuery, bot: Bot) -> None:
+        txn_id = int((query.data or "").split(":")[1])
+        parts = logic.comment_split(ctx.conn, txn_id)
+        if not parts:
+            await query.answer("Коментар чи сума вже змінились", show_alert=True)
+            return
+        try:
+            logic.apply(ctx.conn, txn_id, parts)
+        except LedgerError as exc:
+            await query.answer(str(exc), show_alert=True)
+            return
+        await query.answer("✓ Як у коментарі")
+        if isinstance(query.message, Message):
+            await _after_allocation(
+                bot, ctx, query.message.chat.id, txn_id, query.message.message_id
+            )
 
     @owner.callback_query(F.data.startswith("x:"))
     async def on_cancel(query: CallbackQuery) -> None:
