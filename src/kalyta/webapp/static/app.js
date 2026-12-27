@@ -260,7 +260,9 @@ function summary(t) {
     return (t.partner_description ? `${t.partner_description} ` : '') + `${arrow} ${t.partner}`;
   }
   if (t.status === 'unbalanced') return 'сума змінилась';
-  if (t.status !== 'balanced') return t.comment ? `💬 ${t.comment}` : '';
+  if (t.status !== 'balanced') {
+    return [t.note && `📝 ${t.note}`, t.comment && `💬 ${t.comment}`].filter(Boolean).join(' · ');
+  }
   return t.allocations
     .map((a) => (a.settlement ? '👤 ' : '') + a.label + (a.note ? ` (${a.note})` : '')).join(', ');
 }
@@ -496,8 +498,11 @@ function txnScreen(data) {
   const t = data.txn;
   const parts = [
     h('div', { class: 'hero' },
+      h('div', { class: 'desc' }, t.description || t.counterparty || 'Без назви'),
+      t.description && t.counterparty
+        ? h('div', { class: 'muted small' }, `${t.amount > 0 ? 'Від' : 'Кому'}: ${t.counterparty}`)
+        : null,
       h('div', { class: 'amount ' + (t.amount > 0 ? 'plus' : '') }, money(t.amount, true)),
-      h('div', { class: 'desc' }, t.description),
       h('div', { class: 'muted small' }, `${when(t.time)} · ${t.account}`)),
   ];
   const notes = [];
@@ -548,7 +553,8 @@ function allocationForm(data) {
   const input = h('textarea', { rows: 2, placeholder: 'хто або фонд, сума, коментар' });
   const single = t.allocations.length === 1 ? t.allocations[0] : null;
   const note = h('input', {
-    placeholder: 'Коментар (необов\u2019язково)', maxlength: 300, enterkeyhint: 'done', value: single && single.note,
+    placeholder: 'Коментар (необов\u2019язково)', maxlength: 300, enterkeyhint: 'done',
+    value: t.note || (single && single.note),
   });
   let chosen = null; // the category to send along with a fund
   const controls = [];
@@ -611,7 +617,7 @@ function allocationForm(data) {
       submit({
         fund_id: c.fund_id,
         confirmed: c.emergency || undefined,
-        note: note.value.trim() || undefined,
+        note: balanced ? note.value.trim() || undefined : note.value.trim(),
         tag: chosen || undefined,
       });
     });
@@ -639,7 +645,7 @@ function allocationForm(data) {
   const send = h('button', {
     class: 'primary',
     onclick: () => {
-      if (input.value.trim()) submit({ text: input.value });
+      if (input.value.trim()) submit({ text: input.value, note: balanced ? undefined : note.value.trim() });
     },
   }, 'Розподілити');
   controls.push(send, input, note);
@@ -660,8 +666,37 @@ function allocationForm(data) {
         h('h2', null, 'Уся сума'), h('div', { class: 'chips' }, funds),
         h('h2', null, 'Або частинами'), split));
   }
+  // The note alone, before deciding whose money it was: stay on this screen,
+  // so that the chosen category and a half-written split are not lost.
+  let saved = note.value.trim();
+  const keep = h('button', { class: 'primary', disabled: true }, 'Зберегти коментар');
+  const refresh = () => { keep.disabled = note.value.trim() === saved; };
+  async function keepNote() {
+    const value = note.value.trim();
+    if (value === saved) return;
+    keep.disabled = true;
+    error.hidden = true;
+    try {
+      await api(`txns/${t.id}/allocate`, { note: value });
+      saved = value;
+      haptic('success');
+      toast('✓ Коментар збережено');
+    } catch (e) {
+      haptic('error');
+      explain(e, { note: value });
+    }
+    refresh();
+  }
+  keep.addEventListener('click', keepNote);
+  note.addEventListener('input', refresh);
+  note.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' || e.isComposing) return;
+    e.preventDefault();
+    note.blur();
+    keepNote();
+  });
   return h('div', null,
-    h('div', { class: 'form' }, note),
+    h('h2', null, 'Коментар'), note, keep,
     h('h2', null, 'Категорія'), h('div', { class: 'chips' }, tags),
     h('h2', null, 'Уся сума — чиї це гроші'), h('div', { class: 'chips' }, funds),
     error,

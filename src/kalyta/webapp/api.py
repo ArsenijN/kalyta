@@ -33,6 +33,7 @@ from kalyta.ledger import (
     CategoryKind,
     LedgerError,
     get_or_create_person,
+    save_draft_note,
 )
 from kalyta.settlements import settlements, suggested_settlement
 from kalyta.transfers import automatic_top_ups
@@ -233,7 +234,7 @@ def _search(
     rows = conn.execute(
         "SELECT t.id, t.description, coalesce(t.comment, '') AS comment,"
         " coalesce((SELECT group_concat(coalesce(al.note, ''), ' ') FROM allocation al"
-        "           WHERE al.txn_id = t.id), '') AS notes,"
+        "           WHERE al.txn_id = t.id), '') || ' ' || coalesce(t.draft_note, '') AS notes,"
         " coalesce((SELECT p.description FROM txn_link l JOIN txn p ON p.id ="
         "           CASE WHEN l.out_txn_id = t.id THEN l.in_txn_id ELSE l.out_txn_id END"
         "           WHERE t.id IN (l.out_txn_id, l.in_txn_id)), '') AS partner"
@@ -305,6 +306,9 @@ async def _allocate(request: web.Request, conn: sqlite3.Connection) -> dict[str,
     * {"text": "мама 120; я"} — as in the bot;
     * {"note": ..., "tag": ...} — change those of an allocated transaction.
 
+    A note for a transaction not allocated yet is kept even alone, until the
+    allocation takes it over.
+
     An emergency fund also needs ``"confirmed": true``, as its bot button asks again.
     """
     view = _load(conn, request)
@@ -312,6 +316,9 @@ async def _allocate(request: web.Request, conn: sqlite3.Connection) -> dict[str,
     note, tag = _short(body, "note"), _short(body, "tag")
     if note is not None:
         note = " ".join(note.split())
+    undecided = view.status in (AllocationState.UNALLOCATED, AllocationState.UNBALANCED)
+    if note is not None and undecided:
+        save_draft_note(conn, view.id, note)
     try:
         if "fund_id" in body:
             fund_id = body["fund_id"]
@@ -322,9 +329,10 @@ async def _allocate(request: web.Request, conn: sqlite3.Connection) -> dict[str,
                 raise ApiError(400, f"«{fund.name}» — на крайній випадок. Підтвердіть.")
             logic.allocate_whole(conn, view.id, fund.id, note=note or None, tag=tag or None)
         elif "text" not in body and (note is not None or tag):
-            if view.status is not AllocationState.BALANCED:
+            if view.status is AllocationState.BALANCED:
+                logic.annotate(conn, view.id, note=note, tag=tag or None)
+            elif tag or not undecided:
                 raise ApiError(400, "Спершу розподіліть операцію")
-            logic.annotate(conn, view.id, note=note, tag=tag or None)
         else:
             text = body.get("text")
             if not isinstance(text, str) or not text.strip():
@@ -515,6 +523,8 @@ def _txn_json(view: logic.TxnView) -> dict[str, Any]:
         "jar": view.is_jar,
         "hold": view.hold,
         "comment": view.comment,
+        "note": view.draft_note,
+        "counterparty": view.counterparty,
         "status": view.status.value,
         "allocated": view.allocated,
         "partner": view.partner_account,

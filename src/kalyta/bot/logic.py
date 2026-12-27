@@ -101,6 +101,8 @@ class TxnView:
     suggested_category: str | None = None
     hint: str | None = None  # how to allocate this kind of transaction
     partner_description: str | None = None  # e.g. why money went to a jar ("1%")
+    draft_note: str | None = None  # the owner's note, written before allocating
+    counterparty: str | None = None  # when the description does not name them
 
 
 class UnknownNameError(ParseError):
@@ -225,7 +227,7 @@ def stale_count(conn: sqlite3.Connection, *, now: int | None = None) -> int:
 def load_txn(conn: sqlite3.Connection, txn_id: int) -> TxnView | None:
     row = conn.execute(
         "SELECT t.id, a.name AS account_name, a.is_jar, t.time, t.description, t.amount, t.mcc,"
-        " t.hold, t.comment,"
+        " t.hold, t.comment, t.draft_note, t.counter_name,"
         " (SELECT pa.name FROM txn_link l JOIN txn p"
         "    ON p.id = CASE WHEN l.out_txn_id = t.id THEN l.in_txn_id ELSE l.out_txn_id END"
         "  JOIN account pa ON pa.id = p.account_id"
@@ -273,6 +275,8 @@ def load_txn(conn: sqlite3.Connection, txn_id: int) -> TxnView | None:
         allocated=status.allocated,
         partner_account=row["partner_account"],
         partner_description=row["partner_description"],
+        draft_note=row["draft_note"],
+        counterparty=_counterparty(row["counter_name"], row["description"]),
         allocations=allocations,
         settlements=tuple(settlements(conn, fund_ids=settlement_funds)) if settlement_funds else (),
         suggested_category=_suggested_name(conn, txn_id)
@@ -280,6 +284,11 @@ def load_txn(conn: sqlite3.Connection, txn_id: int) -> TxnView | None:
         else None,
         hint=_hint(row) if status.state is AllocationState.UNALLOCATED and hints_on(conn) else None,
     )
+
+
+def _counterparty(name: str | None, description: str) -> str | None:
+    name = " ".join((name or "").split())
+    return name if name and name.casefold() not in description.casefold() else None
 
 
 def hints_on(conn: sqlite3.Connection) -> bool:
@@ -375,6 +384,8 @@ def render(view: TxnView) -> str:
         lines.append("⏳ ще не проведено банком — сума може змінитися")
     if view.comment:
         lines.append(f"💬 {html.escape(view.comment)}")
+    if view.draft_note:
+        lines.append(f"📝 {html.escape(view.draft_note)}")
     if view.status is AllocationState.CANCELLED:
         lines.append("❌ Банк скасував цю операцію — вона не враховується")
     elif view.suggested_category:
@@ -869,7 +880,7 @@ def find_report(conn: sqlite3.Connection, query: str, *, limit: int = 15) -> str
     rows = conn.execute(
         "SELECT t.id, t.time, t.amount, t.description, coalesce(t.comment, '') AS comment,"
         " coalesce((SELECT group_concat(coalesce(al.note, ''), ' ') FROM allocation al"
-        "           WHERE al.txn_id = t.id), '') AS notes"
+        "           WHERE al.txn_id = t.id), '') || ' ' || coalesce(t.draft_note, '') AS notes"
         " FROM txn t ORDER BY t.time DESC, t.id DESC"
     ).fetchall()
     hits = [

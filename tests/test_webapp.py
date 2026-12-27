@@ -16,7 +16,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from kalyta.bot import logic
 from kalyta.bot.app import BotContext, app_listener, publish_commands
 from kalyta.bot.parse import parse_allocation
-from kalyta.ledger import AllocationState, allocation_status
+from kalyta.ledger import AllocationState, allocation_status, create_person
 from kalyta.transfers import link_own_transfers
 from kalyta.webapp.api import WebApp, add_routes
 from kalyta.webapp.auth import MAX_AGE, AuthError, sign, verify_init_data
@@ -382,7 +382,7 @@ def test_comment_and_category_go_with_the_fund(conn: sqlite3.Connection, w: dict
 
     async def scenario(client: TestClient) -> None:
         url = f"/api/txns/{txn}/allocate"
-        await post(client, url, {"note": "рано"}, status=400)
+        await post(client, url, {"tag": "Кафе"}, status=400)
         body = {"fund_id": w["personal"], "note": "2 кави, булочка", "tag": "Кафе"}
         (part,) = (await post(client, url, body))["txn"]["allocations"]
         assert (part["note"], part["category"]) == ("2 кави, булочка", "Кафе")
@@ -390,6 +390,61 @@ def test_comment_and_category_go_with_the_fund(conn: sqlite3.Connection, w: dict
         assert (part["note"], part["category"]) == (None, "Кафе")
 
     run(conn, scenario)
+
+
+def test_note_is_kept_before_allocating(conn: sqlite3.Connection, w: dict[str, int]) -> None:
+    whole = op(conn, w["card"], "a1", T0, -63_500)
+    split = op(conn, w["card"], "a2", T0 + 60, -10_000)
+    changed: list[int] = []
+
+    async def scenario(client: TestClient) -> None:
+        url = f"/api/txns/{whole}/allocate"
+        txn = (await post(client, url, {"note": " настільна  лампа "}))["txn"]
+        assert (txn["note"], txn["status"]) == ("настільна лампа", "unallocated")
+        assert changed == [whole]
+        found = await get(client, "/api/txns?q=" + "лампа")
+        assert [t["id"] for t in found["items"]] == [whole]
+        # e.g. a fund button in the bot, which knows nothing of the note
+        logic.allocate_whole(conn, whole, w["personal"])
+        txn = (await get(client, f"/api/txns/{whole}"))["txn"]
+        assert (txn["note"], txn["allocations"][0]["note"]) == (None, "настільна лампа")
+
+        # a cleared field does not bring the old note back
+        url = f"/api/txns/{split}/allocate"
+        await post(client, url, {"note": "старе"})
+        txn = (await post(client, url, {"fund_id": w["personal"], "note": ""}))["txn"]
+        assert txn["allocations"][0]["note"] is None
+
+    run(conn, scenario, changed=changed)
+
+
+def test_kept_note_goes_to_the_owners_part(conn: sqlite3.Connection, w: dict[str, int]) -> None:
+    txn = op(conn, w["card"], "a1", T0, -10_000)
+    create_person(conn, "Олена")
+
+    async def scenario(client: TestClient) -> None:
+        body = {"text": "олена 40; я", "note": "квитки"}
+        parts = (await post(client, f"/api/txns/{txn}/allocate", body))["txn"]["allocations"]
+        assert [(p["amount"], p["note"]) for p in parts] == [(-4_000, None), (-6_000, "квитки")]
+
+    run(conn, scenario)
+
+
+def test_counterparty_is_shown_when_the_description_lacks_it(
+    conn: sqlite3.Connection, w: dict[str, int]
+) -> None:
+    txn = op(conn, w["card"], "a1", T0, -10_000)
+    for name, description, shown in [
+        ("ФОП Вигаданий", "Оплата рахунку", "ФОП Вигаданий"),
+        ("Олена Т.", "Олена Т.", None),
+        (None, "Кавʼярня", None),
+    ]:
+        conn.execute(
+            "UPDATE txn SET counter_name = ?, description = ? WHERE id = ?",
+            (name, description, txn),
+        )
+        view = logic.load_txn(conn, txn)
+        assert view is not None and view.counterparty == shown
 
 
 def test_deduction_from_the_app(conn: sqlite3.Connection, w: dict[str, int]) -> None:

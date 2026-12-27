@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 
 from kalyta.db import transaction
@@ -182,11 +182,12 @@ def set_allocations(conn: sqlite3.Connection, txn_id: int, parts: Sequence[Alloc
     """Replace a transaction's allocation as a whole; an empty list clears it.
 
     Either all parts are written together and sum to the transaction amount,
-    or nothing changes.
+    or nothing changes. A note written beforehand (``save_draft_note``) goes to
+    a part that has none, the owner's rather than a settlement's.
     """
     with transaction(conn):
         row = conn.execute(
-            "SELECT t.amount, t.cancelled_at, a.currency_code FROM txn AS t"
+            "SELECT t.amount, t.cancelled_at, t.draft_note, a.currency_code FROM txn AS t"
             " JOIN account AS a ON a.id = t.account_id WHERE t.id = ?",
             (txn_id,),
         ).fetchone()
@@ -206,6 +207,9 @@ def set_allocations(conn: sqlite3.Connection, txn_id: int, parts: Sequence[Alloc
             _check_parts(total, parts)
             for fund_id in {p.fund_id for p in parts}:
                 _require_open_fund(conn, fund_id)
+            if row["draft_note"] is not None:
+                parts = _with_note(conn, parts, row["draft_note"])
+                conn.execute("UPDATE txn SET draft_note = NULL WHERE id = ?", (txn_id,))
 
         conn.execute("DELETE FROM allocation WHERE txn_id = ?", (txn_id,))
         conn.executemany(
@@ -225,6 +229,23 @@ def set_allocations(conn: sqlite3.Connection, txn_id: int, parts: Sequence[Alloc
                 for p in parts
             ],
         )
+
+
+def _with_note(
+    conn: sqlite3.Connection, parts: Sequence[AllocationPart], note: str
+) -> list[AllocationPart]:
+    result = list(parts)
+    free = [i for i, p in enumerate(result) if not p.note]
+    if free:
+        settlement = {r[0] for r in conn.execute("SELECT id FROM fund WHERE is_settlement = 1")}
+        target = min(free, key=lambda i: result[i].fund_id in settlement)
+        result[target] = replace(result[target], note=note)
+    return result
+
+
+def save_draft_note(conn: sqlite3.Connection, txn_id: int, note: str | None) -> None:
+    """Keep a note for a transaction that is not allocated yet."""
+    conn.execute("UPDATE txn SET draft_note = ? WHERE id = ?", (note or None, txn_id))
 
 
 def set_note(conn: sqlite3.Connection, txn_id: int, note: str | None) -> None:
