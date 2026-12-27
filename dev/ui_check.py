@@ -200,6 +200,7 @@ def walk(page: Page, name: str) -> None:
     shot("1-todo")
     page.locator("#view:not(.busy) .list .row").first.click()
     page.wait_for_selector("#view:not(.busy) .hero")
+    page.get_by_text("Залишок після").wait_for()
     shot("2-txn")
     page.get_by_placeholder("Коментар (").fill("чернетка")
     page.get_by_role("button", name="Зберегти коментар").click()

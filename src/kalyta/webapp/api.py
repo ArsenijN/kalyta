@@ -694,6 +694,7 @@ def _txn_json(view: logic.TxnView) -> dict[str, Any]:
         "amount": view.amount,
         "description": view.description,
         "account": view.account_name,
+        "balance": view.balance,
         "jar": view.is_jar,
         "hold": view.hold,
         "comment": view.comment,

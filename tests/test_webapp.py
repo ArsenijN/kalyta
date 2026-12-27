@@ -475,6 +475,18 @@ def test_counterparty_is_shown_when_the_description_lacks_it(
         assert view is not None and view.counterparty == shown
 
 
+def test_balance_after_an_operation(conn: sqlite3.Connection, w: dict[str, int]) -> None:
+    known, unknown = (op(conn, w["card"], ext_id, T0, -10_000) for ext_id in ("a1", "a2"))
+    conn.execute("UPDATE txn SET balance = 0 WHERE id = ?", (known,))
+    conn.execute("UPDATE txn SET balance = NULL WHERE id = ?", (unknown,))
+
+    async def scenario(client: TestClient) -> None:
+        assert (await get(client, f"/api/txns/{known}"))["txn"]["balance"] == 0
+        assert (await get(client, f"/api/txns/{unknown}"))["txn"]["balance"] is None
+
+    run(conn, scenario)
+
+
 def test_deduction_from_the_app(conn: sqlite3.Connection, w: dict[str, int]) -> None:
     first = op(conn, w["card"], "i1", NOW - 20 * 86_400, 100_000)
     paid = op(conn, w["card"], "o1", NOW - 10 * 86_400, -10_000)

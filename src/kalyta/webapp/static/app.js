@@ -825,6 +825,8 @@ function txnScreen(data, screen) {
         : null,
       h('div', { class: 'amount ' + (t.amount > 0 ? 'plus' : '') }, money(t.amount, true)),
       h('div', { class: 'muted small' }, `${when(t.time)} · ${t.account}`),
+      t.balance === null || t.status === 'cancelled' ? null
+        : h('div', { class: 'muted small' }, `Залишок після: ${money(t.balance)}`),
       fromStatement ? null : h('button', {
         class: 'chip tag', onclick: () => open({ kind: 'statement', id: t.id }),
       }, 'Перейти до виписки ›')),

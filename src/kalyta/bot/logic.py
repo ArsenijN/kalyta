@@ -107,6 +107,7 @@ class TxnView:
     partner_description: str | None = None  # e.g. why money went to a jar ("1%")
     draft_note: str | None = None  # the owner's note, written before allocating
     counterparty: str | None = None  # when the description does not name them
+    balance: int | None = None  # on the account right after it, as the bank reported
 
 
 class UnknownNameError(ParseError):
@@ -231,7 +232,7 @@ def stale_count(conn: sqlite3.Connection, *, now: int | None = None) -> int:
 def load_txn(conn: sqlite3.Connection, txn_id: int) -> TxnView | None:
     row = conn.execute(
         "SELECT t.id, a.name AS account_name, a.is_jar, t.time, t.description, t.amount, t.mcc,"
-        " t.hold, t.comment, t.draft_note, t.counter_name,"
+        " t.hold, t.comment, t.draft_note, t.counter_name, t.balance,"
         " (SELECT pa.name FROM txn_link l JOIN txn p"
         "    ON p.id = CASE WHEN l.out_txn_id = t.id THEN l.in_txn_id ELSE l.out_txn_id END"
         "  JOIN account pa ON pa.id = p.account_id"
@@ -280,6 +281,7 @@ def load_txn(conn: sqlite3.Connection, txn_id: int) -> TxnView | None:
         partner_account=row["partner_account"],
         partner_description=row["partner_description"],
         draft_note=row["draft_note"],
+        balance=row["balance"],
         counterparty=_counterparty(row["counter_name"], row["description"]),
         allocations=allocations,
         settlements=tuple(settlements(conn, fund_ids=settlement_funds)) if settlement_funds else (),
