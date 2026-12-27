@@ -407,12 +407,7 @@ const TAB_VIEWS = {
       h('div', { class: 'title' }, d ? `${d.name}, ${d.percent}%` : 'Десятина чи благодійність'),
       h('div', { class: 'sub' }, !d ? 'вимкнене' : d.uncategorized ? `без категорії: ${d.uncategorized}` : 'за тиждень, після сплати…')),
     h('span', { class: 'amount' }, due))));
-    parts.push(h('h2', null, 'Дані'), h('div', { class: 'list' }, h('button', {
-      class: 'row',
-      onclick: () => open({ kind: 'import' }),
-    },
-    h('span', { class: 'main' }, h('div', { class: 'title' }, 'Імпортувати старіші платежі'),
-      h('div', { class: 'sub' }, 'історія рахунків із monobank')))));
+    parts.push(h('h2', null, 'Дані'), h('div', { class: 'list' }, importRow(data.import)));
     return h('div', null, parts);
   },
 
@@ -585,6 +580,31 @@ SCREENS.fund = async (screen) => {
 
 // --- importing old history ---------------------------------------------------
 
+// The way to the import on the overview; follows the import while it runs.
+function importRow(state) {
+  const title = h('div', { class: 'title' });
+  const sub = h('div', { class: 'sub' });
+  const row = h('button', { class: 'row', onclick: () => open({ kind: 'import' }) },
+    h('span', { class: 'main' }, title, sub));
+  const update = (now) => {
+    const running = now && now.running;
+    title.textContent = running ? `⏳ Імпорт триває: ${now.percent}%` : 'Імпортувати старіші платежі';
+    sub.textContent = running ? `лишилось щонайменше ${duration(now.requests_left)}`
+      : now && now.error ? `⚠️ минулий не завершено: ${now.error}` : 'історія рахунків із monobank';
+    if (running) setTimeout(poll, 15000);
+  };
+  async function poll() {
+    if (!row.isConnected) return;
+    try {
+      update((await api('overview')).import);
+    } catch (_) {
+      setTimeout(poll, 30000);
+    }
+  }
+  update(state);
+  return row;
+}
+
 const TASK_STATUS = { queued: '⏳', done: '✓', failed: '⚠️', stopped: '⏹' };
 
 SCREENS.import = async () => {
@@ -713,7 +733,9 @@ SCREENS.deduction = async () => {
     h('div', { class: 'hero' },
       h('div', { class: 'desc' }, `${d.name}, ${d.percent}%`),
       h('div', { class: 'amount' }, status),
-      h('div', { class: 'muted small' }, `З ${when(d.started, true)}: нараховано ${money(d.accrued)}, сплачено ${money(d.paid)}`)),
+      h('div', { class: 'muted small' }, `З ${when(d.started, true)}: нараховано ${money(d.accrued)}, сплачено ${money(d.paid)}`
+        + (d.forgiven ? `, переплату ${money(d.forgiven)} скинуто` : ''))),
+    overpayment(d),
     d.uncategorized.length ? [
       h('h2', null, 'Без категорії — ще не враховані'),
       h('div', { class: 'list' }, d.uncategorized.map((e) => entry(e))),
@@ -748,6 +770,54 @@ SCREENS.deduction = async () => {
     fold({}, 'settings', 'Змінити відсоток, період чи дату початку', false,
       deductionForm({ name: d.name, percent: d.percent, every: d.every, since: isoDay(d.started) })));
 };
+
+// A button that asks once more before it acts.
+function asksTwice(label, question, action) {
+  const button = h('button', { class: 'primary' }, label);
+  button.calm = () => { button.classList.remove('armed'); button.textContent = label; };
+  button.addEventListener('click', async () => {
+    if (!button.classList.contains('armed')) {
+      button.classList.add('armed');
+      button.textContent = question();
+      return;
+    }
+    button.disabled = true;
+    try {
+      await action();
+    } catch (e) {
+      haptic('error');
+      toast('⚠️ ' + e.message);
+      button.calm();
+      button.disabled = false;
+    }
+  });
+  return button;
+}
+
+// Forgetting an overpayment, moving the day of that, and taking it back.
+function overpayment(d) {
+  const more = d.overpaid > d.forgiven;
+  if (!more && d.reset === null) return null;
+  const send = (date, done) => async () => {
+    await api('deduction/reset', { date: date() });
+    haptic('success');
+    toast(done);
+    show();
+  };
+  const day = h('input', { type: 'date', value: isoDay(d.reset === null ? Date.now() / 1000 : d.reset), max: isoDay(Date.now() / 1000) });
+  const reset = asksTwice(d.reset === null ? 'Скинути переплату' : 'Змінити дату скидання',
+    () => `Точно скинути станом на ${day.value.split('-').reverse().join('.')}?`,
+    send(() => day.value, '✓ Переплату скинуто'));
+  day.addEventListener('input', reset.calm);
+  const label = d.reset === null ? `Переплата ${money(d.overpaid)}: скинути?`
+    : `Переплату скинуто станом на ${when(d.reset, true)}`;
+  return fold(state.folds, 'overpaid', label, false, h('div', { class: 'card form' },
+    more ? h('p', { class: 'small' }, `Після останньої сплати вийшло на ${money(d.overpaid - d.forgiven)} більше, ніж нараховано. Ця сума зменшує «До сплати».`) : null,
+    h('p', { class: 'muted small' }, 'Скидання забуває переплату станом на останню сплату до вибраного дня включно. Доходи після тієї сплати рахуються повністю. Платежі не змінюються.'),
+    h('label', null, 'Станом на', day), reset,
+    d.reset === null ? null : asksTwice('Скасувати скидання', () => 'Точно повернути переплату?',
+      send(() => null, '✓ Скидання скасовано'))));
+}
 
 function deductionSources(sources) {
   const box = (c) => {

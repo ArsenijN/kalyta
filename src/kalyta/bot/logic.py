@@ -1275,6 +1275,8 @@ def deduction_report(conn: sqlite3.Connection) -> str:
         f"Нараховано: {format_money(st.accrued)}",
         f"Сплачено: {format_money(st.paid)}",
     ]
+    if st.forgiven:
+        lines.append(f"Скинуто переплату: {format_money(st.forgiven)}")
     if st.due > 0:
         lines.append(f"<b>До сплати: {format_money(st.due)}</b>")
     elif st.due < 0:

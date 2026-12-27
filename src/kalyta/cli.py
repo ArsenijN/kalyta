@@ -351,6 +351,7 @@ def cmd_deduction(settings: Settings, args: argparse.Namespace) -> int:
         print(
             f"{st.config.name} {st.config.percent}%: дохід {format_money(st.income)},"
             f" нараховано {format_money(st.accrued)}, сплачено {format_money(st.paid)},"
+            f" скинуто переплати {format_money(st.forgiven)},"
             f" до сплати {format_money(st.due)}; надходжень без категорії: {st.uncategorized}"
         )
     finally:

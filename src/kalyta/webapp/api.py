@@ -95,6 +95,7 @@ def add_routes(app: web.Application, webapp: WebApp) -> None:
     r.add_get("/api/deduction", _api(_deduction))
     r.add_post("/api/deduction", _api(_set_deduction))
     r.add_post("/api/deduction/source", _api(_set_source))
+    r.add_post("/api/deduction/reset", _api(_reset_overpaid))
     r.add_get("/api/people/{id:\\d+}", _api(_person))
     r.add_get("/api/funds/{id:\\d+}", _api(_fund))
     r.add_get("/api/import", _api(_import))
@@ -191,6 +192,22 @@ async def _overview(_: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:
             "due": st.due,
             "uncategorized": st.uncategorized,
         },
+        "import": _import_state(conn),
+    }
+
+
+def _import_state(conn: sqlite3.Connection) -> dict[str, Any] | None:
+    """The last history import in short; None when there was none."""
+    tasks = history.latest(conn)
+    if not tasks:
+        return None
+    whole = sum(t.started_from - t.since for t in tasks)
+    done = sum(t.started_from - t.done_to for t in tasks)
+    return {
+        "running": any(t.status == "queued" for t in tasks),
+        "requests_left": sum(t.requests_left for t in tasks),
+        "percent": done * 100 // whole if whole else 100,
+        "error": next((t.error for t in tasks if t.status == "failed"), None),
     }
 
 
@@ -517,6 +534,9 @@ async def _deduction(request: web.Request, conn: sqlite3.Connection) -> dict[str
         "due": st.due,
         "accrued": st.accrued,
         "paid": st.paid,
+        "forgiven": st.forgiven,
+        "reset": None if st.reset is None else st.reset - 1,  # within its day
+        "overpaid": deduction.overpaid(conn, st.config, before=now + 1),
         "every": every,
         "period": period,
         "labels": {"current": current, "previous": previous if "previous" in spans else None},
@@ -562,6 +582,30 @@ async def _set_deduction(request: web.Request, conn: sqlite3.Connection) -> dict
         deduction.enable(conn, name, points, since=int(start.timestamp()), period=every)
     except LedgerError:
         raise ApiError(400, f"«{name}» — категорія доходів, виберіть іншу назву") from None
+    return {"ok": True}
+
+
+async def _reset_overpaid(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:
+    """Body {"date": "2026-12-20"}: forget what was overpaid by the end of that day;
+    {"date": null} takes it back."""
+    body = await _json(request)
+    cfg = deduction.config(conn)
+    if cfg is None:
+        raise ApiError(400, "Відрахування вимкнене")
+    if "date" in body and body["date"] is None:
+        deduction.set_reset(conn, None)
+        return {"ok": True}
+    try:
+        day = datetime.strptime(_short(body, "date") or "", "%Y-%m-%d").date()
+    except ValueError:
+        raise ApiError(400, "Вкажіть дату") from None
+    now = int(request.app[WEBAPP_KEY].clock())
+    if day > datetime.fromtimestamp(now, logic.LOCAL_TZ).date():
+        raise ApiError(400, "Ця дата ще не настала")
+    before = min(deduction.day_end(day), now + 1)  # a payment later today is not included
+    if not deduction.overpaid(conn, cfg, before=before):
+        raise ApiError(400, "Станом на цей день переплати не було")
+    deduction.set_reset(conn, before)
     return {"ok": True}
 
 

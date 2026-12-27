@@ -251,6 +251,8 @@ def walk(page: Page, name: str) -> None:
     page.get_by_role("button", name="Імпортувати").click()
     page.get_by_role("button", name="Зупинити").wait_for()
     shot("13-import-running")
+    page.locator("#view:not(.busy) .back").click()
+    page.locator("#view:not(.busy) button.row", has_text="Імпорт триває").click()
     page.get_by_role("button", name="Зупинити").click()
     page.wait_for_selector("#view:not(.busy) input[type=checkbox]")
     page.locator("#view:not(.busy) .back").click()
@@ -378,6 +380,38 @@ def walk(page: Page, name: str) -> None:
     page.locator("#view:not(.busy) .list button.row", has_text="200,50").wait_for()
 
 
+def forget_overpayment(page: Page, name: str) -> None:
+    """Overpay the deduction, forget that (asked twice), then take it back."""
+
+    def percent(value: str) -> None:
+        page.locator("#view:not(.busy) details summary", has_text="Змінити відсоток").click()
+        page.locator("#view:not(.busy) .form input[inputmode=decimal]").fill(value)
+        page.get_by_role("button", name="Зберегти").click()
+        page.wait_for_selector(f"#view:not(.busy) .hero .desc:has-text(', {value}%')")
+
+    page.locator("#view:not(.busy) .back").click()
+    page.locator("#tabs button", has_text="Операції").click()
+    page.locator("#view:not(.busy) button.row", has_text="2 кави, булочка").first.click()
+    page.locator("#view:not(.busy) .chip.tag", has_text="Десятина").click()
+    page.wait_for_selector("#view:not(.busy) .chip.tag.on:has-text('Десятина')")
+    page.locator("#view:not(.busy) .back").click()
+    page.locator("#tabs button", has_text="Огляд").click()
+    page.locator("#view:not(.busy) button.row", has_text="Десятина").click()
+    page.wait_for_selector("#view:not(.busy) .hero")
+    percent("0.01")
+    page.locator("#view:not(.busy) details summary", has_text="Переплата").click()
+    page.get_by_role("button", name="Скинути переплату").click()
+    page.screenshot(path=OUT / f"{name}-19-overpaid.png")
+    page.get_by_role("button", name="Точно скинути").click()
+    page.wait_for_selector("#view:not(.busy) summary:has-text('Переплату скинуто станом на')")
+    page.wait_for_selector("#view:not(.busy) .hero .amount:not(:has-text('наперед'))")
+    page.screenshot(path=OUT / f"{name}-20-forgotten.png")
+    page.get_by_role("button", name="Скасувати скидання").click()
+    page.get_by_role("button", name="Точно повернути").click()
+    page.wait_for_selector("#view:not(.busy) .hero .amount:has-text('наперед')")
+    percent("10")
+
+
 def main() -> int:
     OUT.mkdir(parents=True, exist_ok=True)
     servers = Servers()
@@ -430,6 +464,7 @@ def main() -> int:
                 page.goto(app_url(app_port, theme))
                 try:
                     walk(page, name)
+                    forget_overpayment(page, name)
                 except Exception as exc:
                     page.screenshot(path=OUT / f"{name}-failed.png", full_page=True)
                     problems.append(f"{name}: {type(exc).__name__}: {exc}")

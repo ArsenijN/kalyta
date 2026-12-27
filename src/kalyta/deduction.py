@@ -53,10 +53,12 @@ class DeductionStatus:
     accrued: int
     paid: int
     uncategorized: int  # income parts with no category, so not counted yet
+    forgiven: int = 0  # overpayment the owner chose to forget
+    reset: int | None = None  # as of the last payment before this time
 
     @property
     def due(self) -> int:
-        return self.accrued - self.paid
+        return self.accrued - self.paid + self.forgiven
 
 
 def parse_percent(text: str) -> int:
@@ -163,6 +165,31 @@ def enable(
         )
     assert category_id is not None
     return int(category_id)
+
+
+def set_reset(conn: sqlite3.Connection, before: int | None) -> None:
+    """Forget what was overpaid as of the last payment before this time; None takes it back.
+
+    Only the moment is stored, so it can be changed or cancelled at any time.
+    """
+    if config(conn) is None:
+        raise LedgerError("the deduction is off")
+    with transaction(conn):
+        conn.execute("DELETE FROM setting WHERE key = 'deduction.reset'")
+        if before is not None:
+            conn.execute(
+                "INSERT INTO setting (key, value) VALUES ('deduction.reset', ?)", (str(before),)
+            )
+
+
+def reset_time(conn: sqlite3.Connection) -> int | None:
+    row = conn.execute("SELECT value FROM setting WHERE key = 'deduction.reset'").fetchone()
+    return None if row is None else int(row[0])
+
+
+def day_end(day: date) -> int:
+    """The midnight after ``day``, Kyiv time."""
+    return _midnight(day + timedelta(days=1))
 
 
 def disable(conn: sqlite3.Connection) -> None:
@@ -293,4 +320,22 @@ def status(conn: sqlite3.Connection) -> DeductionStatus | None:
         0
     ]
     accrued = share(cfg, int(income))  # on the total, so parts do not accumulate errors
-    return DeductionStatus(cfg, int(income), accrued, int(paid), int(unknown))
+    reset = reset_time(conn)
+    forgiven = 0 if reset is None else overpaid(conn, cfg, before=reset)
+    return DeductionStatus(cfg, int(income), accrued, int(paid), int(unknown), forgiven, reset)
+
+
+def overpaid(conn: sqlite3.Connection, cfg: DeductionConfig, *, before: int) -> int:
+    """How much more than accrued was paid right after the last payment before this time.
+
+    As of the payment, not of ``before``: income that came after it is due in
+    full once the overpayment is forgotten.
+    """
+    last = conn.execute(
+        "SELECT max(t.time)" + _PAYMENTS + " AND t.time < ?", (cfg.since, before)
+    ).fetchone()[0]
+    if last is None:
+        return 0
+    paid = sum(p.amount for p in payments(conn, cfg) if p.time <= last)
+    income = sum(e.amount for e in incomes(conn, cfg, until=last + 1))
+    return max(0, paid - share(cfg, income))

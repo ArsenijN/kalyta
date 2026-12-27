@@ -585,6 +585,47 @@ def test_deduction_from_payment_to_payment(conn: sqlite3.Connection, w: dict[str
     assert report.count("Після сплати") == 1 and "Попередня сплата" in report
 
 
+def test_overpayment_can_be_forgotten(conn: sqlite3.Connection, w: dict[str, int]) -> None:
+    """The payment covered income from before the start, so it looks like too much."""
+    day = 86_400
+
+    def add(ext_id: str, time: int, amount: int, text: str) -> None:
+        logic.allocate_text(conn, op(conn, w["card"], ext_id, time, amount), parse_allocation(text))
+
+    def date_of(time: int) -> str:
+        return datetime.fromtimestamp(time, logic.LOCAL_TZ).date().isoformat()
+
+    async def scenario(client: TestClient) -> None:
+        async def state() -> tuple[int, int, int]:
+            data = await get(client, "/api/deduction")
+            return data["due"], data["overpaid"], data["forgiven"]
+
+        await post(client, "/api/deduction/reset", {"date": date_of(NOW)}, status=400)  # off
+        body = {"name": "Десятина", "percent": "10", "every": "payment"}
+        await post(client, "/api/deduction", {**body, "since": date_of(NOW - 10 * day)})
+        add("i1", NOW - 9 * day, 20_000, "я #робота")
+        add("p1", NOW - 6 * day, -42_000, "я #десятина")
+        add("i2", NOW - 2 * day, 554_000, "я #робота")
+        assert await state() == (55_400 - 40_000, 40_000, 0)
+        for bad in (date_of(NOW + 2 * day), date_of(NOW - 8 * day), "колись", None):
+            sent = {} if bad is None else {"date": bad}
+            await post(client, "/api/deduction/reset", sent, status=400)
+        # Whatever day after the payment is chosen, the later income is due in full.
+        for time in (NOW, NOW - 6 * day):
+            await post(client, "/api/deduction/reset", {"date": date_of(time)})
+            assert await state() == (55_400, 40_000, 40_000)
+        shown = (await get(client, "/api/deduction"))["reset"]
+        assert date_of(shown) == date_of(NOW - 6 * day)
+        assert "Скинуто переплату" in logic.deduction_report(conn)
+        # What is overpaid afterwards counts again, and paying too little is never forgotten.
+        add("p2", NOW - day, -60_000, "я #десятина")
+        assert await state() == (-4_600, 44_600, 40_000)
+        await post(client, "/api/deduction/reset", {"date": None})
+        assert await state() == (-44_600, 44_600, 0)
+
+    run(conn, scenario)
+
+
 @pytest.mark.parametrize(
     ("period", "current", "previous"),
     [
@@ -630,7 +671,11 @@ def test_import_from_the_app(conn: sqlite3.Connection, w: dict[str, int]) -> Non
         await post(client, "/api/import", body, status=503)
         client.app[WEBAPP_KEY].start_import = lambda: started.append(True)
         await post(client, "/api/import", {**body, "accounts": []}, status=400)
+        assert (await get(client, "/api/overview"))["import"] is None
         data = await post(client, "/api/import", body)
+        state = (await get(client, "/api/overview"))["import"]
+        assert (state["running"], state["percent"], state["error"]) == (True, 0, None)
+        assert state["requests_left"] == data["requests_left"]
         assert data["running"] and data["requests_left"] >= 1 and started == [True]
         await post(client, "/api/import", body, status=400)  # already running
         data = await post(client, "/api/import", {"stop": True})
