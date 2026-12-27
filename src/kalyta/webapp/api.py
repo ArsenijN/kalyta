@@ -23,7 +23,7 @@ from typing import Any
 
 from aiohttp import web
 
-from kalyta import deduction
+from kalyta import deduction, history
 from kalyta.bot import logic
 from kalyta.bot.parse import ParseError, parse_allocation
 from kalyta.categories import categories
@@ -35,6 +35,7 @@ from kalyta.ledger import (
     get_or_create_person,
     save_draft_note,
 )
+from kalyta.mono.client import MAX_STATEMENT_WINDOW
 from kalyta.settlements import settlements, suggested_settlement
 from kalyta.transfers import automatic_top_ups
 from kalyta.webapp.auth import AuthError, verify_init_data
@@ -62,6 +63,8 @@ class WebApp:
     owner_id: int | None
     # Called with the transaction id after every change made in the app.
     on_allocated: Callable[[int], None] = field(default=lambda _: None)
+    # Called after queueing a history import; None when there is no monobank token.
+    start_import: Callable[[], None] | None = None
     clock: Callable[[], float] = time.time
 
 
@@ -90,6 +93,9 @@ def add_routes(app: web.Application, webapp: WebApp) -> None:
     r.add_get("/api/deduction", _api(_deduction))
     r.add_post("/api/deduction", _api(_set_deduction))
     r.add_get("/api/people/{id:\\d+}", _api(_person))
+    r.add_get("/api/funds/{id:\\d+}", _api(_fund))
+    r.add_get("/api/import", _api(_import))
+    r.add_post("/api/import", _api(_start_import))
     app.on_response_prepare.append(_headers)
 
 
@@ -193,15 +199,12 @@ async def _txns(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any
         ids, total = logic.todo(conn, limit=MAX_ITEMS)
         extra = {"stale": logic.stale_count(conn), "days": logic.todo_days(conn)}
     else:
-        limit = query.get("limit", str(MAX_ITEMS))
-        if not re.fullmatch(r"\d{1,5}", limit):
-            raise ApiError(400, "limit — число")
         ids, total = _search(
             conn,
             query.get("q", ""),
             query.get("month", ""),
             only_open=query.get("open") == "1",
-            limit=int(limit),
+            limit=_limit(request),
         )
         extra = {"months": _months(conn)}
     views = [logic.load_txn(conn, txn_id) for txn_id in ids]
@@ -404,24 +407,29 @@ async def _month(request: web.Request, conn: sqlite3.Connection) -> dict[str, An
 
 
 async def _deduction(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:
-    """?period=payment (since the last one, the default) | week | month | all."""
+    """?period=payment (since the last one, the default) | current | previous | all.
+
+    The current and the previous one are of the kind the owner pays by (a week, a month...).
+    """
     st = deduction.status(conn)
     if st is None:
         return {"on": False}
     now = int(request.app[WEBAPP_KEY].clock())
     paid = deduction.payments(conn, st.config)
-    today = datetime.fromtimestamp(now, logic.LOCAL_TZ)
-    starts = {
-        "payment": paid[0].time + 1 if paid else 0,
-        "week": now - 7 * 86_400,
-        "month": logic.month_bounds(today.year, today.month)[0],
-        "all": 0,
+    every = st.config.period
+    spans: dict[str, tuple[int, int | None]] = {
+        "payment": (paid[0].time + 1 if paid else 0, None),
+        "current": deduction.period_bounds(every, now),
+        "previous": deduction.period_bounds(every, now, back=1),
+        "all": (0, None),
     }
     period = request.query.get("period", "payment")
-    if period not in starts:
+    if period not in spans:
         raise ApiError(400, "Невідомий період")
-    since = max(starts[period], st.config.since)
-    incomes = deduction.incomes(conn, st.config, since=since)
+    start, until = spans[period]
+    since = max(start, st.config.since)
+    incomes = deduction.incomes(conn, st.config, since=since, until=until)
+    current, previous = deduction.PERIODS[every]
     income = sum(e.amount for e in incomes)
     return {
         "on": True,
@@ -432,7 +440,10 @@ async def _deduction(request: web.Request, conn: sqlite3.Connection) -> dict[str
         "due": st.due,
         "accrued": st.accrued,
         "paid": st.paid,
+        "every": every,
+        "labels": {"current": current, "previous": previous},
         "since": since,
+        "until": until,
         "income": income,
         "share": deduction.share(st.config, income),
         "incomes": [
@@ -445,11 +456,16 @@ async def _deduction(request: web.Request, conn: sqlite3.Connection) -> dict[str
 
 
 async def _set_deduction(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:
-    """Body {"name": "Десятина", "percent": "10", "since": "2026-12-01"}: turn on or change."""
+    """Body {"name": "Десятина", "percent": "10", "since": "2026-12-01",
+    "every": "week"}: turn on or change."""
     body = await _json(request)
-    name, percent, since = (_short(body, key) for key in ("name", "percent", "since"))
+    name, percent, since, every = (
+        _short(body, key) for key in ("name", "percent", "since", "every")
+    )
     if not name or len(name) > 100:
         raise ApiError(400, "Потрібна назва")
+    if every is not None and every not in deduction.PERIODS:
+        raise ApiError(400, "Невідомий період")
     try:
         points = deduction.parse_percent(percent or "")
     except LedgerError:
@@ -459,7 +475,7 @@ async def _set_deduction(request: web.Request, conn: sqlite3.Connection) -> dict
     except ValueError:
         raise ApiError(400, "Вкажіть дату, з якої рахувати") from None
     try:
-        deduction.enable(conn, name, points, since=int(start.timestamp()))
+        deduction.enable(conn, name, points, since=int(start.timestamp()), period=every)
     except LedgerError:
         raise ApiError(400, f"«{name}» — категорія доходів, виберіть іншу назву") from None
     return {"ok": True}
@@ -477,7 +493,68 @@ async def _person(request: web.Request, conn: sqlite3.Connection) -> dict[str, A
     }
 
 
+async def _fund(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:
+    """A fund's balance and what it is made of, latest first; ?limit=."""
+    fund_id = int(request.match_info["id"])
+    fund = next((f for f in logic.fund_choices(conn) if f.id == fund_id), None)
+    if fund is None:
+        raise ApiError(404, "Такого фонду немає або він закритий")
+    now = int(request.app[WEBAPP_KEY].clock())
+    opening, events = logic.fund_events(conn, fund_id, now=now)
+    today = datetime.fromtimestamp(now, logic.LOCAL_TZ)
+    start, end = logic.month_bounds(today.year, today.month)
+    month = [e.amount + e.top_ups for e in events if start <= e.time < end]
+    return {
+        "name": fund.name,
+        "emergency": fund.emergency,
+        "balance": opening + sum(e.amount + e.top_ups for e in events),
+        "opening": opening,
+        "month": {"in": sum(a for a in month if a > 0), "out": sum(a for a in month if a < 0)},
+        "events": [asdict(e) for e in events[: _limit(request)]],
+        "total": len(events),
+    }
+
+
+async def _import(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:
+    tasks = history.latest(conn)
+    return {
+        "available": request.app[WEBAPP_KEY].start_import is not None,
+        "running": any(t.status == "queued" for t in tasks),
+        "requests_left": sum(t.requests_left for t in tasks),
+        "window": MAX_STATEMENT_WINDOW,
+        "accounts": [asdict(a) for a in history.accounts(conn)],
+        "tasks": [asdict(t) for t in tasks],
+    }
+
+
+async def _start_import(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:
+    """Body {"since": "2026-01-01", "accounts": [1, 2]}, or {"stop": true}."""
+    body = await _json(request)
+    webapp = request.app[WEBAPP_KEY]
+    if body.get("stop") is True:
+        history.stop(conn)
+        return await _import(request, conn)
+    if webapp.start_import is None:
+        raise ApiError(503, "На сервері не задано MONO_TOKEN")
+    only = body.get("accounts")
+    if not isinstance(only, list) or not only or not all(type(i) is int for i in only):
+        raise ApiError(400, "Виберіть хоча б один рахунок")
+    try:
+        logic.start_import(conn, _short(body, "since") or "", now=int(webapp.clock()), only=only)
+    except ParseError as exc:
+        raise ApiError(400, str(exc)) from None
+    webapp.start_import()
+    return await _import(request, conn)
+
+
 # --- helpers -----------------------------------------------------------------
+
+
+def _limit(request: web.Request) -> int:
+    limit = request.query.get("limit", str(MAX_ITEMS))
+    if not re.fullmatch(r"\d{1,5}", limit):
+        raise ApiError(400, "limit — число")
+    return int(limit)
 
 
 def _load(conn: sqlite3.Connection, request: web.Request) -> logic.TxnView:

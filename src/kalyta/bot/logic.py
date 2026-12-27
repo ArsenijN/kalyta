@@ -14,7 +14,7 @@ from datetime import datetime
 from enum import StrEnum
 from zoneinfo import ZoneInfo
 
-from kalyta import deduction
+from kalyta import deduction, history
 from kalyta.bot.parse import ParseError, TextPart
 from kalyta.categories import (
     AmbiguousCategoryError,
@@ -49,6 +49,7 @@ from kalyta.settlements import (
     settlement_fund,
     settlements,
 )
+from kalyta.transfers import automatic_top_ups
 
 LOCAL_TZ = ZoneInfo("Europe/Kyiv")
 
@@ -959,10 +960,89 @@ def settlement_history(conn: sqlite3.Connection, person_id: int, *, limit: int =
     return "\n".join(lines)
 
 
+@dataclass(frozen=True, slots=True)
+class FundEvent:
+    txn_id: int | None  # None: moved between funds without a transaction
+    time: int
+    amount: int
+    what: str
+    note: str | None
+    category: str | None
+    undecided: bool  # old and never allocated: counted here as in the account's home fund
+    top_ups: int = 0  # automatic jar top-ups from this payment, folded into it
+
+
+def fund_events(conn: sqlite3.Connection, fund_id: int, *, now: int) -> tuple[int, list[FundEvent]]:
+    """What a fund's balance is made of: the opening balance, and events latest first.
+
+    Together they add up to the ``fund_balance`` view.
+    """
+    opening = conn.execute(
+        "SELECT coalesce(sum(o.amount), 0) FROM opening_balance o"
+        " JOIN account a ON a.id = o.account_id WHERE a.fund_id = ?",
+        (fund_id,),
+    ).fetchone()[0]
+    days = todo_days(conn)
+    rows = conn.execute(
+        "SELECT t.id AS txn_id, t.time, al.amount, t.description AS what, al.note,"
+        "       c.name AS category, 0 AS undecided, al.id AS seq"
+        " FROM allocation al JOIN txn t ON t.id = al.txn_id"
+        " LEFT JOIN category c ON c.id = al.category_id WHERE al.fund_id = :fund"
+        " UNION ALL"
+        " SELECT NULL, time, CASE WHEN to_fund_id = :fund THEN amount ELSE -amount END,"
+        "        'Між фондами', note, NULL, 0, id"
+        " FROM fund_transfer WHERE :fund IN (from_fund_id, to_fund_id)"
+        " UNION ALL"
+        " SELECT t.id, t.time, t.amount, t.description, t.draft_note, NULL, 1, t.id"
+        " FROM txn t JOIN account a ON a.id = t.account_id"
+        " WHERE a.fund_id = :fund AND t.cancelled_at IS NULL AND t.time < :stale"
+        "   AND NOT EXISTS (SELECT 1 FROM allocation al WHERE al.txn_id = t.id)"
+        " ORDER BY time DESC, seq DESC",
+        {"fund": fund_id, "stale": now - days * 86_400 if days else 0},
+    ).fetchall()
+    here = {r["txn_id"] for r in rows}
+    parent_of = {c: p for c, p in automatic_top_ups(conn).items() if c in here}
+    folded: dict[int, int] = {}
+    for r in rows:
+        if r["txn_id"] in parent_of:
+            parent = parent_of[r["txn_id"]]
+            folded[parent] = folded.get(parent, 0) + int(r["amount"])
+    # The payment itself may be undecided or on another fund: one line for its top-ups.
+    apart = [
+        FundEvent(p["id"], p["time"], folded.pop(p["id"]), p["what"], "на банки", None, False)
+        for p in (
+            conn.execute(
+                "SELECT id, time, description AS what FROM txn WHERE id = ?", (parent,)
+            ).fetchone()
+            for parent in set(folded) - here
+        )
+    ]
+    events = [
+        FundEvent(
+            r["txn_id"],
+            r["time"],
+            int(r["amount"]),
+            r["what"],
+            r["note"],
+            r["category"],
+            bool(r["undecided"]),
+            folded.pop(r["txn_id"], 0),  # a split payment: once
+        )
+        for r in rows
+        if r["txn_id"] not in parent_of
+    ]
+    # Stable: equal moments keep the order of the query.
+    return int(opening), sorted([*events, *apart], key=lambda e: -e.time)
+
+
 def _period_line(
-    conn: sqlite3.Connection, cfg: deduction.DeductionConfig, title: str, since: int
+    conn: sqlite3.Connection,
+    cfg: deduction.DeductionConfig,
+    title: str,
+    since: int,
+    until: int | None = None,
 ) -> str:
-    income = sum(e.amount for e in deduction.incomes(conn, cfg, since=since))
+    income = sum(e.amount for e in deduction.incomes(conn, cfg, since=since, until=until))
     return f"{title}: дохід {format_money(income)} → {format_money(deduction.share(cfg, income))}"
 
 
@@ -993,8 +1073,9 @@ def deduction_report(conn: sqlite3.Connection) -> str:
     if paid:
         last = datetime.fromtimestamp(paid[0].time, LOCAL_TZ).strftime("%d.%m")
         lines.append(_period_line(conn, st.config, f"Після сплати {last}", paid[0].time + 1))
-    week = int(time.time()) - 7 * 86_400
-    lines.append(_period_line(conn, st.config, "За 7 днів", week))
+    for back, title in enumerate(deduction.PERIODS[st.config.period]):
+        bounds = deduction.period_bounds(st.config.period, int(time.time()), back=back)
+        lines.append(_period_line(conn, st.config, title, *bounds))
     if st.uncategorized:
         lines.append(
             f"\n⚠️ Надходжень без категорії: {st.uncategorized} — вони не враховані."
@@ -1003,6 +1084,54 @@ def deduction_report(conn: sqlite3.Connection) -> str:
     lines.append(
         f"\nСплата — витрата з категорією <code>#{html.escape(_tag(st.config.name))}</code>"
     )
+    return "\n".join(lines)
+
+
+def start_import(
+    conn: sqlite3.Connection, since: str, *, now: int, only: Collection[int] | None = None
+) -> int:
+    """Queue older history from an ISO date; the caller wakes the import loop."""
+    try:
+        day = datetime.strptime(since, "%Y-%m-%d").replace(tzinfo=LOCAL_TZ)
+    except ValueError:
+        raise ParseError("Дата у форматі РРРР-ММ-ДД, напр. 2026-01-01") from None
+    if day.timestamp() >= now:
+        raise ParseError("Дата має бути в минулому")
+    if day.year < 2017:  # before monobank existed: only empty answers, a minute each
+        raise ParseError("monobank працює з 2017 року — виберіть пізнішу дату")
+    try:
+        return history.start(conn, int(day.timestamp()), now=now, only=only)
+    except history.ImportRunningError:
+        raise ParseError("Імпорт уже триває") from None
+    except history.NothingToImportError:
+        raise ParseError("Платежі з цієї дати вже завантажено") from None
+
+
+def import_report(conn: sqlite3.Connection) -> str:
+    tasks = history.latest(conn)
+    usage = (
+        "Завантажити старіші: <code>/import 2026-01-01</code> — усі рахунки з цієї дати."
+        " Вибрати рахунки можна в застосунку: «Огляд» → «Імпортувати старіші платежі»."
+    )
+    if not tasks:
+        return usage
+    left = sum(t.requests_left for t in tasks)
+    marks = {"queued": "⏳", "done": "✓", "failed": "⚠️", "stopped": "⏹"}
+    title = "Імпорт триває" if left else "Імпорт завершено"
+    if not left and any(t.status == "stopped" for t in tasks):
+        title = "Імпорт зупинено"
+    lines = [f"<b>{title}</b>: нових операцій {sum(t.operations for t in tasks)}"]
+    for t in tasks:
+        have = datetime.fromtimestamp(t.done_to, LOCAL_TZ).strftime("%d.%m.%Y")
+        error = f" — {html.escape(t.error)}" if t.error else ""
+        lines.append(f"{marks[t.status]} {html.escape(t.account)}: є з {have}{error}")
+    if left:
+        lines.append(
+            f"\nЛишилось щонайменше {left} хв (monobank дозволяє запит на хвилину)."
+            " Зупинити: <code>/import stop</code> — завантажене лишиться."
+        )
+    else:
+        lines.append(f"\n{usage}")
     return "\n".join(lines)
 
 

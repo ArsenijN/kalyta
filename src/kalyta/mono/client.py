@@ -11,9 +11,11 @@ Limits honoured here (see https://api.monobank.ua/docs/):
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import logging
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
+from pathlib import Path
 from types import TracebackType
 from typing import Any, Self
 
@@ -66,6 +68,54 @@ class RateLimiter:
     def restart(self) -> None:
         """Start a full interval from now (after the server said we were too fast)."""
         self._last = self._clock()
+
+
+class SharedRateLimiter(RateLimiter):
+    """The same spacing across processes that use one token.
+
+    The service, the nightly reconciliation and the CLI may run at once. Each
+    books the next free moment in a small file and waits for it; the file is
+    locked only while booking, never while waiting.
+    """
+
+    def __init__(
+        self,
+        path: Path,
+        interval: float = REQUEST_INTERVAL,
+        *,
+        clock: Callable[[], float] = time.time,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
+        super().__init__(interval, clock=clock, sleep=sleep)
+        self._path = path
+
+    async def wait(self) -> None:
+        async with self._lock:
+            delay = self._book()
+            if delay > 0:
+                await self._sleep(delay)
+
+    def restart(self) -> None:
+        self._book(refused=True)
+
+    def _book(self, *, refused: bool = False) -> float:
+        """Take the next free moment; returns the seconds until it."""
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        with self._path.open("a+") as file:
+            fcntl.flock(file, fcntl.LOCK_EX)
+            file.seek(0)
+            now = self._clock()
+            try:
+                free = float(file.read())
+            except ValueError:
+                free = now
+            # Far ahead only if the system clock was moved back.
+            if free > now + 10 * self._interval:
+                free = now + self._interval
+            slot = max(now, free)
+            file.truncate(0)
+            file.write(repr(max(free, now + self._interval) if refused else slot + self._interval))
+        return slot - now
 
 
 class MonoClient:

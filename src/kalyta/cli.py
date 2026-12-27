@@ -333,7 +333,7 @@ def cmd_deduction(settings: Settings, args: argparse.Namespace) -> int:
             try:
                 points = deduction.parse_percent(args.percent)
                 since = args.since if args.since is not None else int(time.time())
-                deduction.enable(conn, args.name, points, since=since)
+                deduction.enable(conn, args.name, points, since=since, period=args.period)
             except LedgerError as exc:
                 raise SystemExit(str(exc)) from None
             print(
@@ -442,10 +442,12 @@ def cmd_fund_from_person(settings: Settings, args: argparse.Namespace) -> int:
 
 async def cmd_serve(settings: Settings, _: argparse.Namespace) -> int:
     """Webhook receiver and, when TG_BOT_TOKEN is set, the Telegram bot, in one process."""
+    from kalyta import history
     from kalyta.bot.app import (
         BotContext,
         app_listener,
         build_dispatcher,
+        import_finished,
         make_bot,
         notification_loop,
         run_polling,
@@ -455,7 +457,11 @@ async def cmd_serve(settings: Settings, _: argparse.Namespace) -> int:
 
     secret = settings.require_webhook_secret()
     conn = _open_db(settings)
-    ctx = BotContext(conn, settings.tg_owner_id, app_url=settings.app_url())
+    import_wake = asyncio.Event()
+    start_import = import_wake.set if settings.mono_token else None
+    ctx = BotContext(
+        conn, settings.tg_owner_id, app_url=settings.app_url(), start_import=start_import
+    )
     bot = make_bot(settings.tg_bot_token) if settings.tg_bot_token else None
     app = make_app(conn, secret, on_change=ctx.wake.set)
     add_webapp_routes(
@@ -465,6 +471,7 @@ async def cmd_serve(settings: Settings, _: argparse.Namespace) -> int:
             settings.tg_bot_token,
             settings.tg_owner_id,
             on_allocated=app_listener(bot, ctx) if bot is not None else lambda _: None,
+            start_import=start_import,
         ),
     )
     runner = web.AppRunner(app, access_log=None)
@@ -486,6 +493,17 @@ async def cmd_serve(settings: Settings, _: argparse.Namespace) -> int:
             tasks.append(asyncio.create_task(notification_loop(bot, ctx)))
         else:
             log.info("TG_BOT_TOKEN is empty: running without the Telegram bot")
+        if start_import is not None:
+
+            async def finished() -> None:
+                if bot is not None:
+                    await import_finished(bot, ctx)
+
+            tasks.append(
+                asyncio.create_task(
+                    history.import_loop(conn, settings.mono_client, import_wake, finished)
+                )
+            )
 
         stop = asyncio.Event()
         loop = asyncio.get_running_loop()
@@ -569,6 +587,11 @@ def build_parser() -> argparse.ArgumentParser:
     ded.add_argument("action", choices=("show", "on", "off"))
     ded.add_argument("--name", default="Десятина", help="назва й категорія сплати")
     ded.add_argument("--percent", default="10", help="відсоток, напр. 10 або 2,5")
+    ded.add_argument(
+        "--period",
+        choices=("day", "week", "month", "quarter", "year"),
+        help="як часто сплачуєте (типово month)",
+    )
     ded.add_argument("--since", type=_day_start, help="з якого дня враховувати, РРРР-ММ-ДД")
     ded.set_defaults(func=cmd_deduction)
 

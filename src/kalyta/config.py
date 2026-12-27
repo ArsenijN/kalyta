@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from kalyta.mono import MonoClient
+from kalyta.mono.client import BASE_URL, SharedRateLimiter
 
 MIN_WEBHOOK_SECRET_LENGTH = 32
 
@@ -61,7 +62,11 @@ class Settings:
         )
 
     def mono_client(self) -> MonoClient:
-        return MonoClient(self.require_token(), base_url=self.mono_api)
+        # The limit is monobank's; a stand-in for development does not need it.
+        limiter = None
+        if self.mono_api == BASE_URL:
+            limiter = SharedRateLimiter(self.db_path.with_name("mono-rate"))
+        return MonoClient(self.require_token(), base_url=self.mono_api, limiter=limiter)
 
     def require_token(self) -> str:
         if not self.mono_token:

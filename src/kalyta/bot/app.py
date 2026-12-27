@@ -44,7 +44,7 @@ from aiogram.types import (
     WebAppInfo,
 )
 
-from kalyta import deduction, settlements
+from kalyta import deduction, history, settlements
 from kalyta.bot import logic
 from kalyta.bot.parse import ParseError, parse_allocation
 from kalyta.ledger import (
@@ -86,7 +86,8 @@ HELP = (
     "/owe Ім'я сума [за що] — я винен без руху грошей (річ у розстрочку, старий борг)\n"
     "/owed Ім'я сума [за що] — мені винні без руху грошей\n"
     "/categories — список категорій\n"
-    "/tithe — десятина чи інше відрахування, якщо увімкнене"
+    "/tithe — десятина чи інше відрахування, якщо увімкнене\n"
+    "/import дата — завантажити старіші платежі з monobank"
 )
 
 
@@ -127,6 +128,7 @@ COMMANDS = (
     ("owed", "Мені винні / дав людині готівку: Ім'я сума"),
     ("categories", "Категорії"),
     ("tithe", "Відрахування (десятина)"),
+    ("import", "Завантажити старіші платежі"),
     ("help", "Як розподіляти"),
 )
 
@@ -224,6 +226,8 @@ class BotContext:
     pending: dict[int, PendingName] = field(default_factory=dict)
     pending_ids: Iterator[int] = field(default_factory=itertools.count)
     app_url: str | None = None  # the Mini App, when the service has a public URL
+    # Called after queueing a history import; None when there is no monobank token.
+    start_import: Callable[[], None] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -654,6 +658,23 @@ def build_dispatcher(ctx: BotContext) -> Dispatcher:
     async def on_tithe(message: Message) -> None:
         await message.answer(logic.deduction_report(ctx.conn))
 
+    @owner.message(Command("import"))
+    async def on_import(message: Message, command: CommandObject) -> None:
+        arg = (command.args or "").strip().casefold()
+        if arg == "stop":
+            history.stop(ctx.conn)
+        elif arg:
+            if ctx.start_import is None:
+                await message.answer("Імпорт недоступний: на сервері не задано MONO_TOKEN.")
+                return
+            try:
+                logic.start_import(ctx.conn, arg, now=int(time.time()))
+            except ParseError as exc:
+                await message.answer(f"⚠️ {html.escape(str(exc))}")
+                return
+            ctx.start_import()
+        await message.answer(logic.import_report(ctx.conn))
+
     @owner.message(Command("owe", "owed"))
     async def on_debt(message: Message, command: CommandObject) -> None:
         i_owe = command.command == "owe"
@@ -736,6 +757,15 @@ async def notification_loop(bot: Bot, ctx: BotContext) -> None:
         ctx.wake.clear()
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(ctx.wake.wait(), timeout=NOTIFY_INTERVAL)
+
+
+async def import_finished(bot: Bot, ctx: BotContext) -> None:
+    if ctx.owner_id is None:
+        return
+    try:
+        await bot.send_message(ctx.owner_id, logic.import_report(ctx.conn))
+    except TelegramAPIError as exc:  # the app shows the same
+        log.warning("could not report the finished import: %s", exc)
 
 
 def make_bot(token: str) -> Bot:

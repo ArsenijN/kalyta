@@ -6,6 +6,7 @@ import asyncio
 import json
 import sqlite3
 from collections.abc import Awaitable, Callable
+from datetime import datetime
 from typing import Any
 from urllib.parse import urlencode
 
@@ -13,12 +14,13 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
+from kalyta import deduction
 from kalyta.bot import logic
 from kalyta.bot.app import BotContext, app_listener, publish_commands
 from kalyta.bot.parse import parse_allocation
 from kalyta.ledger import AllocationState, allocation_status, create_person
-from kalyta.transfers import link_own_transfers
-from kalyta.webapp.api import WebApp, add_routes
+from kalyta.transfers import link_own_transfers, process_own_transfers
+from kalyta.webapp.api import WEBAPP_KEY, WebApp, add_routes
 from kalyta.webapp.auth import MAX_AGE, AuthError, sign, verify_init_data
 from tests.bot_helpers import OWNER, T0, FakeBot, allocations, op
 
@@ -348,7 +350,7 @@ def test_top_ups_are_inside_their_payment(conn: sqlite3.Connection, w: dict[str,
     shop = op(conn, w["card"], "p1", T0, -22_707)
     child = op(conn, w["card"], "c1", T0 + 1, -293)
     op(conn, w["save"], "j1", T0 + 2, 293, description="До 10₴")
-    link_own_transfers(conn)
+    process_own_transfers(conn)
 
     async def scenario(client: TestClient) -> None:
         for path in ("/api/txns", "/api/txns?q=до 10"):
@@ -356,6 +358,17 @@ def test_top_ups_are_inside_their_payment(conn: sqlite3.Connection, w: dict[str,
         detail = await get(client, f"/api/txns/{shop}")
         assert [t["id"] for t in detail["top_ups"]] == [child]
         assert (await get(client, f"/api/txns/{child}"))["cause"]["id"] == shop
+
+        # In the fund: one line for the top-ups while the payment is undecided,
+        # then a part of the payment's own line.
+        path = f"/api/funds/{w['personal']}"
+        (event,) = (await get(client, path))["events"]
+        assert (event["txn_id"], event["amount"], event["note"]) == (shop, -293, "на банки")
+        logic.allocate_whole(conn, shop, w["personal"])
+        fund = await get(client, path)
+        (event,) = fund["events"]
+        assert (event["txn_id"], event["amount"], event["top_ups"]) == (shop, -22_707, -293)
+        assert fund["balance"] == fund["opening"] - 23_000
 
     run(conn, scenario)
 
@@ -466,9 +479,71 @@ def test_deduction_from_the_app(conn: sqlite3.Connection, w: dict[str, int]) -> 
         assert data["percent"] == "10"
         assert [e["txn_id"] for e in data["incomes"]] == [second]
         assert [e["txn_id"] for e in data["payments"]] == [paid]
-        assert (await get(client, "/api/deduction?period=week"))["share"] == 5_000
+        assert data["every"] == "month"  # unless chosen
+        await post(client, "/api/deduction", {**body, "every": "fortnight"}, status=400)
+        await post(client, "/api/deduction", {**body, "every": "week"})
+        data = await get(client, "/api/deduction?period=current")
+        assert (data["every"], data["labels"]["current"]) == ("week", "Цей тиждень")
+        assert data["until"] - data["since"] == 7 * 86_400
+        before = await get(client, "/api/deduction?period=previous")
+        assert before["until"] == data["since"]
         assert (await get(client, "/api/deduction?period=all"))["share"] == 15_000
         await get(client, "/api/deduction?period=era", status=400)
 
     run(conn, scenario)
     assert "Після сплати" in logic.deduction_report(conn)
+    assert "Минулий тиждень" in logic.deduction_report(conn)
+
+
+@pytest.mark.parametrize(
+    ("period", "current", "previous"),
+    [
+        ("day", ("2030-01-02", "2030-01-03"), ("2030-01-01", "2030-01-02")),
+        ("week", ("2029-12-31", "2030-01-07"), ("2029-12-24", "2029-12-31")),
+        ("month", ("2030-01-01", "2030-02-01"), ("2029-12-01", "2030-01-01")),
+        ("quarter", ("2030-01-01", "2030-04-01"), ("2029-10-01", "2030-01-01")),
+        ("year", ("2030-01-01", "2031-01-01"), ("2029-01-01", "2030-01-01")),
+    ],
+)
+def test_deduction_periods(
+    period: str, current: tuple[str, str], previous: tuple[str, str]
+) -> None:
+    def at(text: str) -> int:
+        return int(datetime.fromisoformat(text).replace(tzinfo=logic.LOCAL_TZ).timestamp())
+
+    now = at("2030-01-02") + 3_600  # a Wednesday
+    for back, (start, end) in enumerate((current, previous)):
+        assert deduction.period_bounds(period, now, back=back) == (at(start), at(end))
+
+
+def test_fund_screen(conn: sqlite3.Connection, w: dict[str, int]) -> None:
+    txn = op(conn, w["card"], "a1", T0, -5_000)
+    logic.allocate_whole(conn, txn, w["personal"], note="кава")
+
+    async def scenario(client: TestClient) -> None:
+        fund = await get(client, f"/api/funds/{w['personal']}")
+        (event,) = fund["events"]
+        assert (event["txn_id"], event["amount"], event["note"]) == (txn, -5_000, "кава")
+        assert fund["month"] == {"in": 0, "out": -5_000}
+        await get(client, "/api/funds/999", status=404)
+
+    run(conn, scenario)
+
+
+def test_import_from_the_app(conn: sqlite3.Connection, w: dict[str, int]) -> None:
+    op(conn, w["card"], "a1", T0, -5_000)
+    started: list[bool] = []
+
+    async def scenario(client: TestClient) -> None:
+        body = {"since": "2030-01-01", "accounts": [w["card"]]}
+        assert (await get(client, "/api/import"))["available"] is False
+        await post(client, "/api/import", body, status=503)
+        client.app[WEBAPP_KEY].start_import = lambda: started.append(True)
+        await post(client, "/api/import", {**body, "accounts": []}, status=400)
+        data = await post(client, "/api/import", body)
+        assert data["running"] and data["requests_left"] >= 1 and started == [True]
+        await post(client, "/api/import", body, status=400)  # already running
+        data = await post(client, "/api/import", {"stop": True})
+        assert not data["running"] and data["tasks"][0]["status"] == "stopped"
+
+    run(conn, scenario)

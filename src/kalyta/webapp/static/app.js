@@ -160,13 +160,13 @@ const state = {
   todo: null,
   search: { q: '', month: '', open: false, limit: 100 },
   month: thisMonth(),
-  period: 'payment', // of the deduction screen
+  period: 'current', // of the deduction screen
   scroll: 0, // of the tab, to return to after looking at an operation
 };
 let generation = 0;
 
 function open(screen) {
-  if (!state.stack.length) state.scroll = window.scrollY;
+  (state.stack[state.stack.length - 1] || state).scroll = window.scrollY;
   state.stack.push(screen);
   show();
 }
@@ -174,7 +174,7 @@ function open(screen) {
 function back() {
   if (!state.stack.length) return;
   state.stack.pop();
-  show(state.stack.length ? 0 : state.scroll);
+  show((state.stack[state.stack.length - 1] || state).scroll);
 }
 
 function selectTab(id) {
@@ -201,7 +201,11 @@ async function show(scroll = 0) {
   tg('web_app_setup_back_button', { is_visible: Boolean(top) });
   renderTabs();
   const view = document.getElementById('view');
-  view.replaceChildren(h('p', { class: 'muted center' }, 'Завантаження…'));
+  const title = h('span', { class: 'title' });
+  const bar = top
+    ? [h('header', { class: 'navbar' }, h('button', { class: 'back', onclick: back }, '‹ Назад'), title)]
+    : [];
+  view.replaceChildren(...bar, h('p', { class: 'muted center' }, 'Завантаження…'));
   let node;
   try {
     node = top ? await SCREENS[top.kind](top) : await TAB_VIEWS[state.tab]();
@@ -209,9 +213,23 @@ async function show(scroll = 0) {
     node = failure(error);
   }
   if (mine !== generation) return; // the owner moved on meanwhile
-  view.replaceChildren(...(top ? [h('button', { class: 'back', onclick: back }, '‹ Назад'), node] : [node]));
+  view.replaceChildren(...bar, node);
   renderTabs();
   window.scrollTo(0, scroll);
+  if (top) titleOnScroll(node, title);
+}
+
+// As in iOS: the bar takes over the screen's heading once that is scrolled away.
+let headings = null;
+function titleOnScroll(node, title) {
+  if (headings) headings.disconnect();
+  const heading = node.querySelector('.hero .desc');
+  if (!heading) return;
+  title.textContent = heading.textContent;
+  headings = new IntersectionObserver(([entry]) => {
+    title.classList.toggle('shown', !entry.isIntersecting);
+  }, { rootMargin: '-44px 0px 0px 0px' });
+  headings.observe(heading);
 }
 
 function failure(error) {
@@ -235,7 +253,7 @@ function txnList(items) {
     t.status === 'cancelled' ? h('s', null, money(t.amount, true)) : money(t.amount, true)))));
 }
 
-function byDay(items) {
+function byDay(items, list = txnList) {
   const days = [];
   for (const t of items) {
     const label = new Date(t.time * 1000).toLocaleDateString('uk-UA', {
@@ -244,7 +262,7 @@ function byDay(items) {
     if (!days.length || days[days.length - 1].label !== label) days.push({ label, items: [] });
     days[days.length - 1].items.push(t);
   }
-  return days.map((d) => [h('h2', null, d.label), txnList(d.items)]);
+  return days.map((d) => [h('h2', null, d.label), list(d.items)]);
 }
 
 function monthName(value) {
@@ -291,7 +309,10 @@ const TAB_VIEWS = {
   async overview() {
     const data = await api('overview');
     state.todo = data.todo;
-    const funds = h('div', { class: 'list' }, data.funds.map((f) => h('div', { class: 'row' },
+    const funds = h('div', { class: 'list' }, data.funds.map((f) => h('button', {
+      class: 'row',
+      onclick: () => open({ kind: 'fund', id: f.id }),
+    },
       h('span', { class: 'main' }, h('div', { class: 'title' }, (f.emergency ? '🛟 ' : '') + f.name)),
       h('span', { class: 'amount' }, money(f.balance)))));
     const parts = [];
@@ -322,6 +343,12 @@ const TAB_VIEWS = {
       h('div', { class: 'title' }, d ? `${d.name}, ${d.percent}%` : 'Десятина чи благодійність'),
       h('div', { class: 'sub' }, !d ? 'вимкнене' : d.uncategorized ? `без категорії: ${d.uncategorized}` : 'за тиждень, після сплати…')),
     h('span', { class: 'amount' }, due))));
+    parts.push(h('h2', null, 'Дані'), h('div', { class: 'list' }, h('button', {
+      class: 'row',
+      onclick: () => open({ kind: 'import' }),
+    },
+    h('span', { class: 'main' }, h('div', { class: 'title' }, 'Імпортувати старіші платежі'),
+      h('div', { class: 'sub' }, 'історія рахунків із monobank')))));
     return h('div', null, parts);
   },
 
@@ -418,7 +445,136 @@ function showOpen() {
   selectTab('txns');
 }
 
-const PERIODS = [['payment', 'Після сплати'], ['week', '7 днів'], ['month', 'Цей місяць'], ['all', 'Увесь час']];
+SCREENS.fund = async (screen) => {
+  const limit = screen.limit || 100;
+  const f = await api(`funds/${screen.id}?limit=${limit}`);
+  const row = (e) => {
+    const sub = [
+      e.undecided ? 'не розподілено' : e.category,
+      e.note,
+      e.top_ups ? `ще на банки ${money(-e.top_ups)}` : null,
+    ].filter(Boolean).join(' · ');
+    return h(e.txn_id ? 'button' : 'div', {
+      class: 'row', onclick: e.txn_id ? () => open({ kind: 'txn', id: e.txn_id }) : null,
+    },
+    h('span', { class: 'main' }, h('div', { class: 'title' }, e.what || 'Без назви'), sub ? h('div', { class: 'sub' }, sub) : null),
+    h('span', { class: 'amount ' + (e.amount > 0 ? 'plus' : '') }, money(e.amount, true)));
+  };
+  return h('div', null,
+    h('div', { class: 'hero' },
+      h('div', { class: 'desc' }, (f.emergency ? '🛟 ' : '') + f.name),
+      h('div', { class: 'amount' }, money(f.balance)),
+      h('div', { class: 'muted small' }, `Цього місяця: надійшло ${money(f.month.in)}, пішло ${money(-f.month.out)}`)),
+    f.events.length ? byDay(f.events, (items) => h('div', { class: 'list' }, items.map(row)))
+      : h('p', { class: 'empty' }, 'Ще нічого не було'),
+    f.total > f.events.length ? h('button', {
+      class: 'primary',
+      onclick: () => { screen.limit = limit + 100; show(window.scrollY); },
+    }, `Показати ще (${f.events.length} з ${f.total})`)
+      : f.opening ? h('p', { class: 'muted small' }, `До першої операції на рахунках фонду було ${money(f.opening)}`) : null);
+};
+
+// --- importing old history ---------------------------------------------------
+
+const TASK_STATUS = { queued: '⏳', done: '✓', failed: '⚠️', stopped: '⏹' };
+
+SCREENS.import = async () => {
+  const body = h('div');
+  const root = h('div', null,
+    h('div', { class: 'hero' }, h('div', { class: 'desc' }, 'Імпорт старіших платежів')), body);
+  const update = (data) => {
+    body.replaceChildren(importProgress(data, update), data.running ? '' : importForm(data, update));
+    if (data.running) setTimeout(poll, 5000);
+  };
+  async function poll() {
+    if (!root.isConnected) return;
+    try {
+      update(await api('import'));
+    } catch (_) {
+      setTimeout(poll, 15000); // offline for a moment; the import goes on without us
+    }
+  }
+  update(await api('import'));
+  return root;
+};
+
+function importProgress(data, update) {
+  if (!data.tasks.length) {
+    return h('p', { class: 'muted' }, 'Калита завантажить старіші операції з monobank. Сповіщень про них не буде, у «Розподіл» давні не потраплять, баланси не зміняться. Розподіляти їх можна вибірково: «Операції» → «Нерозподілені».');
+  }
+  const found = data.tasks.reduce((sum, t) => sum + t.operations, 0);
+  const stopped = data.tasks.some((t) => t.status === 'stopped');
+  const stop = h('button', {
+    class: 'primary',
+    onclick: async () => {
+      stop.disabled = true;
+      try { update(await api('import', { stop: true })); } catch (e) { toast('⚠️ ' + e.message); stop.disabled = false; }
+    },
+  }, 'Зупинити');
+  return h('div', null,
+    h('h2', null, data.running ? 'Триває' : stopped ? 'Зупинено' : 'Останній імпорт'),
+    data.running ? h('p', { class: 'small' }, `Лишилось щонайменше ${duration(data.requests_left)}. Застосунок можна закрити: коли все буде готово, бот напише.`) : null,
+    h('div', { class: 'list' }, data.tasks.map((t) => {
+      const share = Math.round(((t.started_from - t.done_to) / (t.started_from - t.since)) * 100);
+      return h('div', { class: 'row' },
+        h('span', { class: 'main' },
+          h('div', { class: 'title' }, `${TASK_STATUS[t.status]} ${t.account}`),
+          h('div', { class: 'sub' }, t.error || `є з ${when(t.done_to, true)} · нових: ${t.operations}`)),
+        h('span', { class: 'amount muted' }, `${share}%`));
+    })),
+    h('p', { class: 'muted small' }, `Нових операцій: ${found}.`),
+    data.running ? stop : null);
+}
+
+function duration(minutes) {
+  return minutes < 60 ? `${minutes} хв` : `${Math.floor(minutes / 60)} год ${minutes % 60} хв`;
+}
+
+function importForm(data, update) {
+  if (!data.available) return h('p', { class: 'muted' }, 'Імпорт недоступний: на сервері не задано MONO_TOKEN.');
+  const error = h('div', { class: 'error', hidden: true });
+  const since = h('input', { type: 'date', value: `${thisMonth().slice(0, 4)}-01-01`, min: '2017-01-01', max: isoDay(Date.now() / 1000) });
+  const boxes = data.accounts.map((a) => ({ a, box: h('input', { type: 'checkbox', checked: true }) }));
+  const estimate = h('p', { class: 'muted small' });
+  const start = h('button', { class: 'primary' }, 'Імпортувати');
+  const chosen = () => boxes.filter((b) => b.box.checked).map((b) => b.a);
+  function refresh() {
+    const from = Date.parse(since.value) / 1000;
+    const now = Date.now() / 1000;
+    const minutes = Number.isNaN(from) ? 0 : chosen()
+      .reduce((sum, a) => sum + Math.max(0, Math.ceil(((a.known_from || now) - from) / data.window)), 0);
+    estimate.textContent = minutes
+      ? `Приблизно ${duration(minutes)}: monobank дозволяє один запит на хвилину, запит — це місяць одного рахунку.`
+      : 'За цей час уже все завантажено.';
+    start.disabled = !minutes;
+  }
+  since.addEventListener('input', refresh);
+  for (const b of boxes) b.box.addEventListener('change', refresh);
+  start.addEventListener('click', async () => {
+    start.disabled = true;
+    error.hidden = true;
+    try {
+      update(await api('import', { since: since.value, accounts: chosen().map((a) => a.id) }));
+      haptic('success');
+    } catch (e) {
+      error.textContent = '⚠️ ' + e.message;
+      error.hidden = false;
+      start.disabled = false;
+    }
+  });
+  refresh();
+  return h('div', null,
+    h('h2', null, 'Завантажити з'),
+    h('div', { class: 'card form' }, since),
+    h('h2', null, 'Рахунки'),
+    h('div', { class: 'list' }, boxes.map(({ a, box }) => h('label', { class: 'row' }, box,
+      h('span', { class: 'main' }, h('div', { class: 'title' }, a.name),
+        h('div', { class: 'sub' }, a.known_from ? `є з ${when(a.known_from, true)} · операцій: ${a.operations}` : 'ще нічого не завантажено'))))),
+    h('p', { class: 'muted small' }, 'Картки й банки краще разом: тоді перекази між ними розпізнаються самі.'),
+    estimate, start, error);
+}
+
+const EVERY = [['day', 'Щодня'], ['week', 'Щотижня'], ['month', 'Щомісяця'], ['quarter', 'Щокварталу'], ['year', 'Щороку']];
 
 SCREENS.deduction = async () => {
   const d = await api('deduction?period=' + state.period);
@@ -426,7 +582,7 @@ SCREENS.deduction = async () => {
     return h('div', null,
       h('div', { class: 'hero' }, h('div', { class: 'desc' }, 'Відрахування з доходу')),
       h('p', { class: 'muted' }, 'Частка доходу на десятину, благодійність чи заощадження. Калита рахує, скільки набігло й скільки вже сплачено. Враховуються надходження в категоріях доходу (робота, донати, подаровані гроші), а не перекази від людей у борг.'),
-      deductionForm({ name: 'Десятина', percent: '10', since: `${thisMonth()}-01` }));
+      deductionForm({ name: 'Десятина', percent: '10', every: 'month', since: `${thisMonth()}-01` }));
   }
   const entry = (e, right) => h('button', { class: 'row', onclick: () => open({ kind: 'txn', id: e.txn_id }) },
     h('span', { class: 'main' },
@@ -445,20 +601,23 @@ SCREENS.deduction = async () => {
       h('div', { class: 'list' }, d.uncategorized.map((e) => entry(e))),
     ] : null,
     h('h2', null, 'Скільки набігло'),
-    h('div', { class: 'chips' }, PERIODS.map(([id, label]) => h('button', {
+    h('div', { class: 'chips' }, [
+      ['current', d.labels.current], ['previous', d.labels.previous], ['payment', 'Після сплати'], ['all', 'Увесь час'],
+    ].map(([id, label]) => h('button', {
       class: 'chip' + (id === state.period ? ' on' : ''),
       'aria-pressed': String(id === state.period),
       onclick: () => { state.period = id; show(window.scrollY); },
     }, label))),
     h('div', { class: 'card spaced' },
       h('strong', null, money(d.share)),
-      h('div', { class: 'muted small' }, `з доходу ${money(d.income)} від ${when(d.since, true)}`)),
+      h('div', { class: 'muted small' }, `з доходу ${money(d.income)}, `
+        + (d.until ? `${when(d.since, true)} – ${when(Math.max(d.since, d.until - 1), true)}` : `від ${when(d.since, true)}`))),
     d.incomes.length ? h('div', { class: 'list' }, d.incomes.map((e) => entry(e, money(e.share)))) : null,
     h('h2', null, 'Сплати'),
     d.payments.length ? h('div', { class: 'list' }, d.payments.map((e) => entry(e))) : null,
     h('p', { class: 'muted small' }, `Сплата — це витрата з категорією #${d.tag}.`),
-    h('details', null, h('summary', null, 'Змінити відсоток чи дату початку'),
-      deductionForm({ name: d.name, percent: d.percent, since: isoDay(d.started) })));
+    h('details', null, h('summary', null, 'Змінити відсоток, період чи дату початку'),
+      deductionForm({ name: d.name, percent: d.percent, every: d.every, since: isoDay(d.started) })));
 };
 
 function isoDay(seconds) {
@@ -469,6 +628,7 @@ function deductionForm(values) {
   const error = h('div', { class: 'error', hidden: true });
   const name = h('input', { value: values.name, maxlength: 100 });
   const percent = h('input', { value: values.percent, inputmode: 'decimal' });
+  const every = h('select', null, EVERY.map(([id, label]) => h('option', { value: id, selected: id === values.every }, label)));
   const since = h('input', { type: 'date', value: values.since });
   const save = h('button', {
     class: 'primary',
@@ -476,7 +636,7 @@ function deductionForm(values) {
       save.disabled = true;
       error.hidden = true;
       try {
-        await api('deduction', { name: name.value, percent: percent.value, since: since.value });
+        await api('deduction', { name: name.value, percent: percent.value, every: every.value, since: since.value });
         haptic('success');
         toast('✓ Збережено');
         show();
@@ -490,6 +650,7 @@ function deductionForm(values) {
   return h('div', { class: 'card form' },
     h('label', null, 'Назва', name),
     h('label', null, 'Відсоток', percent),
+    h('label', null, 'Як часто сплачуєте', every),
     h('label', null, 'Рахувати доходи з', since),
     save, error);
 }

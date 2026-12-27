@@ -11,10 +11,24 @@ from __future__ import annotations
 
 import sqlite3
 from dataclasses import dataclass
+from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
+from zoneinfo import ZoneInfo
 
 from kalyta.db import transaction
 from kalyta.ledger import CategoryKind, LedgerError, self_person
+
+LOCAL_TZ = ZoneInfo("Europe/Kyiv")
+
+# How often the owner pays it: name -> what the current and the previous one are called.
+PERIODS = {
+    "day": ("Сьогодні", "Вчора"),
+    "week": ("Цей тиждень", "Минулий тиждень"),
+    "month": ("Цей місяць", "Минулий місяць"),
+    "quarter": ("Цей квартал", "Минулий квартал"),
+    "year": ("Цей рік", "Минулий рік"),
+}
+DEFAULT_PERIOD = "month"
 
 _KEYS = ("deduction.name", "deduction.percent", "deduction.since")
 
@@ -24,6 +38,7 @@ class DeductionConfig:
     name: str
     basis_points: int  # 10 % = 1000
     since: int  # unix time; income before it does not count
+    period: str = DEFAULT_PERIOD
 
     @property
     def percent(self) -> str:
@@ -60,18 +75,50 @@ def config(conn: sqlite3.Connection) -> DeductionConfig | None:
     )
     if len(values) != len(_KEYS):
         return None
+    row = conn.execute("SELECT value FROM setting WHERE key = 'deduction.period'").fetchone()
     return DeductionConfig(
-        values["deduction.name"], int(values["deduction.percent"]), int(values["deduction.since"])
+        values["deduction.name"],
+        int(values["deduction.percent"]),
+        int(values["deduction.since"]),
+        row[0] if row is not None else DEFAULT_PERIOD,
     )
 
 
-def enable(conn: sqlite3.Connection, name: str, basis_points: int, *, since: int) -> int:
-    """Turn the deduction on; its payments go under a category of the same name."""
+def period_bounds(period: str, now: int, *, back: int = 0) -> tuple[int, int]:
+    """[start, end) of the calendar period ``now`` is in, or of the ``back``-th before it.
+
+    Kyiv time; weeks start on Monday.
+    """
+    today = datetime.fromtimestamp(now, LOCAL_TZ).date()
+    if period in ("day", "week"):
+        days = 1 if period == "day" else 7
+        first = today - timedelta(days=today.weekday() if period == "week" else 0)
+        start, end = first - timedelta(days=days * back), first - timedelta(days=days * (back - 1))
+    else:
+        months = {"month": 1, "quarter": 3, "year": 12}[period]
+        index = (today.year * 12 + today.month - 1) // months - back
+        start, end = (date(i // 12, i % 12 + 1, 1) for i in (index * months, (index + 1) * months))
+    return _midnight(start), _midnight(end)
+
+
+def _midnight(day: date) -> int:
+    return int(datetime(day.year, day.month, day.day, tzinfo=LOCAL_TZ).timestamp())
+
+
+def enable(
+    conn: sqlite3.Connection, name: str, basis_points: int, *, since: int, period: str | None = None
+) -> int:
+    """Turn the deduction on; its payments go under a category of the same name.
+
+    ``period`` None keeps the one set before.
+    """
     cleaned = " ".join(name.split())
     if not cleaned:
         raise LedgerError("deduction name must not be empty")
     if not 0 < basis_points <= 10_000:
         raise LedgerError("percentage must be in (0, 100]")
+    if period is not None and period not in PERIODS:
+        raise LedgerError(f"unknown period {period!r}")
     with transaction(conn):
         conn.execute("UPDATE category SET deduction = 0 WHERE deduction = 1")
         row = conn.execute("SELECT id, kind FROM category WHERE name = ?", (cleaned,)).fetchone()
@@ -87,7 +134,10 @@ def enable(conn: sqlite3.Connection, name: str, basis_points: int, *, since: int
         conn.executemany(
             "INSERT INTO setting (key, value) VALUES (?, ?)"
             " ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-            zip(_KEYS, (cleaned, str(basis_points), str(since)), strict=True),
+            [
+                *zip(_KEYS, (cleaned, str(basis_points), str(since)), strict=True),
+                *([("deduction.period", period)] if period is not None else []),
+            ],
         )
     assert category_id is not None
     return int(category_id)
@@ -140,10 +190,16 @@ def _entries(conn: sqlite3.Connection, query: str, args: tuple[int, ...]) -> lis
     return [Entry(r["id"], r["time"], r["description"], r["note"], r["amount"]) for r in rows]
 
 
-def incomes(conn: sqlite3.Connection, cfg: DeductionConfig, *, since: int = 0) -> list[Entry]:
-    """Counted incomes from ``since`` on (never before the deduction started), latest first."""
+def incomes(
+    conn: sqlite3.Connection, cfg: DeductionConfig, *, since: int = 0, until: int | None = None
+) -> list[Entry]:
+    """Counted incomes in [since, until), never before the deduction started; latest first."""
     me = self_person(conn)
-    return _entries(conn, _OWN_INCOME + " AND c.counted = 1", (me or 0, max(since, cfg.since)))
+    return _entries(
+        conn,
+        _OWN_INCOME + " AND c.counted = 1 AND t.time < ?",
+        (me or 0, max(since, cfg.since), 1 << 62 if until is None else until),
+    )
 
 
 def uncategorized(conn: sqlite3.Connection, cfg: DeductionConfig) -> list[Entry]:

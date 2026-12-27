@@ -118,11 +118,12 @@ button.row:active { background: var(--sep); }
 .chip.on, .chip.tag.on { background: var(--button); color: var(--button-text); }
 .card.spaced { margin-top: 10px; }
 .form label { display: block; font-size: 13px; color: var(--hint); margin-bottom: 10px; }
-.form label input { margin-top: 4px; font-size: 16px; }
+.form label input, .form label select { margin-top: 4px; font-size: 16px; }
 .chip:disabled, .primary:disabled { opacity: 0.5; }
 
-textarea, input {
+textarea, input, .form select {
   width: 100%;
+  min-width: 0;
   border: 1px solid var(--sep);
   border-radius: 10px;
   padding: 10px 12px;
@@ -130,6 +131,19 @@ textarea, input {
   color: var(--text);
   font: inherit;
 }
+
+/* iOS gives a date field its own width and centres it; make it like the others. */
+input[type="date"] {
+  -webkit-appearance: none;
+  appearance: none;
+  display: block;
+  max-width: 100%;
+  min-height: 44px;
+}
+
+input[type="date"]::-webkit-date-and-time-value { text-align: left; }
+
+input[type="checkbox"] { width: 20px; height: 20px; min-width: 20px; margin: 0; flex: none; accent-color: var(--button); }
 
 textarea { resize: vertical; min-height: 64px; }
 
@@ -155,12 +169,43 @@ textarea { resize: vertical; min-height: 64px; }
 
 .error .chips { margin-top: 8px; }
 
+/* Stays while scrolling; the negative margins undo the padding of main. */
+.navbar {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: grid;
+  grid-template-columns: 1fr minmax(0, 2fr) 1fr;
+  align-items: center;
+  min-height: 44px;
+  margin: -12px -12px 0;
+  padding: 0 12px;
+  background: var(--secondary);
+  background: color-mix(in srgb, var(--secondary) 85%, transparent);
+  -webkit-backdrop-filter: blur(16px);
+  backdrop-filter: blur(16px);
+}
+
+.navbar .title {
+  text-align: center;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  opacity: 0;
+  transition: opacity 0.15s;
+}
+
+.navbar .title.shown { opacity: 1; }
+
 .back {
+  justify-self: start;
   border: 0;
   background: none;
   color: var(--link);
   font: inherit;
-  padding: 4px 0;
+  padding: 10px 12px 10px 0;
+  white-space: nowrap;
 }
 
 .toolbar { display: flex; gap: 8px; margin-bottom: 10px; }
