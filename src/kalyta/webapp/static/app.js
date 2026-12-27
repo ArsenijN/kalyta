@@ -177,6 +177,7 @@ const state = {
   scroll: 0, // of the tab, to return to after looking at an operation
 };
 let generation = 0;
+let shown = null; // the screen or tab on display
 
 function open(screen) {
   (state.stack[state.stack.length - 1] || state).scroll = window.scrollY;
@@ -218,14 +219,23 @@ async function show(scroll = 0) {
   const bar = top
     ? [h('header', { class: 'navbar' }, h('button', { class: 'back', onclick: back }, '‹ Назад'), title)]
     : [];
-  view.replaceChildren(...bar, h('p', { class: 'muted center' }, 'Завантаження…'));
+  // The old content stays until the new one is here, so nothing blinks; it does
+  // not take taps meanwhile. Only a slow move to another screen says so.
+  const key = top || state.tab;
+  view.classList.add('busy');
+  const slow = key === shown ? 0 : setTimeout(() => {
+    if (mine === generation) view.replaceChildren(...bar, h('p', { class: 'muted center' }, 'Завантаження…'));
+  }, 300);
   let node;
   try {
     node = top ? await SCREENS[top.kind](top) : await TAB_VIEWS[state.tab]();
   } catch (error) {
     node = failure(error);
   }
+  clearTimeout(slow);
   if (mine !== generation) return; // the owner moved on meanwhile
+  view.classList.remove('busy');
+  shown = key;
   view.replaceChildren(...bar, node);
   renderTabs();
   window.scrollTo(0, scroll);
@@ -762,6 +772,8 @@ function txnScreen(data, screen) {
   const part = t.status !== 'balanced' ? null : t.allocations.find((a) => a.id === screen.part)
     || t.allocations.find((a) => !a.category) || t.allocations[0];
   const split = t.allocations.length > 1;
+  const partLine = h('div', { class: 'sub' }, part ? describePart(part) : null);
+  const noteSaved = (value) => { if (part) partLine.textContent = describePart({ ...part, note: value }); };
   const under = state.stack[state.stack.length - 2];
   const fromStatement = under && under.kind === 'statement';
   const parts = [
@@ -800,7 +812,7 @@ function txnScreen(data, screen) {
     },
       h('span', { class: 'main' },
         h('div', { class: 'title' }, (a.settlement ? '👤 ' : '') + a.label),
-        h('div', { class: 'sub' }, [a.category, a.beneficiary, a.note].filter(Boolean).join(' · '))),
+        a === part ? partLine : h('div', { class: 'sub' }, describePart(a))),
       h('span', { class: 'amount' }, money(Math.abs(a.amount)))))));
     if (split) parts.push(h('p', { class: 'muted small' }, 'Торкніться частини, щоб змінити її коментар чи категорію.'));
     for (const s of t.settlements) {
@@ -808,7 +820,7 @@ function txnScreen(data, screen) {
       parts.push(h('p', { class: 'small' }, `👤 ${s.person}: ${line}`));
     }
   }
-  if (t.status !== 'cancelled') parts.push(allocationForm(data, part, screen));
+  if (t.status !== 'cancelled') parts.push(allocationForm(data, part, screen, noteSaved));
   if (data.top_ups.length) {
     parts.push(h('h2', null, 'На банки з цього платежу'), h('div', { class: 'list' }, data.top_ups.map((c) => h('button', {
       class: 'row',
@@ -822,12 +834,18 @@ function txnScreen(data, screen) {
   return h('div', null, parts);
 }
 
-function allocationForm(data, part, screen) {
+function describePart(a) {
+  return [a.category, a.beneficiary, a.note].filter(Boolean).join(' · ');
+}
+
+function allocationForm(data, part, screen, noteSaved) {
   const folds = screen.folds || (screen.folds = {});
   const t = data.txn;
   const balanced = t.status === 'balanced';
   const error = h('div', { class: 'error', hidden: true });
-  const input = h('textarea', { rows: 2, placeholder: 'хто або фонд, сума, коментар' });
+  // The current split, to be corrected rather than typed again.
+  const input = h('textarea', { rows: Math.max(2, t.allocations.length + 1), placeholder: 'хто або фонд, сума, коментар' });
+  input.value = data.text;
   const single = part || (t.allocations.length === 1 ? t.allocations[0] : null);
   const partId = part && t.allocations.length > 1 ? part.id : undefined;
   const of = partId ? `: ${part.note || part.label}, ${money(Math.abs(part.amount))}` : '';
@@ -837,15 +855,17 @@ function allocationForm(data, part, screen) {
   });
   let chosen = null; // the category to send along with a fund
   const controls = [];
+  let saving = Promise.resolve();
 
   async function submit(body) {
     for (const el of controls) el.disabled = true;
     error.hidden = true;
     try {
+      await saving; // a comment just typed goes first
       await api(`txns/${t.id}/allocate`, body);
       haptic('success');
-      screen.folds = {}; // decided: back to the short view
-      await afterAllocation(t.id, balanced);
+      if (!(balanced && body.tag)) screen.folds = {}; // decided: back to the short view
+      await afterAllocation(t.id, balanced, balanced && body.tag ? window.scrollY : 0);
     } catch (e) {
       haptic('error');
       explain(e, body);
@@ -856,7 +876,19 @@ function allocationForm(data, part, screen) {
 
   function explain(e, body) {
     const unknown = e instanceof ApiError && e.data && e.data.unknown;
+    const missing = e instanceof ApiError && e.data && e.data.missing;
     const offers = [];
+    if (missing) {
+      for (const c of missing.choices) {
+        offers.push(h('button', {
+          class: 'chip',
+          onclick: () => {
+            input.value = `${input.value.trimEnd()}\n${c.text}`;
+            submit({ ...body, text: input.value });
+          },
+        }, c.label));
+      }
+    }
     if (unknown) {
       const options = unknown.kind === 'category'
         ? [['category', `➕ Нова категорія «${unknown.name}»`]]
@@ -882,6 +914,7 @@ function allocationForm(data, part, screen) {
       unknown && unknown.kind !== 'category'
         ? h('div', { class: 'muted small' }, 'Фонд — гроші з певною метою. Людина — розрахунок «хто кому винен» із нею.')
         : null,
+      missing ? h('div', null, `Куди записати решту ${money(missing.amount)}? Або допишіть її новим рядком.`) : null,
       offers.length ? h('div', { class: 'chips' }, offers) : null));
     error.hidden = false;
     error.scrollIntoView({ block: 'nearest' });
@@ -942,14 +975,45 @@ function allocationForm(data, part, screen) {
 
   const split = [
     input,
-    h('p', { class: 'muted small' }, 'Борг чи гроші людини — її ім\u2019я. Частини — через «;» або з нового рядка. Замість суми можна відсоток: 50%. Частина без суми забирає решту, «я» — ваша. Категорія частини — #хештегом.'),
+    h('p', { class: 'muted small' }, 'Кожна частина — з нового рядка: хто або фонд, сума, коментар. Борг чи гроші людини — її ім\u2019я. Замість суми можна відсоток: 50%. Частина без суми забирає решту, «я» — ваша. Категорія частини — #хештегом.'),
     send,
   ];
+  // The comment is saved alone and without leaving or redrawing the screen, so
+  // that the chosen category and a half-written split are not lost.
+  let saved = note.value.trim();
+  const keep = h('button', { class: 'primary', disabled: true }, 'Зберегти коментар');
+  const refresh = () => { keep.disabled = note.value.trim() === saved; };
+  async function keepNote() {
+    const value = note.value.trim();
+    if (value === saved) return;
+    const before = saved;
+    saved = value; // the tap that took the focus away may ask for the same
+    refresh();
+    try {
+      const result = await api(`txns/${t.id}/allocate`, { note: value, part: partId });
+      if (input.value === data.text) input.value = result.text;
+      data.text = result.text;
+      noteSaved(value);
+      toast('✓ Коментар збережено');
+    } catch (e) {
+      saved = before;
+      haptic('error');
+      explain(e, { note: value });
+    }
+    refresh();
+  }
+  const save = () => { saving = saving.then(keepNote); };
+  keep.addEventListener('click', save);
+  note.addEventListener('input', refresh);
+  // Leaving the field: the check mark above the iOS keyboard only does this, it sends no Enter.
+  note.addEventListener('change', save);
+  note.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.isComposing) note.blur();
+  });
+
   if (balanced) {
-    const save = h('button', { class: 'primary', onclick: () => submit({ note: note.value.trim(), part: partId }) }, 'Зберегти коментар');
-    controls.push(save);
     return h('div', null,
-      h('h2', null, 'Коментар' + of), note, save,
+      h('h2', null, 'Коментар' + of), note, keep,
       error,
       h('h2', null, 'Категорія' + of), h('div', { class: 'chips' }, tags),
       fold(folds, 'split', 'Розподілити інакше', false,
@@ -957,35 +1021,6 @@ function allocationForm(data, part, screen) {
         h('h2', null, 'Уся сума'), h('div', { class: 'chips' }, funds),
         h('h2', null, 'Або частинами'), split));
   }
-  // The note alone, before deciding whose money it was: stay on this screen,
-  // so that the chosen category and a half-written split are not lost.
-  let saved = note.value.trim();
-  const keep = h('button', { class: 'primary', disabled: true }, 'Зберегти коментар');
-  const refresh = () => { keep.disabled = note.value.trim() === saved; };
-  async function keepNote() {
-    const value = note.value.trim();
-    if (value === saved) return;
-    keep.disabled = true;
-    error.hidden = true;
-    try {
-      await api(`txns/${t.id}/allocate`, { note: value });
-      saved = value;
-      haptic('success');
-      toast('✓ Коментар збережено');
-    } catch (e) {
-      haptic('error');
-      explain(e, { note: value });
-    }
-    refresh();
-  }
-  keep.addEventListener('click', keepNote);
-  note.addEventListener('input', refresh);
-  note.addEventListener('keydown', (e) => {
-    if (e.key !== 'Enter' || e.isComposing) return;
-    e.preventDefault();
-    note.blur();
-    keepNote();
-  });
   return h('div', null,
     proposal ? [h('h2', null, 'Як у коментарі до платежу'), proposal] : null,
     h('h2', null, 'Коментар'), note, keep,
@@ -995,10 +1030,10 @@ function allocationForm(data, part, screen) {
     fold(folds, 'split', 'Розбити на частини', false, split));
 }
 
-async function afterAllocation(txnId, wasBalanced) {
+async function afterAllocation(txnId, wasBalanced, scroll) {
   if (wasBalanced || state.tab !== 'todo') {
     toast('✓ Збережено');
-    show();
+    show(scroll);
     return;
   }
   // Working through the queue: straight on to the next one.

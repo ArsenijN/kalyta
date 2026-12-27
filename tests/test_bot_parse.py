@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from kalyta.bot.parse import ParseError, TextPart, parse_allocation, parse_comment
+from kalyta.bot.parse import ParseError, TextPart, parse_allocation, parse_comment, quote
 from kalyta.money import format_money, parse_amount
 
 
@@ -129,3 +129,17 @@ def test_a_comment_takes_the_rest_next_to_other_parts() -> None:
 )
 def test_comment_that_spells_out_a_split(text: str, parts: list[tuple[str, int]]) -> None:
     assert parse_comment(text) == parts
+
+
+def test_quotes_hold_plain_text() -> None:
+    parts = parse_allocation('я 100 "2 кави, булочка #1"; "Відпустка 2026" 50; “Мрія, ні”: “а;б”')
+    assert [(p.name, p.amount, p.note, p.tag) for p in parts] == [
+        ("я", 10_000, "2 кави, булочка #1", None),
+        ("Відпустка 2026", 5_000, None, None),
+        ("Мрія, ні", None, "а;б", None),
+    ]
+    assert quote("за квитки 2") == "за квитки 2"
+    assert quote("2 кави, булочка") == '"2 кави, булочка"'
+    assert quote("Відпустка 2026", name=True) == '"Відпустка 2026"'
+    with pytest.raises(ParseError, match="Відпустка 2026"):
+        parse_allocation('"Відпустка 2026" 0')

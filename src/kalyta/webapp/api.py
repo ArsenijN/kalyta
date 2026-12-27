@@ -25,7 +25,7 @@ from aiohttp import web
 
 from kalyta import deduction, history
 from kalyta.bot import logic
-from kalyta.bot.parse import ParseError, parse_allocation
+from kalyta.bot.parse import MissingPartError, ParseError, parse_allocation
 from kalyta.categories import categories, get_category, set_counted
 from kalyta.ledger import (
     FUND_CURRENCY,
@@ -327,6 +327,7 @@ async def _txn(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any]
     proposal = logic.comment_split(conn, view.id)
     return {
         "txn": _txn_json(view),
+        "text": logic.allocation_text(conn, view.id),
         "proposal": logic.comment_split_label(conn, proposal) if proposal else None,
         "choices": choices,
         "categories": tags,
@@ -397,12 +398,16 @@ async def _allocate(request: web.Request, conn: sqlite3.Connection) -> dict[str,
                 "kind": exc.kind,
             },
         ) from None
+    except MissingPartError as exc:
+        choices = [{"label": a, "text": b} for a, b in logic.remainder_choices(conn)]
+        missing = {"amount": exc.missing, "choices": choices}
+        raise ApiError(400, str(exc), missing=missing) from None
     except (ParseError, LedgerError) as exc:
         raise ApiError(400, str(exc)) from None
     request.app[WEBAPP_KEY].on_allocated(view.id)
     updated = logic.load_txn(conn, view.id)
     assert updated is not None
-    return {"txn": _txn_json(updated)}
+    return {"txn": _txn_json(updated), "text": logic.allocation_text(conn, view.id)}
 
 
 async def _add_name(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:

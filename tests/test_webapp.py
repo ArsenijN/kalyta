@@ -18,7 +18,13 @@ from kalyta import deduction
 from kalyta.bot import logic
 from kalyta.bot.app import BotContext, app_listener, publish_commands
 from kalyta.bot.parse import parse_allocation
-from kalyta.ledger import AllocationState, allocation_status, create_person
+from kalyta.ledger import (
+    AllocationState,
+    FundKind,
+    allocation_status,
+    create_fund,
+    create_person,
+)
 from kalyta.settlements import record_debt
 from kalyta.transfers import link_own_transfers, process_own_transfers
 from kalyta.webapp.api import WEBAPP_KEY, WebApp, add_routes
@@ -663,3 +669,51 @@ def test_person_history_leads_to_the_operations(
         assert [(e["txn_id"], e["amount"]) for e in events] == [(None, 1_000), (txn, -2_000)]
 
     run(conn, scenario)
+
+
+def test_current_split_as_text_reads_back_the_same(
+    conn: sqlite3.Connection, w: dict[str, int]
+) -> None:
+    create_fund(conn, "Відпустка 2026", w["me"], FundKind.TARGET)
+    txn = op(conn, w["card"], "a1", T0, -22_675)
+    text = (
+        'я 100,50 "2 кави, булочка" #Кафе\n"Відпустка 2026" 50 #Продукти\n'
+        "Чорний день! 26,25 ремонт #Дім\nТітка 50 хліб #Продукти"
+    )
+
+    async def scenario(client: TestClient) -> None:
+        url = f"/api/txns/{txn}"
+        assert (await get(client, url))["text"] == ""
+        done = await post(client, url + "/allocate", {"text": text})
+        assert done["text"] == text
+        again = await post(client, url + "/allocate", {"text": done["text"]})
+        assert again["text"] == text
+        # Something is left over: the answer says who may take it.
+        body = {"text": "Тітка 50 хліб"}
+        missing = (await post(client, url + "/allocate", body, status=400))["missing"]
+        assert missing["amount"] == 17_675
+        choices = {c["label"]: c["text"] for c in missing["choices"]}
+        assert choices["Відпустка 2026"] == '"Відпустка 2026"' and "👤 Тітка" in choices
+        assert choices["Особисті"] == "я" and "Чорний день" not in choices
+        body = {"text": "Тітка 50 хліб\n" + choices["Відпустка 2026"]}
+        assert (await post(client, url + "/allocate", body))["text"].endswith("176,75 #Продукти")
+
+    run(conn, scenario)
+
+
+def test_note_moves_with_the_money(conn: sqlite3.Connection, w: dict[str, int]) -> None:
+    txn = op(conn, w["card"], "a1", T0, -10_000)
+
+    def notes() -> list[str | None]:
+        return [a[3] for a in allocations(conn, txn)]
+
+    logic.allocate_whole(conn, txn, w["personal"], note="музика")
+    logic.allocate_text(conn, txn, parse_allocation("тітка"))
+    assert notes() == ["музика"]
+    logic.allocate_text(conn, txn, parse_allocation("тітка 50; я"))
+    assert notes() == ["музика", "музика"]
+    logic.allocate_text(conn, txn, parse_allocation("тітка 40; я"))  # removed on purpose
+    assert notes() == [None, None]
+    logic.allocate_whole(conn, txn, w["personal"], note="інше")
+    logic.allocate_whole(conn, txn, w["brakes"])
+    assert notes() == ["інше"]

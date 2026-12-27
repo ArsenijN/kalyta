@@ -15,7 +15,7 @@ from enum import StrEnum
 from zoneinfo import ZoneInfo
 
 from kalyta import deduction, history
-from kalyta.bot.parse import ParseError, TextPart, parse_comment
+from kalyta.bot.parse import MissingPartError, ParseError, TextPart, parse_comment, quote
 from kalyta.categories import (
     AmbiguousCategoryError,
     CategoryNotFoundError,
@@ -464,7 +464,72 @@ def allocate_whole(
         if owner is not None and (owner[1] or owner[0] == self_person(conn)):
             beneficiary = owner[0]
     category = None if tag is None else _resolve_category(conn, tag, amount)
-    apply(conn, txn_id, [AllocationPart(amount, fund_id, beneficiary, category, note=note)])
+    parts = [AllocationPart(amount, fund_id, beneficiary, category, note=note)]
+    apply(conn, txn_id, _keep_note(conn, txn_id, parts))
+
+
+def _keep_note(
+    conn: sqlite3.Connection, txn_id: int, parts: Sequence[AllocationPart]
+) -> list[AllocationPart]:
+    """Moving a transaction to other funds or people keeps its note, unless a new one is given.
+
+    With the same funds a missing note was removed on purpose.
+    """
+    old = conn.execute(
+        "SELECT fund_id, note FROM allocation WHERE txn_id = ?", (txn_id,)
+    ).fetchall()
+    notes = {r["note"] for r in old}
+    if (
+        len(notes) != 1
+        or None in notes
+        or any(p.note for p in parts)
+        or {r["fund_id"] for r in old} == {p.fund_id for p in parts}
+    ):
+        return list(parts)
+    (note,) = notes
+    return [replace(p, note=note) for p in parts]
+
+
+def allocation_text(conn: sqlite3.Connection, txn_id: int) -> str:
+    """The current allocation as text to edit: a line per part, read back the same."""
+    personal = personal_fund(conn)
+    lines = []
+    for r in conn.execute(
+        "SELECT al.amount, al.fund_id, al.note, f.name AS fund, f.is_settlement, f.is_emergency,"
+        " o.name AS owner, c.name AS category"
+        " FROM allocation al JOIN fund f ON f.id = al.fund_id JOIN person o ON o.id = f.owner_id"
+        " LEFT JOIN category c ON c.id = al.category_id WHERE al.txn_id = ? ORDER BY al.id",
+        (txn_id,),
+    ):
+        if r["fund_id"] == personal:
+            name = "я"
+        else:
+            name = quote(r["owner"] if r["is_settlement"] else r["fund"], name=True)
+        whole, frac = divmod(abs(int(r["amount"])), 100)
+        words = [
+            name + ("!" if r["is_emergency"] else ""),  # it was confirmed before
+            f"{whole},{frac:02d}" if frac else str(whole),
+            quote(r["note"]) if r["note"] else "",
+            "#" + _tag(r["category"]) if r["category"] else "",
+        ]
+        lines.append(" ".join(w for w in words if w))
+    return "\n".join(lines)
+
+
+def remainder_choices(conn: sqlite3.Connection) -> list[tuple[str, str]]:
+    """Who or what may take the rest of an amount: label, and the line that says so."""
+    personal, me = personal_fund(conn), self_person(conn)
+    funds = [
+        (f.name, "я" if f.id == personal else quote(f.name, name=True))
+        for f in fund_choices(conn)
+        if not f.emergency
+    ]
+    people = [
+        (f"👤 {name}", quote(name, name=True))
+        for person, name in sorted(_people(conn), key=lambda p: p[1].casefold())
+        if person != me
+    ]
+    return funds + people
 
 
 def annotate(
@@ -516,7 +581,7 @@ def allocate_text(conn: sqlite3.Connection, txn_id: int, parts: Sequence[TextPar
     # One transaction: a settlement opened while resolving names is rolled back
     # with the rest if the text turns out to be wrong.
     with transaction(conn):
-        apply(conn, txn_id, resolve_parts(conn, amount, parts))
+        apply(conn, txn_id, _keep_note(conn, txn_id, resolve_parts(conn, amount, parts)))
 
 
 def apply(conn: sqlite3.Connection, txn_id: int, parts: Sequence[AllocationPart]) -> None:
@@ -560,11 +625,10 @@ def resolve_parts(
                 f" з {format_money(abs(total))}"
             )
     elif remainder != 0:
-        more_or_less = "бракує" if remainder > 0 else "забагато"
-        raise ParseError(
-            f"Сума частин {format_money(known)}, а операція {format_money(abs(total))}:"
-            f" {more_or_less} {format_money(abs(remainder))}"
-        )
+        sums = f"Сума частин {format_money(known)}, а операція {format_money(abs(total))}"
+        if remainder > 0:
+            raise MissingPartError(f"{sums}: бракує {format_money(remainder)}", remainder)
+        raise ParseError(f"{sums}: забагато {format_money(-remainder)}")
 
     result: list[AllocationPart] = []
     for part in parts:

@@ -14,12 +14,13 @@ ignored. Names may contain digits as long as they are not a plain number.
 A trailing ``!`` on a name confirms an emergency fund.
 A ``#tag`` anywhere in a part sets its category (``_`` for a space); a part
 that is only a tag (``#кафе``) puts the whole transaction under it.
+Anything in double quotes is plain text: ``я 100 "2 кави, булочка"``.
 """
 
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from kalyta.money import parse_amount
 
@@ -33,6 +34,14 @@ _CURRENCY_WORDS = {"грн", "₴", "uah", "гривень", "гривні"}
 
 class ParseError(ValueError):
     """The text is not a valid allocation; the message is shown to the user."""
+
+
+class MissingPartError(ParseError):
+    """The parts do not cover the whole amount."""
+
+    def __init__(self, message: str, missing: int) -> None:
+        super().__init__(message)
+        self.missing = missing  # kopiyky, positive
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,7 +104,44 @@ def _named_note(tokens: list[str]) -> tuple[list[str], list[str]] | None:
     return None
 
 
+_QUOTED = re.compile(r'["“”„]([^"“”„\n]*)["“”„]')
+_HELD = re.compile("\ue000(\\d+)\ue001")
+
+
+def quote(text: str, *, name: bool = False) -> str:
+    """Text for one place of an allocation, in quotes if it would be read as syntax."""
+    text = " ".join(text.split()).replace('"', "'")
+    words = text.split()
+    special = any(c in text for c in ",;#“”„") or (
+        name and (text.endswith(("!", ":")) or any(_is_size(w) or w.endswith(":") for w in words))
+    )
+    if not name and words and words[0].casefold() in _CURRENCY_WORDS:
+        special = True
+    return f'"{text}"' if special else text
+
+
 def parse_allocation(text: str) -> list[TextPart]:
+    held: list[str] = []
+
+    def hold(match: re.Match[str]) -> str:
+        held.append(" ".join(match[1].split()))
+        return f"\ue000{len(held) - 1}\ue001"
+
+    def release(value: str) -> str:
+        return _HELD.sub(lambda m: held[int(m[1])], value)
+
+    text = _QUOTED.sub(hold, re.sub("[\ue000\ue001]", "", text))
+    try:
+        parts = _parse(text)
+    except ParseError as exc:
+        raise ParseError(release(str(exc))) from None
+    return [
+        replace(p, name=release(p.name), note=release(p.note) or None if p.note else None)
+        for p in parts
+    ]
+
+
+def _parse(text: str) -> list[TextPart]:
     parts: list[TextPart] = []
 
     def comment(match: re.Match[str]) -> str:
