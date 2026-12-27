@@ -506,6 +506,15 @@ def test_deduction_from_the_app(conn: sqlite3.Connection, w: dict[str, int]) -> 
         before = await get(client, "/api/deduction?period=previous")
         assert [e["txn_id"] for e in before["incomes"]] == [good]
         assert [e["reason"] for e in before["skipped"]] == ["undecided", "category"]
+        # Counting that category too takes the income in, although it was decided before.
+        (source,) = [s for s in before["sources"] if s["name"] == "Повернення"]
+        assert source["counted"] is False
+        await post(client, "/api/deduction/source", {"id": source["id"], "counted": True})
+        after = await get(client, "/api/deduction?period=previous")
+        assert after["income"] == before["income"] + 3_000
+        await post(client, "/api/deduction/source", {"id": source["id"], "counted": False})
+        await post(client, "/api/deduction/source", {"id": 99_999, "counted": True}, status=404)
+        await post(client, "/api/deduction/source", {"id": "1", "counted": 1}, status=400)
         await post(client, "/api/deduction", {**body, "since": "2030-03-17"})
         early = await get(client, "/api/deduction?period=previous")
         assert early["until"] <= early["started"] and early["incomes"] == []

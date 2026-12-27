@@ -81,6 +81,16 @@ def get_category(conn: sqlite3.Connection, category_id: int) -> Category | None:
     return None if r is None else _from_row(r)
 
 
+def set_counted(conn: sqlite3.Connection, category_id: int, counted: bool) -> None:
+    """Whether an income category counts towards the deduction, past incomes included."""
+    changed = conn.execute(
+        "UPDATE category SET counted = ? WHERE id = ? AND kind = 'income'",
+        (int(counted), category_id),
+    ).rowcount
+    if not changed:
+        raise LedgerError(f"category {category_id} is not an income category")
+
+
 def _clean(typed: str) -> str:
     """Hashtag spelling -> name: "_" stands for a space."""
     return " ".join(typed.replace("_", " ").split())

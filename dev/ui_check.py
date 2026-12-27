@@ -242,6 +242,16 @@ def walk(page: Page, name: str) -> None:
         page.get_by_role("button", name="Зберегти").click()
     page.get_by_role("button", name="Увесь час").click()
     page.wait_for_selector("#view .chip.on:has-text('Увесь час')")
+    page.get_by_text("Які доходи враховуються").click()
+    exchange = page.locator("#view details label", has_text="Обмін готівки").locator("input")
+    before = exchange.is_checked()
+    exchange.click()
+    page.wait_for_function(
+        """was => [...document.querySelectorAll('#view details[open] label')]
+          .some((l) => l.textContent.includes('Обмін готівки')
+            && !l.querySelector('input').disabled && l.querySelector('input').checked !== was)""",
+        arg=before,
+    )
     shot("8-deduction")
     page.locator("#view .back").click()
     tab("Операції")

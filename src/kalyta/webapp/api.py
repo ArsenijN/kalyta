@@ -26,7 +26,7 @@ from aiohttp import web
 from kalyta import deduction, history
 from kalyta.bot import logic
 from kalyta.bot.parse import ParseError, parse_allocation
-from kalyta.categories import categories, get_category
+from kalyta.categories import categories, get_category, set_counted
 from kalyta.ledger import (
     FUND_CURRENCY,
     AllocationState,
@@ -93,6 +93,7 @@ def add_routes(app: web.Application, webapp: WebApp) -> None:
     r.add_get("/api/month/category", _api(_month_category))
     r.add_get("/api/deduction", _api(_deduction))
     r.add_post("/api/deduction", _api(_set_deduction))
+    r.add_post("/api/deduction/source", _api(_set_source))
     r.add_get("/api/people/{id:\\d+}", _api(_person))
     r.add_get("/api/funds/{id:\\d+}", _api(_fund))
     r.add_get("/api/import", _api(_import))
@@ -488,6 +489,11 @@ async def _deduction(request: web.Request, conn: sqlite3.Connection) -> dict[str
             {**asdict(e), "share": deduction.share(st.config, e.amount)}
             for e in incomes[:MAX_ITEMS]
         ],
+        "sources": [
+            {"id": c.id, "name": c.name, "counted": c.counted}
+            for c in categories(conn)
+            if c.kind is CategoryKind.INCOME
+        ],
         "skipped": [asdict(e) for e in skipped[:MAX_ITEMS]],
         "uncategorized": [asdict(e) for e in deduction.uncategorized(conn, st.config)[:MAX_ITEMS]],
         "payments": [asdict(e) for e in paid[:MAX_ITEMS]],
@@ -517,6 +523,19 @@ async def _set_deduction(request: web.Request, conn: sqlite3.Connection) -> dict
         deduction.enable(conn, name, points, since=int(start.timestamp()), period=every)
     except LedgerError:
         raise ApiError(400, f"«{name}» — категорія доходів, виберіть іншу назву") from None
+    return {"ok": True}
+
+
+async def _set_source(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:
+    """Body {"id": 20, "counted": true}: whether an income category counts."""
+    body = await _json(request)
+    category_id, counted = body.get("id"), body.get("counted")
+    if type(category_id) is not int or type(counted) is not bool:
+        raise ApiError(400, "Потрібні id і counted")
+    try:
+        set_counted(conn, category_id, counted)
+    except LedgerError:
+        raise ApiError(404, "Такої категорії доходів немає") from None
     return {"ok": True}
 
 

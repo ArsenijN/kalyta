@@ -161,6 +161,7 @@ const state = {
   search: { q: '', month: '', open: false, limit: 100 },
   month: thisMonth(),
   period: 'current', // of the deduction screen
+  sources: false, // is the list of counted incomes open
   scroll: 0, // of the tab, to return to after looking at an operation
 };
 let generation = 0;
@@ -653,12 +654,39 @@ SCREENS.deduction = async () => {
       h('span', { class: 'main' }, h('div', { class: 'title' }, e.description),
         h('div', { class: 'sub' }, `${when(e.time, true)} · ${SKIPPED[e.reason](e)}`)),
       h('span', { class: 'amount' }, money(e.amount)))))) : null,
+    deductionSources(d.sources),
     h('h2', null, 'Сплати'),
     d.payments.length ? h('div', { class: 'list' }, d.payments.map((e) => entry(e))) : null,
     h('p', { class: 'muted small' }, `Сплата — це витрата з категорією #${d.tag}.`),
     h('details', null, h('summary', null, 'Змінити відсоток, період чи дату початку'),
       deductionForm({ name: d.name, percent: d.percent, every: d.every, since: isoDay(d.started) })));
 };
+
+function deductionSources(sources) {
+  const box = (c) => {
+    const input = h('input', { type: 'checkbox', checked: c.counted });
+    input.addEventListener('change', async () => {
+      input.disabled = true;
+      try {
+        await api('deduction/source', { id: c.id, counted: input.checked });
+        haptic('success');
+        show(window.scrollY);
+      } catch (e) {
+        input.checked = c.counted;
+        input.disabled = false;
+        toast('⚠️ ' + e.message);
+      }
+    });
+    return h('label', { class: 'row' }, input, h('span', { class: 'main' }, h('div', { class: 'title' }, c.name)));
+  };
+  // Stays open while ticking: every change redraws the screen.
+  const details = h('details', { open: state.sources },
+    h('summary', null, 'Які доходи враховуються'),
+    h('div', { class: 'list' }, sources.map(box)),
+    h('p', { class: 'muted small' }, 'Діє й на вже розподілені надходження. «Обмін готівки» вмикайте, якщо кладете на картку зароблену чи подаровану готівку, а не ту, що зняли з картки раніше.'));
+  details.addEventListener('toggle', () => { state.sources = details.open; });
+  return details;
+}
 
 function isoDay(seconds) {
   return new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Kyiv' }).format(new Date(seconds * 1000));
