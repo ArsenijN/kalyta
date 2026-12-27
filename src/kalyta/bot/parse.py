@@ -2,6 +2,7 @@
 
 Grammar, one part per comma (not a decimal one), semicolon or line:
     [name] amount [note]     name = fund or person, may be empty
+    [name] 50% [note]        a share of the whole operation
     name                     takes the remainder (at most one such part)
     name: note               the same, with a note
     я note                   the same for the owner: "я подарунок"
@@ -41,11 +42,32 @@ class TextPart:
     note: str | None
     confirmed: bool = False  # name ended with "!"
     tag: str | None = None  # category, without "#"
+    percent: int | None = None  # share of the whole in 1/100 %; then amount is None
+
+    @property
+    def remainder(self) -> bool:
+        """Neither an amount nor a share: takes what is left."""
+        return self.amount is None and self.percent is None
 
 
 def _amount(token: str) -> int | None:
     """An amount, ignoring a sign: the operation already says which way money went."""
     return parse_amount(token.lstrip("+-−"))
+
+
+_PERCENT = re.compile(r"^(\d{1,3})(?:[.,](\d{1,2}))?%$")
+
+
+def _percent(token: str) -> int | None:
+    """ "50%" / "33,3%" -> 5000 / 3330."""
+    match = _PERCENT.match(token)
+    if match is None:
+        return None
+    return int(match[1]) * 100 + int((match[2] or "0").ljust(2, "0"))
+
+
+def _is_size(token: str) -> bool:
+    return _amount(token) is not None or _percent(token) is not None
 
 
 def _take_tag(chunk: str) -> tuple[list[str], str | None]:
@@ -60,14 +82,14 @@ def _take_tag(chunk: str) -> tuple[list[str], str | None]:
 
 def _named_note(tokens: list[str]) -> tuple[list[str], list[str]] | None:
     """``мама: за квитки`` / ``я подарунок`` -> name words, note words."""
-    if tokens[0].casefold() == "я" and _amount(tokens[1]) is None and tokens[1] != ":":
+    if tokens[0].casefold() == "я" and not _is_size(tokens[1]) and tokens[1] != ":":
         return tokens[:1], tokens[1:]
     for i, token in enumerate(tokens):
-        if _amount(token) is not None:
+        if _is_size(token):
             return None  # an amount first: the colon belongs to the note
         if token.endswith(":"):
             name, rest = [*tokens[:i], token[:-1]], tokens[i + 1 :]
-            if not rest or _amount(rest[0]) is not None:
+            if not rest or _is_size(rest[0]):
                 return None  # "мама: 120 хліб" is an ordinary part
             return name, rest
     return None
@@ -82,6 +104,7 @@ def parse_allocation(text: str) -> list[TextPart]:
             parts.append(TextPart("", None, " ".join(words) or None, tag=tag))
         return ""
 
+    text = re.sub(r"(?<=\d)\s+%", "%", text)  # "50 %"
     for chunk in _SEPARATORS.split(_COMMENT.sub(comment, text)):
         tokens, tag = _take_tag(chunk)
         if len(tokens) > 1 and (named := _named_note(tokens)) is not None:
@@ -94,11 +117,13 @@ def parse_allocation(text: str) -> list[TextPart]:
         tokens = [t.rstrip(":") for t in tokens[:1]] + tokens[1:]
         if not tokens and tag is None:
             continue
-        index = next((i for i, t in enumerate(tokens) if _amount(t) is not None), None)
+        index = next((i for i, t in enumerate(tokens) if _is_size(t)), None)
+        percent = None
         if index is None:
             name_tokens, amount, note_tokens = tokens, None, []
         else:
             name_tokens, amount = tokens[:index], _amount(tokens[index])
+            percent = _percent(tokens[index])
             note_tokens = tokens[index + 1 :]
             if note_tokens and note_tokens[0].casefold() in _CURRENCY_WORDS:
                 note_tokens = note_tokens[1:]
@@ -107,15 +132,17 @@ def parse_allocation(text: str) -> list[TextPart]:
         name = name.rstrip("!").strip()
         if amount == 0:
             raise ParseError(f"«{chunk.strip()}»: сума не може бути нульовою")
-        if amount is None and not name and tag is None:
+        if percent is not None and not 0 < percent <= 10_000:
+            raise ParseError(f"«{chunk.strip()}»: відсоток має бути від 0 до 100")
+        if amount is None and percent is None and not name and tag is None:
             continue
-        parts.append(TextPart(name, amount, " ".join(note_tokens) or None, confirmed, tag))
+        parts.append(TextPart(name, amount, " ".join(note_tokens) or None, confirmed, tag, percent))
 
     if not parts:
         raise ParseError(
             "Не бачу жодної частини. Формат: хто або фонд, сума, коментар; частини — через кому"
         )
-    if sum(p.amount is None for p in parts) > 1:
+    if sum(p.remainder for p in parts) > 1:
         raise ParseError("Без суми може бути лише одна частина — вона забирає залишок")
     return parts
 

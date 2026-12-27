@@ -808,13 +808,15 @@ function allocationForm(data, part) {
         }, label));
       }
     }
-    error.replaceChildren(
+    // h() skips the missing ones; replaceChildren would print "null"
+    error.replaceChildren(h('div', null,
       h('div', null, '⚠️ ' + e.message),
       unknown && unknown.kind !== 'category'
         ? h('div', { class: 'muted small' }, 'Фонд — гроші з певною метою. Людина — розрахунок «хто кому винен» із нею.')
         : null,
-      offers.length ? h('div', { class: 'chips' }, offers) : null);
+      offers.length ? h('div', { class: 'chips' }, offers) : null));
     error.hidden = false;
+    error.scrollIntoView({ block: 'nearest' });
   }
 
   const funds = data.choices.map((c) => {
@@ -857,7 +859,9 @@ function allocationForm(data, part) {
   const send = h('button', {
     class: 'primary',
     onclick: () => {
-      if (input.value.trim()) submit({ text: input.value, note: balanced ? undefined : note.value.trim() });
+      if (!input.value.trim()) return;
+      send.after(error); // next to what was pressed
+      submit({ text: input.value, note: balanced ? undefined : note.value.trim() });
     },
   }, 'Розподілити');
   controls.push(send, input, note);
@@ -870,7 +874,7 @@ function allocationForm(data, part) {
 
   const split = [
     input,
-    h('p', { class: 'muted small' }, 'Борг чи гроші людини — її ім\u2019я. Частини — через «;» або з нового рядка. Частина без суми забирає решту, «я» — ваша. Категорія частини — #хештегом.'),
+    h('p', { class: 'muted small' }, 'Борг чи гроші людини — її ім\u2019я. Частини — через «;» або з нового рядка. Замість суми можна відсоток: 50%. Частина без суми забирає решту, «я» — ваша. Категорія частини — #хештегом.'),
     send,
   ];
   if (balanced) {

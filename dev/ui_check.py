@@ -272,11 +272,21 @@ def walk(page: Page, name: str) -> None:
     page.wait_for_selector("#view .hero")
     if name == "light":
         shot("15-proposal")
-        page.get_by_role("button", name="💬").click()
-    page.locator("#view .list button.row.picked").wait_for()
+    else:  # the first theme has decided it already
+        page.locator("#view details summary").click()
+    page.get_by_role("button", name="💬").click()
     page.locator("#view .list button.row", has_text="Цдака").click()
     page.wait_for_selector("#view .list button.row.picked:has-text('Цдака')")
     shot("16-split-parts")
+    page.locator("#view details summary").click()
+    page.locator("#view textarea").fill("я 50%; Олена 40%")
+    page.get_by_role("button", name="Розподілити", exact=True).click()
+    page.wait_for_selector("#view .error:has-text('бракує')")
+    assert "null" not in page.locator("#view .error").inner_text()
+    page.screenshot(path=OUT / f"{name}-17-error.png")
+    page.locator("#view textarea").fill("я 50%; Олена 50%")
+    page.get_by_role("button", name="Розподілити", exact=True).click()
+    page.locator("#view .list button.row", has_text="👤 Олена").wait_for()
 
 
 def main() -> int:
@@ -316,7 +326,7 @@ def main() -> int:
                     "console",
                     lambda m, n=name: (
                         problems.append(f"{n}: console {m.type}: {m.text}")
-                        if m.type in ("error", "warning")
+                        if m.type in ("error", "warning") and "status of 400" not in m.text
                         else None
                     ),
                 )
@@ -324,7 +334,7 @@ def main() -> int:
                     "response",
                     lambda r, n=name: (
                         problems.append(f"{n}: HTTP {r.status} {r.url}")
-                        if r.status >= 400
+                        if r.status > 400  # 400 is a mistake in the form, explained on screen
                         else None
                     ),
                 )

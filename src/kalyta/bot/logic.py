@@ -508,7 +508,7 @@ def annotate(
 
 def allocate_text(conn: sqlite3.Connection, txn_id: int, parts: Sequence[TextPart]) -> None:
     amount = int(conn.execute("SELECT amount FROM txn WHERE id = ?", (txn_id,)).fetchone()[0])
-    unnamed = len(parts) == 1 and not parts[0].name and parts[0].amount is None
+    unnamed = len(parts) == 1 and not parts[0].name and parts[0].remainder
     if unnamed and allocation_status(conn, txn_id).state is AllocationState.BALANCED:
         # "#кафе" or "к: подарунок" on an allocated transaction: the split stays.
         annotate(conn, txn_id, note=parts[0].note, tag=parts[0].tag)
@@ -550,6 +550,7 @@ def resolve_parts(
 ) -> list[AllocationPart]:
     """Turn parsed text into allocation parts; raises ParseError with a user-facing message."""
     sign = -1 if total < 0 else 1
+    parts = _shares_to_amounts(conn, total, parts)
     known = sum(p.amount for p in parts if p.amount is not None)
     remainder = abs(total) - known
     if any(p.amount is None for p in parts):
@@ -571,6 +572,40 @@ def resolve_parts(
         amount = remainder if part.amount is None else part.amount
         category = None if part.tag is None else _resolve_category(conn, part.tag, total)
         result.append(AllocationPart(sign * amount, fund_id, beneficiary, category, note=part.note))
+    return result
+
+
+def _shares_to_amounts(
+    conn: sqlite3.Connection, total: int, parts: Sequence[TextPart]
+) -> list[TextPart]:
+    """Percentages -> kopiyky.
+
+    Half a kopiyka goes to the other person, as when monobank splits a bill:
+    of 226.75 they pay 113.38 and the owner 113.37, so that their transfer
+    settles the debt exactly.
+    """
+    if all(p.percent is None for p in parts):
+        return list(parts)
+    result = []
+    mine: list[int] = []  # indexes of shares that are not another person's
+    for i, part in enumerate(parts):
+        if part.percent is None:
+            result.append(part)
+            continue
+        fund_id, _ = _resolve_name(conn, part, spending=total < 0)
+        theirs = conn.execute("SELECT is_settlement FROM fund WHERE id = ?", (fund_id,)).fetchone()
+        exact = abs(total) * part.percent  # in 1/10000 of a kopiyka
+        amount = (exact + (5_000 if theirs[0] else 4_999)) // 10_000
+        if not theirs[0]:
+            mine.append(i)
+        result.append(replace(part, amount=amount, percent=None))
+    if sum(p.percent or 0 for p in parts) == 10_000 and all(p.percent for p in parts):
+        # 100 % is the whole: what rounding left over goes to the owner's share.
+        i = mine[0] if mine else len(result) - 1
+        left = abs(total) - sum(p.amount or 0 for p in result)
+        result[i] = replace(result[i], amount=(result[i].amount or 0) + left)
+    if any(p.amount is not None and p.amount <= 0 for p in result):
+        raise ParseError("Частка менша за копійку")
     return result
 
 

@@ -412,3 +412,34 @@ def test_the_split_prompt_names_the_payment(conn: sqlite3.Connection, w: dict[st
     txn = op(conn, w["card"], "c1", T0, -184_925, description="Крамниця")
     (_, text), *_ = run_updates(conn, OWNER, update(1, data=f"s:{txn}")).calls
     assert "Крамниця" in text and "тітка" not in text
+
+
+@pytest.mark.parametrize(
+    ("total", "text", "expected"),
+    [
+        # As monobank split these bills: the odd kopiyka is the other person's.
+        (-22_675, "я 50% музика; тітка 50% музика", [-11_337, -11_338]),
+        (-22_675, "я 50% музика; тітка", [-11_337, -11_338]),
+        (-22_675, "тітка 50 %, я", [-11_338, -11_337]),
+        (-22_655, "тітка 50%; я 50%", [-11_328, -11_327]),
+        (-10_000, "тітка 33,33%; тітка 33,33%; я 33,34%", [-3_333, -3_333, -3_334]),
+        (-10_001, "тітка 25%; тітка 25%; я 50%", [-2_500, -2_500, -5_001]),
+        (-10_000, "тітка 25%; гальма 10; я", [-2_500, -1_000, -6_500]),
+    ],
+)
+def test_shares(
+    conn: sqlite3.Connection, w: dict[str, int], total: int, text: str, expected: list[int]
+) -> None:
+    txn = op(conn, w["card"], "a1", T0, total)
+    logic.allocate_text(conn, txn, parse_allocation(text))
+    assert [a[0] for a in allocations(conn, txn)] == expected
+
+
+def test_shares_must_make_the_whole(conn: sqlite3.Connection, w: dict[str, int]) -> None:
+    txn = op(conn, w["card"], "a1", T0, -22_675)
+    with pytest.raises(ParseError, match="бракує"):
+        logic.allocate_text(conn, txn, parse_allocation("я 50% музика"))
+    with pytest.raises(ParseError, match="від 0 до 100"):
+        parse_allocation("я 150%")
+    assert parse_allocation("я знижка 20%")[0].note == "знижка 20%"
+    assert parse_allocation("я 100 знижка 20%")[0].percent is None
