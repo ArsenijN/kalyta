@@ -253,6 +253,14 @@ def walk(page: Page, name: str) -> None:
         arg=before,
     )
     shot("8-deduction")
+    # A list left open is open on return, also by Telegram's own arrow (as iOS calls it).
+    page.get_by_text("Надходження, що не враховані").click()
+    skipped = page.locator("#view details[open]", has_text="Надходження, що не враховані")
+    skipped.locator("button.row").first.click()
+    page.wait_for_selector("#view .navbar + div .hero .amount")
+    page.get_by_role("button", name="Перейти до виписки").wait_for()
+    page.evaluate("window.TelegramGameProxy.receiveEvent('back_button_pressed', null)")
+    skipped.locator("button.row").first.wait_for()
     # An income -> its place in the statement -> back the same way.
     page.locator("#view button.row", has_text="ТОВ «Приклад»").first.click()
     page.get_by_role("button", name="Перейти до виписки").click()

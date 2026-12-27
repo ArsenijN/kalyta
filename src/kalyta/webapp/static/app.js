@@ -40,6 +40,9 @@ function onTelegramEvent(type, data) {
 
 window.Telegram = window.Telegram || {};
 window.Telegram.WebView = { receiveEvent: onTelegramEvent };
+// The names the native clients really call: iOS uses the second one.
+window.TelegramGameProxy_receiveEvent = onTelegramEvent;
+window.TelegramGameProxy = { receiveEvent: onTelegramEvent };
 window.addEventListener('message', (event) => {
   if (event.origin !== TG_WEB) return;
   try {
@@ -79,6 +82,15 @@ function h(tag, props, ...kids) {
     el.append(kid instanceof Node ? kid : String(kid));
   }
   return el;
+}
+
+// A collapsible that stays as the owner left it when the screen is drawn again;
+// "store" is where that is remembered.
+function fold(store, key, label, openByDefault, ...kids) {
+  const opened = store[key] === undefined ? openByDefault : store[key];
+  const details = h('details', { open: opened },
+    h('summary', { onclick: () => { store[key] = !details.open; } }, label), kids);
+  return details;
 }
 
 const number = new Intl.NumberFormat('uk-UA', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -161,7 +173,7 @@ const state = {
   search: { q: '', month: '', open: false, limit: 100 },
   month: thisMonth(),
   period: 'current', // of the deduction screen
-  sources: false, // is the list of counted incomes open
+  folds: {}, // collapsibles of the deduction screen
   scroll: 0, // of the tab, to return to after looking at an operation
 };
 let generation = 0;
@@ -670,7 +682,7 @@ SCREENS.deduction = async () => {
     d.until && d.until <= d.started
       ? h('p', { class: 'small' }, `Цей період раніший за початок відліку (${when(d.started, true)}). Дату можна змінити внизу.`)
       : !d.incomes.length ? h('p', { class: 'muted small' }, 'Врахованих доходів за цей час немає.') : null,
-    d.skipped.length ? h('details', { open: !d.incomes.length }, h('summary', null, `Надходження, що не враховані: ${d.skipped.length}`),
+    d.skipped.length ? fold(state.folds, 'skipped', `Надходження, що не враховані: ${d.skipped.length}`, !d.incomes.length,
       h('div', { class: 'list' }, d.skipped.map((e) => h('button', {
         class: 'row', onclick: () => open({ kind: 'txn', id: e.txn_id }),
       },
@@ -681,7 +693,7 @@ SCREENS.deduction = async () => {
     h('h2', null, 'Сплати'),
     d.payments.length ? h('div', { class: 'list' }, d.payments.map((e) => entry(e))) : null,
     h('p', { class: 'muted small' }, `Сплата — це витрата з категорією #${d.tag}.`),
-    h('details', null, h('summary', null, 'Змінити відсоток, період чи дату початку'),
+    fold({}, 'settings', 'Змінити відсоток, період чи дату початку', false,
       deductionForm({ name: d.name, percent: d.percent, every: d.every, since: isoDay(d.started) })));
 };
 
@@ -702,13 +714,9 @@ function deductionSources(sources) {
     });
     return h('label', { class: 'row' }, input, h('span', { class: 'main' }, h('div', { class: 'title' }, c.name)));
   };
-  // Stays open while ticking: every change redraws the screen.
-  const details = h('details', { open: state.sources },
-    h('summary', null, 'Які доходи враховуються'),
+  return fold(state.folds, 'sources', 'Які доходи враховуються', false,
     h('div', { class: 'list' }, sources.map(box)),
     h('p', { class: 'muted small' }, 'Діє й на вже розподілені надходження. «Обмін готівки» вмикайте, якщо кладете на картку зароблену чи подаровану готівку, а не ту, що зняли з картки раніше.'));
-  details.addEventListener('toggle', () => { state.sources = details.open; });
-  return details;
 }
 
 function isoDay(seconds) {
@@ -798,7 +806,7 @@ function txnScreen(data, screen) {
       parts.push(h('p', { class: 'small' }, `👤 ${s.person}: ${line}`));
     }
   }
-  if (t.status !== 'cancelled') parts.push(allocationForm(data, part));
+  if (t.status !== 'cancelled') parts.push(allocationForm(data, part, screen));
   if (data.top_ups.length) {
     parts.push(h('h2', null, 'На банки з цього платежу'), h('div', { class: 'list' }, data.top_ups.map((c) => h('button', {
       class: 'row',
@@ -812,7 +820,8 @@ function txnScreen(data, screen) {
   return h('div', null, parts);
 }
 
-function allocationForm(data, part) {
+function allocationForm(data, part, screen) {
+  const folds = screen.folds || (screen.folds = {});
   const t = data.txn;
   const balanced = t.status === 'balanced';
   const error = h('div', { class: 'error', hidden: true });
@@ -833,6 +842,7 @@ function allocationForm(data, part) {
     try {
       await api(`txns/${t.id}/allocate`, body);
       haptic('success');
+      screen.folds = {}; // decided: back to the short view
       await afterAllocation(t.id, balanced);
     } catch (e) {
       haptic('error');
@@ -940,7 +950,7 @@ function allocationForm(data, part) {
       h('h2', null, 'Коментар' + of), note, save,
       error,
       h('h2', null, 'Категорія' + of), h('div', { class: 'chips' }, tags),
-      h('details', null, h('summary', null, 'Розподілити інакше'),
+      fold(folds, 'split', 'Розподілити інакше', false,
         proposal ? [h('h2', null, 'Як у коментарі до платежу'), proposal] : null,
         h('h2', null, 'Уся сума'), h('div', { class: 'chips' }, funds),
         h('h2', null, 'Або частинами'), split));
@@ -980,7 +990,7 @@ function allocationForm(data, part) {
     h('h2', null, 'Категорія'), h('div', { class: 'chips' }, tags),
     h('h2', null, 'Уся сума — чиї це гроші'), h('div', { class: 'chips' }, funds),
     error,
-    h('details', null, h('summary', null, 'Розбити на частини'), split));
+    fold(folds, 'split', 'Розбити на частини', false, split));
 }
 
 async function afterAllocation(txnId, wasBalanced) {
