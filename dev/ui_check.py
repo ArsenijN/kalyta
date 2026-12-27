@@ -300,6 +300,9 @@ def walk(page: Page, name: str) -> None:
     page.wait_for_selector("#view:not(.busy) .navbar .title:text-is('Десятина, 10%')")
     page.locator("#view:not(.busy) .back").click()
     tab("Операції")
+    page.locator("#view:not(.busy) .marks", has_text="✂️ 2").first.wait_for()
+    page.locator("#view:not(.busy) .marks", has_text="📝").first.wait_for()
+    page.screenshot(path=OUT / f"{name}-6-marks.png")
     shot("6-operations")
     with_top_ups = page.locator("#view:not(.busy) button.row", has_text="2 кави, булочка").first
     with_top_ups.click()

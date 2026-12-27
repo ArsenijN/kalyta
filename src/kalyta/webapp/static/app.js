@@ -275,7 +275,18 @@ function txnList(items, focus) {
     h('div', { class: 'title' }, t.description),
     h('div', { class: 'sub' }, `${when(t.time)} · ${t.account}`, summary(t) ? ` · ${summary(t)}` : '')),
   h('span', { class: 'amount ' + (t.amount > 0 ? 'plus' : 'minus') },
-    t.status === 'cancelled' ? h('s', null, money(t.amount, true)) : money(t.amount, true)))));
+    t.status === 'cancelled' ? h('s', null, money(t.amount, true)) : money(t.amount, true), marks(t)))));
+}
+
+// At a glance: split into parts, has a comment. The line below the title says
+// it too, but is cut on a narrow screen.
+function marks(t) {
+  const parts = t.allocations.length;
+  const noted = t.note || t.allocations.some((a) => a.note);
+  if (parts < 2 && !noted) return null;
+  return h('div', { class: 'marks' },
+    parts > 1 ? h('span', { title: `Частин: ${parts}`, 'aria-label': `Частин: ${parts}` }, `✂️ ${parts}`) : null,
+    noted ? h('span', { title: 'Є коментар', 'aria-label': 'Є коментар' }, '📝') : null);
 }
 
 function byDay(items, list = txnList) {

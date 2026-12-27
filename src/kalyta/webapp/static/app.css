@@ -93,6 +93,7 @@ button.row:active { background: var(--sep); }
 .row .title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .row .sub { font-size: 13px; color: var(--hint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .row .amount { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.row .marks { display: flex; justify-content: flex-end; gap: 8px; font-size: 13px; color: var(--hint); }
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); flex: none; }
 .dot.done { background: transparent; }
 
