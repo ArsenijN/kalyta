@@ -19,6 +19,7 @@ from kalyta.bot import logic
 from kalyta.bot.app import BotContext, app_listener, publish_commands
 from kalyta.bot.parse import parse_allocation
 from kalyta.ledger import AllocationState, allocation_status, create_person
+from kalyta.settlements import record_debt
 from kalyta.transfers import link_own_transfers, process_own_transfers
 from kalyta.webapp.api import WEBAPP_KEY, WebApp, add_routes
 from kalyta.webapp.auth import MAX_AGE, AuthError, sign, verify_init_data
@@ -646,5 +647,19 @@ def test_statement_around_an_operation(conn: sqlite3.Connection, w: dict[str, in
             assert (await get(client, f"/api/txns/{folded}/around"))["focus"] == ids[2]
         await get(client, "/api/txns/99999/around", status=404)
         await get(client, f"/api/txns/{ids[2]}/around?newer=x", status=400)
+
+    run(conn, scenario)
+
+
+def test_person_history_leads_to_the_operations(
+    conn: sqlite3.Connection, w: dict[str, int]
+) -> None:
+    txn = op(conn, w["card"], "a1", T0, -5_000)
+    logic.allocate_text(conn, txn, parse_allocation("тітка 20 хліб; я"))
+    record_debt(conn, w["aunt"], 1_000, i_owe=True, time=T0 + 1, note="готівка")
+
+    async def scenario(client: TestClient) -> None:
+        events = (await get(client, f"/api/people/{w['aunt']}"))["events"]
+        assert [(e["txn_id"], e["amount"]) for e in events] == [(None, 1_000), (txn, -2_000)]
 
     run(conn, scenario)

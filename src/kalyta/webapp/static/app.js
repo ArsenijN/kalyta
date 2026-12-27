@@ -449,7 +449,9 @@ const SCREENS = {
     return h('div', null,
       h('div', { class: 'hero' }, h('div', { class: 'desc' }, '👤 ' + s.person), h('div', { class: 'amount' }, status)),
       h('h2', null, 'Історія'),
-      data.events.length ? h('div', { class: 'list' }, data.events.map((e) => h('div', { class: 'row' },
+      data.events.length ? h('div', { class: 'list' }, data.events.map((e) => h(e.txn_id ? 'button' : 'div', {
+        class: 'row', onclick: e.txn_id ? () => open({ kind: 'txn', id: e.txn_id }) : null,
+      },
         h('span', { class: 'main' },
           h('div', { class: 'title' }, e.what + (e.note ? ` (${e.note})` : '')),
           h('div', { class: 'sub' }, `${when(e.time, true)} · після: ${money(e.running, true)}`)),

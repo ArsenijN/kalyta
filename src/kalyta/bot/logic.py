@@ -1058,6 +1058,7 @@ class SettlementEvent:
     what: str
     note: str | None
     running: int  # the balance after this event
+    txn_id: int | None  # None: a debt recorded without money moving
 
 
 def settlement_events(
@@ -1067,11 +1068,12 @@ def settlement_events(
     fund_id = settlement_fund(conn, person_id)
     (state,) = settlements(conn, fund_ids={fund_id})
     rows = conn.execute(
-        "SELECT t.time AS time, al.amount AS amount, t.description AS what, al.note AS note"
+        "SELECT t.time AS time, al.amount AS amount, t.description AS what, al.note AS note,"
+        "       t.id AS txn_id"
         " FROM allocation al JOIN txn t ON t.id = al.txn_id WHERE al.fund_id = ?"
         " UNION ALL"
         " SELECT time, CASE WHEN to_fund_id = ? THEN amount ELSE -amount END,"
-        "        'без руху грошей', note"
+        "        'без руху грошей', note, NULL"
         " FROM fund_transfer WHERE ? IN (from_fund_id, to_fund_id)"
         " ORDER BY time",
         (fund_id, fund_id, fund_id),
@@ -1080,7 +1082,9 @@ def settlement_events(
     events = []
     for r in rows:
         running += int(r["amount"])
-        events.append(SettlementEvent(r["time"], int(r["amount"]), r["what"], r["note"], running))
+        events.append(
+            SettlementEvent(r["time"], int(r["amount"]), r["what"], r["note"], running, r["txn_id"])
+        )
     return state, events
 
 
