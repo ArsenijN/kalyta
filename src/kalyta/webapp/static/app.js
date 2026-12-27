@@ -683,7 +683,7 @@ function importForm(data, update) {
     estimate, start, error);
 }
 
-const EVERY = [['day', 'Щодня'], ['week', 'Щотижня'], ['month', 'Щомісяця'], ['quarter', 'Щокварталу'], ['year', 'Щороку']];
+const EVERY = [['day', 'Щодня'], ['week', 'Щотижня'], ['month', 'Щомісяця'], ['quarter', 'Щокварталу'], ['year', 'Щороку'], ['payment', 'Без графіка: від сплати до сплати']];
 
 const SKIPPED = {
   early: () => 'до початку відліку',
@@ -695,6 +695,7 @@ const SKIPPED = {
 
 SCREENS.deduction = async () => {
   const d = await api('deduction?period=' + state.period);
+  if (d.on) state.period = d.period;
   if (!d.on) {
     return h('div', null,
       h('div', { class: 'hero' }, h('div', { class: 'desc' }, 'Відрахування з доходу')),
@@ -720,7 +721,7 @@ SCREENS.deduction = async () => {
     h('h2', null, 'Скільки набігло'),
     h('div', { class: 'chips' }, [
       ['current', d.labels.current], ['previous', d.labels.previous], ['payment', 'Після сплати'], ['all', 'Увесь час'],
-    ].map(([id, label]) => h('button', {
+    ].filter(([id, label]) => label && !(id === 'payment' && d.every === 'payment')).map(([id, label]) => h('button', {
       class: 'chip' + (id === state.period ? ' on' : ''),
       'aria-pressed': String(id === state.period),
       onclick: () => { state.period = id; show(window.scrollY); },
@@ -787,6 +788,7 @@ function deductionForm(values) {
       error.hidden = true;
       try {
         await api('deduction', { name: name.value, percent: percent.value, every: every.value, since: since.value });
+        state.period = 'current';
         haptic('success');
         toast('✓ Збережено');
         show();

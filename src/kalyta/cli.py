@@ -589,8 +589,8 @@ def build_parser() -> argparse.ArgumentParser:
     ded.add_argument("--percent", default="10", help="відсоток, напр. 10 або 2,5")
     ded.add_argument(
         "--period",
-        choices=("day", "week", "month", "quarter", "year"),
-        help="як часто сплачуєте (типово month)",
+        choices=("day", "week", "month", "quarter", "year", "payment"),
+        help="як часто сплачуєте (типово month); payment — від сплати до сплати",
     )
     ded.add_argument("--since", type=_day_start, help="з якого дня враховувати, РРРР-ММ-ДД")
     ded.set_defaults(func=cmd_deduction)

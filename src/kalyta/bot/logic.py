@@ -1281,12 +1281,13 @@ def deduction_report(conn: sqlite3.Connection) -> str:
         lines.append("<b>Сплачено повністю ✓</b>")
     lines.append("")
     paid = deduction.payments(conn, st.config)
-    if paid:
+    if paid and st.config.period != "payment":  # else it is the current period below
         last = datetime.fromtimestamp(paid[0].time, LOCAL_TZ).strftime("%d.%m")
         lines.append(_period_line(conn, st.config, f"Після сплати {last}", paid[0].time + 1))
     for back, title in enumerate(deduction.PERIODS[st.config.period]):
-        bounds = deduction.period_bounds(st.config.period, int(time.time()), back=back)
-        lines.append(_period_line(conn, st.config, title, *bounds))
+        bounds = deduction.span(conn, st.config, int(time.time()), back=back)
+        if bounds is not None:
+            lines.append(_period_line(conn, st.config, title, *bounds))
     if st.uncategorized:
         lines.append(
             f"\n⚠️ Надходжень без категорії: {st.uncategorized} — вони не враховані."

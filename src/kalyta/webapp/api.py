@@ -491,11 +491,15 @@ async def _deduction(request: web.Request, conn: sqlite3.Connection) -> dict[str
     every = st.config.period
     spans: dict[str, tuple[int, int | None]] = {
         "payment": (paid[0].time + 1 if paid else 0, None),
-        "current": deduction.period_bounds(every, now),
-        "previous": deduction.period_bounds(every, now, back=1),
         "all": (0, None),
     }
+    for back, key in enumerate(("current", "previous")):
+        span = deduction.span(conn, st.config, now, back=back)
+        if span is not None:
+            spans[key] = span
     period = request.query.get("period", "payment")
+    if period == "previous" and period not in spans:
+        period = "current"  # its payment has just been taken back
     if period not in spans:
         raise ApiError(400, "Невідомий період")
     start, until = spans[period]
@@ -514,7 +518,8 @@ async def _deduction(request: web.Request, conn: sqlite3.Connection) -> dict[str
         "accrued": st.accrued,
         "paid": st.paid,
         "every": every,
-        "labels": {"current": current, "previous": previous},
+        "period": period,
+        "labels": {"current": current, "previous": previous if "previous" in spans else None},
         "since": since,
         "until": until,
         "income": income,

@@ -534,6 +534,45 @@ def test_deduction_from_the_app(conn: sqlite3.Connection, w: dict[str, int]) -> 
     assert "Минулий тиждень" in logic.deduction_report(conn)
 
 
+def test_deduction_from_payment_to_payment(conn: sqlite3.Connection, w: dict[str, int]) -> None:
+    """No fixed day: a period ends when the owner pays, to however many recipients that day."""
+    day = 86_400
+
+    def income(ext_id: str, time: int, amount: int) -> None:
+        txn = op(conn, w["card"], ext_id, time, amount)
+        logic.allocate_text(conn, txn, parse_allocation("я #робота"))
+
+    def pay(ext_id: str, time: int, amount: int) -> None:
+        txn = op(conn, w["card"], ext_id, time, -amount)
+        logic.allocate_text(conn, txn, parse_allocation("я #десятина"))
+
+    async def scenario(client: TestClient) -> None:
+        async def spans() -> list[int]:
+            return [
+                (await get(client, f"/api/deduction?period={p}"))["income"]
+                for p in ("current", "previous")
+            ]
+
+        body = {"name": "Десятина", "percent": "10", "since": "2030-01-01", "every": "payment"}
+        await post(client, "/api/deduction", body)
+        income("i1", NOW - 20 * day, 100_000)
+        data = await get(client, "/api/deduction?period=previous")  # nothing paid yet
+        assert (data["period"], data["income"], data["until"]) == ("current", 100_000, None)
+        assert data["labels"] == {"current": "Після сплати", "previous": None}
+        pay("p1", NOW - 15 * day, 10_000)
+        assert await spans() == [0, 100_000]
+        income("i2", NOW - 10 * day, 50_000)
+        pay("p2", NOW - 6 * day, 2_000)
+        pay("p3", NOW - 6 * day + 60, 3_000)  # the same day, another recipient
+        income("i3", NOW - day, 70_000)
+        assert await spans() == [70_000, 50_000]
+        assert (await get(client, "/api/deduction"))["due"] == 7_000
+
+    run(conn, scenario)
+    report = logic.deduction_report(conn)
+    assert report.count("Після сплати") == 1 and "Попередня сплата" in report
+
+
 @pytest.mark.parametrize(
     ("period", "current", "previous"),
     [

@@ -261,9 +261,11 @@ def walk(page: Page, name: str) -> None:
         page.locator("#view:not(.busy) input[type=date]").fill(
             (date.today() - timedelta(days=60)).isoformat()
         )
-        page.locator("#view:not(.busy) .form select").select_option("week")
+        page.locator("#view:not(.busy) .form select").select_option("payment")
         shot("8a-deduction-form")
         page.get_by_role("button", name="Зберегти").click()
+    page.wait_for_selector("#view:not(.busy) .chip.on:has-text('Після сплати')")
+    assert page.locator("#view:not(.busy) .chip", has_text="Після сплати").count() == 1
     page.get_by_role("button", name="Увесь час").click()
     page.wait_for_selector("#view:not(.busy) .chip.on:has-text('Увесь час')")
     page.get_by_text("Які доходи враховуються").click()

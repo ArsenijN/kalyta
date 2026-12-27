@@ -27,6 +27,7 @@ PERIODS = {
     "month": ("Цей місяць", "Минулий місяць"),
     "quarter": ("Цей квартал", "Минулий квартал"),
     "year": ("Цей рік", "Минулий рік"),
+    "payment": ("Після сплати", "Попередня сплата"),  # no fixed day: from payment to payment
 }
 DEFAULT_PERIOD = "month"
 
@@ -99,6 +100,27 @@ def period_bounds(period: str, now: int, *, back: int = 0) -> tuple[int, int]:
         index = (today.year * 12 + today.month - 1) // months - back
         start, end = (date(i // 12, i % 12 + 1, 1) for i in (index * months, (index + 1) * months))
     return _midnight(start), _midnight(end)
+
+
+def span(
+    conn: sqlite3.Connection, cfg: DeductionConfig, now: int, *, back: int = 0
+) -> tuple[int, int | None] | None:
+    """[start, end) of the current (``back`` 0) or the previous (1) period the owner pays by.
+
+    From payment to payment, the current one is open-ended, and there is no
+    previous one before the first payment. Payments of one day are one payment:
+    it may go to several recipients.
+    """
+    if cfg.period != "payment":
+        return period_bounds(cfg.period, now, back=back)
+    paid = [p.time for p in payments(conn, cfg)]  # latest first
+    if back == 0:
+        return (paid[0] + 1 if paid else cfg.since), None
+    if not paid:
+        return None
+    day = _midnight(datetime.fromtimestamp(paid[0], LOCAL_TZ).date())
+    before = next((time for time in paid if time < day), None)
+    return (cfg.since if before is None else before + 1), paid[0] + 1
 
 
 def _midnight(day: date) -> int:
