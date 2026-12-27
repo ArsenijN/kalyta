@@ -174,6 +174,15 @@ def app_url(port: int, theme: dict[str, str]) -> str:
     )
 
 
+def swipe(page: Page, start: tuple[int, int], end: tuple[int, int]) -> None:
+    """One finger from start to end, as real touch input."""
+    cdp = page.context.new_cdp_session(page)
+    for kind, at in (("touchStart", start), ("touchMove", end), ("touchEnd", None)):
+        points = [{"x": at[0], "y": at[1]}] if at else []
+        cdp.send("Input.dispatchTouchEvent", {"type": kind, "touchPoints": points})
+    cdp.detach()
+
+
 def walk(page: Page, name: str) -> None:
     """Every screen once; one allocation through the UI."""
 
@@ -226,7 +235,12 @@ def walk(page: Page, name: str) -> None:
     page.screenshot(path=OUT / f"{name}-11-fund-scrolled.png")
     page.evaluate("window.scrollTo(0, 0)")
     page.screenshot(path=OUT / f"{name}-11-fund.png")
-    page.locator("#view:not(.busy) .back").click()
+    # Only a mostly horizontal swipe from the left edge goes back.
+    for start, end in (((200, 300), (380, 300)), ((5, 300), (90, 500)), ((5, 300), (40, 300))):
+        swipe(page, start, end)
+        assert page.locator("#view:not(.busy) .navbar").count(), (start, end)
+    swipe(page, (5, 300), (200, 320))
+    page.wait_for_selector("#view:not(.busy) button.row:has-text('Імпортувати старіші')")
     page.locator("#view:not(.busy) button.row", has_text="Імпортувати старіші").click()
     page.wait_for_selector("#view:not(.busy) input[type=checkbox]")
     page.locator("#view:not(.busy) input[type=date]").fill(
@@ -347,9 +361,10 @@ def walk(page: Page, name: str) -> None:
     page.locator("#view:not(.busy) textarea").fill("я 50%; Олена 50%")
     page.get_by_role("button", name="Розподілити", exact=True).click()
     page.locator("#view:not(.busy) .list button.row", has_text="👤 Олена").wait_for()
-    # Leaving the field saves the comment (the check mark of the iOS keyboard).
+    # The keyboard's "done" key saves the comment and closes the keyboard.
     page.get_by_placeholder("Коментар (").fill("разом")
-    page.get_by_placeholder("Коментар (").blur()
+    page.get_by_placeholder("Коментар (").press("Enter")
+    assert page.evaluate("document.activeElement === document.body"), "the field kept the focus"
     page.wait_for_selector("#toast:not([hidden]):has-text('Коментар збережено')")
     page.locator("#view:not(.busy) .list button.row.picked", has_text="разом").wait_for()
     # Correct the current split: drop one part, say who takes the rest.

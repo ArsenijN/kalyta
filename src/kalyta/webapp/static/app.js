@@ -191,6 +191,34 @@ function back() {
   show((state.stack[state.stack.length - 1] || state).scroll);
 }
 
+// Telegram turns the web view's own back gesture off, so a swipe from the left
+// edge is recognised here. Listeners are passive: scrolling is never held up.
+const EDGE = 30;
+const SWIPE = 70;
+let swipe = null;
+document.addEventListener('touchstart', (e) => {
+  const touch = e.touches[0];
+  swipe = e.touches.length === 1 && state.stack.length && touch.clientX <= EDGE
+    ? { x: touch.clientX, y: touch.clientY } : null;
+}, { passive: true });
+document.addEventListener('touchmove', (e) => {
+  if (!swipe) return;
+  const dx = e.touches[0].clientX - swipe.x;
+  const dy = Math.abs(e.touches[0].clientY - swipe.y);
+  if (e.touches.length > 1 || (dy > 20 && dy > dx)) swipe = null; // zooming or scrolling
+}, { passive: true });
+document.addEventListener('touchcancel', () => { swipe = null; }, { passive: true });
+document.addEventListener('touchend', (e) => {
+  if (!swipe) return;
+  const touch = e.changedTouches[0];
+  const dx = touch.clientX - swipe.x;
+  const dy = Math.abs(touch.clientY - swipe.y);
+  swipe = null;
+  if (dx < SWIPE || dx < 2 * dy) return;
+  if (document.activeElement) document.activeElement.blur(); // keeps a typed comment
+  back();
+}, { passive: true });
+
 function selectTab(id) {
   state.tab = id;
   state.stack = [];
@@ -1016,15 +1044,20 @@ function allocationForm(data, part, screen, noteSaved) {
   const save = () => { saving = saving.then(keepNote); };
   keep.addEventListener('click', save);
   note.addEventListener('input', refresh);
-  // Leaving the field: the check mark above the iOS keyboard only does this, it sends no Enter.
-  note.addEventListener('change', save);
-  note.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && !e.isComposing) note.blur();
-  });
+  note.addEventListener('change', save); // leaving the field
+  // The keyboard's own "done" key submits a form. The button stays outside:
+  // a disabled one would block that.
+  const field = h('form', {
+    onsubmit: (e) => {
+      e.preventDefault();
+      note.blur();
+      save();
+    },
+  }, note);
 
   if (balanced) {
     return h('div', null,
-      h('h2', null, 'Коментар' + of), note, keep,
+      h('h2', null, 'Коментар' + of), field, keep,
       error,
       h('h2', null, 'Категорія' + of), h('div', { class: 'chips' }, tags),
       fold(folds, 'split', 'Розподілити інакше', false,
@@ -1034,7 +1067,7 @@ function allocationForm(data, part, screen, noteSaved) {
   }
   return h('div', null,
     proposal ? [h('h2', null, 'Як у коментарі до платежу'), proposal] : null,
-    h('h2', null, 'Коментар'), note, keep,
+    h('h2', null, 'Коментар'), field, keep,
     h('h2', null, 'Категорія'), h('div', { class: 'chips' }, tags),
     h('h2', null, 'Уся сума — чиї це гроші'), h('div', { class: 'chips' }, funds),
     error,
