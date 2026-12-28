@@ -14,6 +14,7 @@ from kalyta.bot import logic
 from kalyta.bot.parse import parse_allocation
 from kalyta.ledger import AllocationState, allocation_status
 from kalyta.llm import LocalModel, ModelError, ModelRefusedError, suggest
+from kalyta.settlements import settlement_fund
 from tests.bot_helpers import T0, op
 
 
@@ -30,7 +31,7 @@ def model(content: Any, seen: list[dict[str, Any]] | None = None, status: int = 
 def test_suggests_from_what_exists(conn: sqlite3.Connection, w: dict[str, int]) -> None:
     decided = op(conn, w["card"], "a1", T0, -5_000, description="Кавʼярня «Зерно»")
     logic.allocate_text(conn, decided, parse_allocation("я #кафе"))
-    txn = op(conn, w["card"], "a2", T0 + 60, -7_000, description="Кавʼярня «Млин»")
+    txn = op(conn, w["card"], "a2", T0 + 60, -7_000, description="Кавʼярня «Млин»", mcc=1)
     seen: list[dict[str, Any]] = []
     good = {"fund": "Особисті", "category": "Кафе"}
     found = asyncio.run(suggest(conn, model(good, seen), txn))
@@ -44,6 +45,29 @@ def test_suggests_from_what_exists(conn: sqlite3.Connection, w: dict[str, int]) 
     # A server that ignores the schema.
     invented = asyncio.run(suggest(conn, model({"fund": "Чорний день", "category": "Робота"}), txn))
     assert (invented.fund_id, invented.fund, invented.category) == (None, None, None)
+
+
+def test_the_rules_and_the_evidence_come_first(conn: sqlite3.Connection, w: dict[str, int]) -> None:
+    """The model once put a kebab on a friend, under groceries."""
+    settlement_fund(conn, w["aunt"])
+
+    def ask(op_id: str, **kw: Any) -> tuple[list[Any], Any]:
+        txn = op(conn, w["card"], op_id, T0, -20_000, **kw)
+        seen: list[dict[str, Any]] = []
+        found = asyncio.run(
+            suggest(conn, model({"fund": "Тітка", "category": "Продукти"}, seen), txn)
+        )
+        schema = seen[0]["response_format"]["json_schema"]["schema"]["properties"]
+        return schema["fund"]["enum"], (found.fund, found.category)
+
+    offered, found = ask("a1", description="Кебаб", mcc=5814)
+    assert "Тітка" not in offered and "Гальма" in offered
+    assert found == (None, "Кафе")
+    assert ask("a2", description="Кебаб", mcc=5814, comment="для Тітки")[1] == ("Тітка", "Кафе")
+    assert ask("a3", description="Переказ", mcc=4829)[1] == ("Тітка", "Продукти")
+    before = op(conn, w["card"], "a4", T0, -100, description="Ліки", mcc=1)
+    logic.allocate_text(conn, before, parse_allocation("тітка"))
+    assert ask("a5", description="Ліки", mcc=1)[1][0] == "Тітка"
 
 
 def test_a_refusal_says_why(conn: sqlite3.Connection, w: dict[str, int]) -> None:
