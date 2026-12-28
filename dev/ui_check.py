@@ -434,6 +434,9 @@ def edit_category(page: Page, name: str) -> None:
     """Rename a category there and back."""
     page.locator("#tabs button", has_text="Огляд").click()
     page.locator("#view:not(.busy) button.row", has_text="перейменувати").click()
+    page.wait_for_selector(".enter")
+    width = page.evaluate("[document.documentElement.scrollWidth, innerWidth]")
+    assert width[0] <= width[1], f"the page is wider than the screen: {width}"
     page.wait_for_selector("#view:not(.busy) .hero .desc:has-text('Категорії')")
     page.screenshot(path=OUT / f"{name}-22-categories.png")
     for old, new in (("Розваги", "Дозвілля"), ("Дозвілля", "Розваги")):

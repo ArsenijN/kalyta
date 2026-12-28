@@ -1243,7 +1243,7 @@ function allocationForm(data, part, screen, noteSaved) {
   return h('div', null,
     proposal ? [h('h2', null, 'Як у коментарі до платежу'), proposal] : null,
     h('h2', null, 'Коментар'), field, keep,
-    ask, opinion,
+    ask ? h('div', { class: 'chips card-gap' }, ask) : null, opinion,
     h('h2', null, 'Категорія'), h('div', { class: 'chips' }, tags),
     h('h2', null, 'Уся сума — чиї це гроші'), h('div', { class: 'chips' }, funds),
     error,

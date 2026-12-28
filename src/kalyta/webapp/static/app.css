@@ -121,6 +121,7 @@ button.row:active { background: var(--sep); }
 .chip.tag { font-size: 14px; padding: 6px 12px; color: var(--link); }
 .chip.on, .chip.tag.on { background: var(--button); color: var(--button-text); }
 .card.spaced { margin-top: 10px; }
+.card-gap { margin: 10px 0; }
 .form label { display: block; font-size: 13px; color: var(--hint); margin-bottom: 10px; }
 .form label input, .form label select { margin-top: 4px; font-size: 16px; }
 .chip:disabled, .primary:disabled { opacity: 0.5; }
@@ -297,4 +298,5 @@ body.sub #tabs { display: none; }
   from { opacity: 0; transform: translate(-50%, 12px); }
 }
 
-html { overflow-x: clip; }
+/* The sliding screen must not widen the page. */
+main { overflow-x: clip; }
