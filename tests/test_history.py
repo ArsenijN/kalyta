@@ -130,8 +130,28 @@ def test_a_jar_has_no_statement_before_it_was_opened(
     asyncio.run(drain(conn, handler))
     (task,) = history.latest(conn)
     assert (task.status, task.operations) == ("failed" if before else "done", 1)
-    assert task.error is not None and f"{status}: no such time" in task.error
+    assert task.error is not None
+    assert (f"{status}: no such time" if before else "це вся історія") in task.error
     assert task.done_to == T0 - 31 * DAY  # what was not received is not claimed
+
+
+def test_out_of_bounds_is_the_start_of_the_history(
+    conn: sqlite3.Connection, w: dict[str, int]
+) -> None:
+    """What monobank really says about months before an account or a jar was opened."""
+    op(conn, w["card"], "new", T0, 5_000, balance=12_000)  # 70.00 before it: not a clean start
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if int(request.url.path.rsplit("/", 1)[1]) < T0 - 20 * DAY:
+            return json_response({"errorDescription": "Value field 'to' out of bounds"}, 400)
+        return json_response([])
+
+    history.start(conn, T0 - 200 * DAY, now=T0 + DAY, only=[w["card"], w["save"]])
+    paths = asyncio.run(drain(conn, handler))
+    tasks = history.latest(conn)
+    assert [t.status for t in tasks] == ["done", "done"]
+    assert all(t.error == "раніших операцій monobank не має" for t in tasks)
+    assert len(paths) == 4  # one answer is enough, it is not asked again
 
 
 def test_dates_are_checked(conn: sqlite3.Connection, w: dict[str, int]) -> None:

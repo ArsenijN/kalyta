@@ -150,12 +150,14 @@ async def import_step(conn: sqlite3.Connection, client: MonoClient) -> bool:
     return True
 
 
-def _whole_jar_known(conn: sqlite3.Connection, account_id: int) -> bool:
-    """Whether the account is a jar that was empty before its first known operation.
+def _before_history(exc: MonoResponseError) -> bool:
+    """monobank's answer about a time before the account or jar was opened:
+    400 "Value field 'to' out of bounds"."""
+    return exc.status == 400 and "'to' out of bounds" in exc.reason
 
-    monobank answers with an error, not an empty list, about the time before a
-    jar was opened; an account gets the empty list.
-    """
+
+def _whole_jar_known(conn: sqlite3.Connection, account_id: int) -> bool:
+    """Whether the account is a jar that was empty before its first known operation."""
     row = conn.execute(
         "SELECT 1 FROM account a JOIN opening_balance o ON o.account_id = a.id"
         " WHERE a.id = ? AND a.is_jar = 1 AND o.source = 'statement' AND o.amount = 0",
@@ -167,10 +169,16 @@ def _whole_jar_known(conn: sqlite3.Connection, account_id: int) -> bool:
 def _refused(conn: sqlite3.Connection, task: sqlite3.Row, exc: MonoResponseError) -> None:
     """The account's older history is not to be had: the end of a jar's, or a failure."""
     said = f"{exc.status}: {exc.reason}"
+    note = None
     if _whole_jar_known(conn, task["account_id"]):
+        note = "це вся історія: раніше на банці нічого не було"
+    elif _before_history(exc):
+        note = "раніших операцій monobank не має"
+    if note is not None:
+        log.info("history import of account %d ends here: %s", task["account_id"], said)
         conn.execute(
             "UPDATE import_task SET status = 'done', error = ? WHERE id = ? AND status = 'queued'",
-            (f"раніше на банці нічого не було (monobank: {said})", task["id"]),
+            (note, task["id"]),
         )
     else:
         _fail(conn, f"monobank відповів помилкою {said}", task["id"])
