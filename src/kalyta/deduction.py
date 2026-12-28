@@ -205,7 +205,7 @@ _OWN_INCOME = (
     " LEFT JOIN category c ON c.id = al.category_id"
     " WHERE al.amount > 0 AND f.owner_id = ? AND f.is_settlement = 0"
     "   AND t.time >= ? AND t.cancelled_at IS NULL"
-    "   AND NOT EXISTS (SELECT 1 FROM txn_link l WHERE t.id IN (l.out_txn_id, l.in_txn_id))"
+    "   AND NOT EXISTS (SELECT 1 FROM txn_link l WHERE l.out_txn_id = t.id OR l.in_txn_id = t.id)"
 )
 
 
@@ -252,7 +252,8 @@ def skipped(
         " LEFT JOIN fund f ON f.id = al.fund_id LEFT JOIN category c ON c.id = al.category_id"
         " WHERE t.amount > 0 AND t.cancelled_at IS NULL AND a.currency_code = 980"
         "   AND t.time >= :since AND t.time < :until"
-        "   AND NOT EXISTS (SELECT 1 FROM txn_link l WHERE t.id IN (l.out_txn_id, l.in_txn_id))"
+        "   AND NOT EXISTS (SELECT 1 FROM txn_link l"
+        "                   WHERE l.out_txn_id = t.id OR l.in_txn_id = t.id)"
         "   AND (al.id IS NULL OR f.is_settlement = 1 OR f.owner_id <> :me"
         "        OR coalesce(c.counted, 0) = 0 OR t.time < :start)"
         " ORDER BY t.time DESC, al.id DESC",

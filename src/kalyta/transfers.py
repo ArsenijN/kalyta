@@ -149,7 +149,7 @@ JOIN txn AS j ON j.id = l.in_txn_id
 JOIN txn AS p ON p.account_id = c.account_id AND p.id <> c.id
              AND p.time BETWEEN c.time - :w AND c.time + :w
 WHERE (j.description LIKE 'До %₴' OR j.description LIKE '%\\%' ESCAPE '\\')
-  AND NOT EXISTS (SELECT 1 FROM txn_link WHERE p.id IN (out_txn_id, in_txn_id))
+  AND NOT EXISTS (SELECT 1 FROM txn_link WHERE out_txn_id = p.id OR in_txn_id = p.id)
 """
 
 

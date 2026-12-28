@@ -139,7 +139,8 @@ def counterparty_key(row: sqlite3.Row) -> str | None:
 def _txn_counterparty(conn: sqlite3.Connection, txn_id: int) -> str | None:
     row = conn.execute(
         "SELECT mcc, counter_iban, counter_name, description FROM txn t WHERE id = ?"
-        " AND NOT EXISTS (SELECT 1 FROM txn_link l WHERE t.id IN (l.out_txn_id, l.in_txn_id))",
+        " AND NOT EXISTS (SELECT 1 FROM txn_link l"
+        "                 WHERE l.out_txn_id = t.id OR l.in_txn_id = t.id)",
         (txn_id,),
     ).fetchone()
     return None if row is None else counterparty_key(row)

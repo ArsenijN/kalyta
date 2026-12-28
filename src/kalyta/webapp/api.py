@@ -237,7 +237,16 @@ _LISTED = (
     " FROM txn t JOIN account a ON a.id = t.account_id"
     " JOIN txn_allocation_status s ON s.txn_id = t.id"
     " WHERE NOT (a.is_jar AND EXISTS (SELECT 1 FROM txn_link l"
-    "            WHERE t.id IN (l.out_txn_id, l.in_txn_id)))"
+    "            WHERE (l.out_txn_id = t.id OR l.in_txn_id = t.id)))"
+)
+# Everything a search looks in.
+_TEXTS = (
+    "t.description || ' ' || coalesce(t.comment, '') || ' ' || coalesce(t.draft_note, '')"
+    " || ' ' || coalesce((SELECT group_concat(al.note, ' ') FROM allocation al"
+    "                     WHERE al.txn_id = t.id), '')"
+    " || ' ' || coalesce((SELECT p.description FROM txn_link l JOIN txn p ON p.id ="
+    "                     CASE WHEN l.out_txn_id = t.id THEN l.in_txn_id ELSE l.out_txn_id END"
+    "                     WHERE l.out_txn_id = t.id OR l.in_txn_id = t.id), '')"
 )
 _OPEN = f" AND s.status NOT IN ('balanced', 'cancelled') AND a.currency_code = {FUND_CURRENCY}"
 
@@ -254,28 +263,20 @@ def _search(
         where, args = " AND t.time >= ? AND t.time < ?", logic.month_bounds(year, number)
     if only_open:
         where += _OPEN
-    rows = conn.execute(
-        "SELECT t.id, t.description, coalesce(t.comment, '') AS comment,"
-        " coalesce((SELECT group_concat(coalesce(al.note, ''), ' ') FROM allocation al"
-        "           WHERE al.txn_id = t.id), '') || ' ' || coalesce(t.draft_note, '') AS notes,"
-        " coalesce((SELECT p.description FROM txn_link l JOIN txn p ON p.id ="
-        "           CASE WHEN l.out_txn_id = t.id THEN l.in_txn_id ELSE l.out_txn_id END"
-        "           WHERE t.id IN (l.out_txn_id, l.in_txn_id)), '') AS partner"
-        + _LISTED
-        + where
-        + " ORDER BY t.time DESC, t.id DESC",
-        args,
-    ).fetchall()
+    needle = " ".join(q.split()).casefold()
+    # The texts of thousands of operations are read only when there is something to find in them.
+    texts = _TEXTS if needle else "''"
+    text = {
+        int(r[0]): r[1].casefold()
+        for r in conn.execute(
+            f"SELECT t.id, {texts}" + _LISTED + where + " ORDER BY t.time DESC, t.id DESC", args
+        )
+    }
     # When asking for undecided ones a top-up is listed itself: it needs a decision.
     parent_of = {} if only_open else automatic_top_ups(conn)
-    text = {
-        int(r["id"]): f"{r['description']} {r['comment']} {r['notes']} {r['partner']}".casefold()
-        for r in rows
-    }
     for child, parent in parent_of.items():
         if child in text and parent in text:
             text[parent] += " " + text.pop(child)
-    needle = " ".join(q.split()).casefold()
     hits = [txn_id for txn_id, haystack in text.items() if needle in haystack]
     return hits[:limit], len(hits)
 

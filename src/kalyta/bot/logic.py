@@ -126,7 +126,8 @@ def due_notifications(conn: sqlite3.Connection, *, now: int) -> list[int]:
     """Transactions to tell the owner about; the rest of the due ones are marked silently."""
     rows = conn.execute(
         "SELECT t.id, t.time, a.is_jar, a.currency_code, s.status,"
-        " EXISTS (SELECT 1 FROM txn_link l WHERE t.id IN (l.out_txn_id, l.in_txn_id)) AS linked"
+        " EXISTS (SELECT 1 FROM txn_link l"
+        "         WHERE l.out_txn_id = t.id OR l.in_txn_id = t.id) AS linked"
         " FROM txn t JOIN account a ON a.id = t.account_id"
         " JOIN txn_allocation_status s ON s.txn_id = t.id"
         " WHERE t.notified_at IS NULL AND t.source = 'mono'"
@@ -163,7 +164,7 @@ _NEEDS_DECISION = (
     " JOIN txn_allocation_status s ON s.txn_id = t.id"
     " WHERE s.status NOT IN ('balanced', 'cancelled') AND a.currency_code = ?"
     "   AND NOT (a.is_jar AND EXISTS (SELECT 1 FROM txn_link l"
-    "            WHERE t.id IN (l.out_txn_id, l.in_txn_id)))"
+    "            WHERE (l.out_txn_id = t.id OR l.in_txn_id = t.id)))"
 )
 
 
@@ -236,10 +237,10 @@ def load_txn(conn: sqlite3.Connection, txn_id: int) -> TxnView | None:
         " (SELECT pa.name FROM txn_link l JOIN txn p"
         "    ON p.id = CASE WHEN l.out_txn_id = t.id THEN l.in_txn_id ELSE l.out_txn_id END"
         "  JOIN account pa ON pa.id = p.account_id"
-        "  WHERE t.id IN (l.out_txn_id, l.in_txn_id)) AS partner_account,"
+        "  WHERE (l.out_txn_id = t.id OR l.in_txn_id = t.id)) AS partner_account,"
         " (SELECT p.description FROM txn_link l JOIN txn p"
         "    ON p.id = CASE WHEN l.out_txn_id = t.id THEN l.in_txn_id ELSE l.out_txn_id END"
-        "  WHERE t.id IN (l.out_txn_id, l.in_txn_id)) AS partner_description"
+        "  WHERE (l.out_txn_id = t.id OR l.in_txn_id = t.id)) AS partner_description"
         " FROM txn t JOIN account a ON a.id = t.account_id WHERE t.id = ?",
         (txn_id,),
     ).fetchone()
@@ -993,7 +994,7 @@ _MINE = (
     " LEFT JOIN category c ON c.id = al.category_id"
     " WHERE f.owner_id = ? AND f.is_settlement = 0 AND t.cancelled_at IS NULL"
     "   AND t.time >= ? AND t.time < ?"
-    "   AND NOT EXISTS (SELECT 1 FROM txn_link l WHERE t.id IN (l.out_txn_id, l.in_txn_id))"
+    "   AND NOT EXISTS (SELECT 1 FROM txn_link l WHERE l.out_txn_id = t.id OR l.in_txn_id = t.id)"
 )
 
 

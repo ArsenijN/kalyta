@@ -813,3 +813,45 @@ def test_note_moves_with_the_money(conn: sqlite3.Connection, w: dict[str, int]) 
     logic.allocate_whole(conn, txn, w["personal"], note="інше")
     logic.allocate_whole(conn, txn, w["brakes"])
     assert notes() == ["інше"]
+
+
+def test_no_table_is_scanned_for_every_operation(
+    conn: sqlite3.Connection, w: dict[str, int]
+) -> None:
+    """With thousands of operations a subquery without an index makes every screen crawl."""
+    paid = op(conn, w["card"], "a1", T0, -9_100)
+    op(conn, w["card"], "a2", T0 + 2, -900, mcc=4829)
+    op(conn, w["save"], "j2", T0 + 2, 900, description="До 10₴")
+    process_own_transfers(conn)
+    deduction.enable(conn, "Десятина", 1_000, since=T0 - 1)
+    seen: set[str] = set()
+
+    async def scenario(client: TestClient) -> None:
+        conn.set_trace_callback(seen.add)
+        await post(client, f"/api/txns/{paid}/allocate", {"fund_id": w["personal"]})
+        for path in (
+            "overview",
+            "txns",
+            "txns?view=todo",
+            "txns?q=кава",
+            "txns?open=1&month=2030-03",
+            f"txns/{paid}",
+            f"txns/{paid}/around",
+            "month",
+            f"funds/{w['personal']}",
+            "deduction?period=all",
+        ):
+            await get(client, "/api/" + path)
+        conn.set_trace_callback(None)
+
+    run(conn, scenario)
+    selects = [q for q in seen if q.lstrip().startswith("SELECT")]
+    assert len(selects) > 20
+    for query in selects:
+        repeated: set[int] = set()  # plan nodes run once per row of the outer query
+        for node, parent, _, detail in conn.execute("EXPLAIN QUERY PLAN " + query):
+            if parent in repeated or detail.startswith("CORRELATED"):
+                repeated.add(node)
+                # "d" is the one-row setting inside the fund_balance view.
+                one_row = detail in ("SCAN CONSTANT ROW", "SCAN d")
+                assert one_row or not detail.startswith("SCAN"), f"{detail}\n{query}"

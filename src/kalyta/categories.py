@@ -146,7 +146,8 @@ def _txn_row(conn: sqlite3.Connection, txn_id: int) -> sqlite3.Row | None:
     return conn.execute(
         "SELECT t.id, t.account_id, t.amount, t.mcc, t.description, t.counter_iban,"
         " t.counter_name, a.is_jar,"
-        " EXISTS (SELECT 1 FROM txn_link l WHERE t.id IN (l.out_txn_id, l.in_txn_id)) AS linked"
+        " EXISTS (SELECT 1 FROM txn_link l"
+        "         WHERE l.out_txn_id = t.id OR l.in_txn_id = t.id) AS linked"
         " FROM txn t JOIN account a ON a.id = t.account_id WHERE t.id = ?",
         (txn_id,),
     ).fetchone()
