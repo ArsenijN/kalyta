@@ -11,7 +11,7 @@ import sqlite3
 import time
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import date, datetime
 from enum import StrEnum
 from zoneinfo import ZoneInfo
 
@@ -44,7 +44,7 @@ from kalyta.ledger import (
     set_allocations,
     set_note,
 )
-from kalyta.money import format_money
+from kalyta.money import format_money, parse_amount
 from kalyta.settlements import (
     TRANSFER_MCC,
     Settlement,
@@ -53,6 +53,7 @@ from kalyta.settlements import (
     settlements,
 )
 from kalyta.transfers import automatic_top_ups
+from kalyta.wallet import BeforeWalletError, add_entry, wallet
 
 LOCAL_TZ = ZoneInfo("Europe/Kyiv")
 
@@ -164,7 +165,7 @@ _NEEDS_DECISION = (
     " FROM txn t JOIN account a ON a.id = t.account_id"
     " JOIN txn_allocation_status s ON s.txn_id = t.id"
     " WHERE s.status NOT IN ('balanced', 'cancelled') AND a.currency_code = ?"
-    "   AND NOT (a.is_jar AND EXISTS (SELECT 1 FROM txn_link l"
+    "   AND NOT ((a.is_jar OR a.kind = 'cash') AND EXISTS (SELECT 1 FROM txn_link l"
     "            WHERE (l.out_txn_id = t.id OR l.in_txn_id = t.id)))"
 )
 
@@ -1423,6 +1424,47 @@ def import_report(conn: sqlite3.Connection) -> str:
     else:
         lines.append(f"\n{usage}")
     return "\n".join(lines)
+
+
+CASH_USAGE = (
+    "<code>/cash 120 кава</code> — витратили, <code>/cash +500 за роботу</code> — отримали."
+    " Далі розподіліть, як звичайний платіж."
+)
+
+
+def cash_report(conn: sqlite3.Connection) -> str:
+    found = wallet(conn)
+    if found is None:
+        return "Гаманець вимкнений. Увімкнути: /app → «Огляд» → «Гаманець»."
+    return f"💵 У гаманці має бути <b>{format_money(found.balance)}</b>\n{CASH_USAGE}"
+
+
+def cash_entry(conn: sqlite3.Connection, text: str, *, now: int) -> int:
+    """ "120 кава" -> cash spent, "+500 за роботу" -> received; returns the transaction."""
+    if wallet(conn) is None:
+        raise ParseError("Гаманець вимкнений. Увімкнути: /app → «Огляд» → «Гаманець»")
+    first, _, what = text.strip().partition(" ")
+    amount = parse_amount(first.lstrip("+-−"))
+    if not amount:
+        raise ParseError("Формат: /cash 120 кава або /cash +500 за роботу")
+    return add_entry(conn, amount if first.startswith("+") else -amount, what, time=now)
+
+
+def cash_entry_on(
+    conn: sqlite3.Connection, amount: int, what: str, day: date | None, *, now: int
+) -> int:
+    """The same with a day; one before today is written down at its noon."""
+    at = now
+    if day is not None and day < datetime.fromtimestamp(now, LOCAL_TZ).date():
+        found = wallet(conn)
+        noon = int(datetime(day.year, day.month, day.day, 12, tzinfo=LOCAL_TZ).timestamp())
+        # The day the wallet was opened on counts from that moment.
+        opened_then = found and datetime.fromtimestamp(found.since, LOCAL_TZ).date() == day
+        at = max(noon, found.since) if found and opened_then else noon
+    try:
+        return add_entry(conn, amount, what, time=at)
+    except BeforeWalletError:
+        raise ParseError("Тоді гаманця ще не було: ця готівка вже в початковій сумі") from None
 
 
 def _tag(name: str) -> str:

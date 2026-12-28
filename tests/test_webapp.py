@@ -14,7 +14,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
-from kalyta import deduction
+from kalyta import deduction, wallet
 from kalyta.bot import logic
 from kalyta.bot.app import BotContext, app_listener, publish_commands
 from kalyta.bot.parse import parse_allocation
@@ -881,6 +881,8 @@ def test_no_table_is_scanned_for_every_operation(
     op(conn, w["save"], "j2", T0 + 2, 900, description="До 10₴")
     process_own_transfers(conn)
     deduction.enable(conn, "Десятина", 1_000, since=T0 - 1)
+    wallet.open_wallet(conn, 0, now=T0 - 1)
+    wallet.link(conn, op(conn, w["card"], "a3", T0 + 9, -5_000, mcc=6011))
     seen: set[str] = set()
 
     async def scenario(client: TestClient) -> None:
@@ -897,6 +899,7 @@ def test_no_table_is_scanned_for_every_operation(
             "month",
             f"funds/{w['personal']}",
             "deduction?period=all",
+            "wallet",
         ):
             await get(client, "/api/" + path)
         conn.set_trace_callback(None)

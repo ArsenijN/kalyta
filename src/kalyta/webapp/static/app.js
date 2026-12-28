@@ -388,6 +388,11 @@ const TAB_VIEWS = {
       parts.push(h('button', { class: 'primary', onclick: () => selectTab('todo') }, `Чекають розподілу: ${data.todo}`));
     }
     parts.push(h('h2', null, 'Фонди'), funds);
+    const cash = h('button', { class: 'row', onclick: () => open({ kind: 'wallet' }) },
+      h('span', { class: 'main' }, h('div', { class: 'title' }, '💵 Гаманець'),
+        h('div', { class: 'sub' }, data.cash === null ? 'вести облік готівки' : 'має бути готівкою, входить в «Особисті»')),
+      data.cash === null ? null : h('span', { class: 'amount' }, money(data.cash)));
+    if (data.cash !== null) parts.push(h('h2', null, 'Готівка'), h('div', { class: 'list' }, cash));
     parts.push(h('h2', null, 'Розрахунки з людьми'));
     if (data.settlements.length) {
       parts.push(h('div', { class: 'list' }, data.settlements.map((s) => h('button', {
@@ -412,6 +417,7 @@ const TAB_VIEWS = {
       h('div', { class: 'sub' }, !d ? 'вимкнене' : d.uncategorized ? `без категорії: ${d.uncategorized}` : 'за тиждень, після сплати…')),
     h('span', { class: 'amount' }, due))));
     parts.push(h('h2', null, 'Дані'), h('div', { class: 'list' },
+      data.cash === null ? cash : null,
       h('button', { class: 'row', onclick: () => open({ kind: 'categories' }) },
         h('span', { class: 'main' }, h('div', { class: 'title' }, 'Категорії'),
           h('div', { class: 'sub' }, 'перейменувати, об\u2019єднати, видалити'))),
@@ -630,6 +636,122 @@ SCREENS.category_edit = async (screen) => {
         asksTwice('Видалити категорію', () => (c.used ? `Записів без категорії стане: ${c.used}. Видалити?` : 'Точно видалити?'),
           change(() => ({ delete: true }), '✓ Видалено')))]);
 };
+
+// --- cash ---------------------------------------------------------------------
+
+function cashForm(label, fields, action) {
+  const error = h('div', { class: 'error', hidden: true });
+  const send = h('button', {
+    class: 'primary',
+    onclick: async () => {
+      send.disabled = true;
+      error.hidden = true;
+      try {
+        await action();
+      } catch (e) {
+        haptic('error');
+        error.textContent = '⚠️ ' + e.message;
+        error.hidden = false;
+      }
+      send.disabled = false;
+    },
+  }, label);
+  return h('div', { class: 'card form' }, fields, send, error);
+}
+
+const amountInput = () => h('input', { inputmode: 'decimal', placeholder: '0,00', maxlength: 15 });
+
+SCREENS.wallet = async (screen) => {
+  const limit = screen.limit || 100;
+  const w = await api('wallet?limit=' + limit);
+  // A new entry waits for its fund and category right away.
+  const write = async (body, same) => {
+    const { txn } = await api('wallet', body);
+    haptic('success');
+    if (txn) open({ kind: 'txn', id: txn });
+    else {
+      toast(same);
+      show();
+    }
+  };
+  if (!w.on) {
+    const amount = amountInput();
+    return h('div', null,
+      h('div', { class: 'hero' }, h('div', { class: 'desc' }, '💵 Гаманець')),
+      h('p', { class: 'muted' }, 'Облік готівки поруч із карткою. Зняли гроші в банкоматі — вони переходять у гаманець, а не у витрати. Готівкові покупки й надходження записуєте самі та розподіляєте, як звичайні платежі.'),
+      cashForm('Почати', h('label', null, 'Скільки готівки зараз', amount),
+        () => write({ open: amount.value }, '✓ Гаманець відкрито')),
+      h('p', { class: 'muted small' }, 'Рахуйте лише свої гроші: сума додасться до фонду «Особисті». Дохід чи десятину вона не змінить.'));
+  }
+  let way = 'spent';
+  const amount = amountInput();
+  const what = h('input', { maxlength: 100, placeholder: 'кава, ринок, від кого…' });
+  const day = h('input', { type: 'date', value: isoDay(Date.now() / 1000), min: isoDay(w.since), max: isoDay(Date.now() / 1000) });
+  const ways = [['spent', 'Витратили'], ['received', 'Отримали']].map(([id, label]) => h('button', {
+    class: 'chip' + (id === way ? ' on' : ''),
+    'aria-pressed': String(id === way),
+    onclick: (e) => {
+      way = id;
+      for (const b of ways) {
+        b.classList.toggle('on', b === e.currentTarget);
+        b.setAttribute('aria-pressed', String(b === e.currentTarget));
+      }
+    },
+  }, label));
+  const real = amountInput();
+  return h('div', null,
+    h('div', { class: 'hero' },
+      h('div', { class: 'desc' }, '💵 Гаманець'),
+      h('div', { class: 'amount' }, money(w.balance)),
+      h('div', { class: 'muted small' }, `Стільки має бути готівкою. Облік з ${when(w.since, true)}.`)),
+    w.balance < 0 ? h('p', { class: 'small danger' }, 'Менше нуля: якесь надходження не записано. Звірте готівку нижче.') : null,
+    h('h2', null, 'Новий запис'),
+    cashForm('Записати', [
+      h('div', { class: 'chips card-gap' }, ways),
+      h('label', null, 'Сума', amount), h('label', null, 'На що чи від кого', what), h('label', null, 'Коли', day),
+    ], () => write({ [way]: amount.value, what: what.value, date: day.value })),
+    fold(state.folds, 'count', 'Звірити: скільки є насправді', false,
+      cashForm('Звірити', h('label', null, 'Перерахували готівку', real),
+        () => write({ count: real.value }, '✓ Усе збігається')),
+      h('p', { class: 'muted small' }, 'Якщо сума інша, різниця стане записом «Звірка готівки», і ви скажете, що це було.')),
+    h('h2', null, 'Записи'),
+    w.items.length ? byDay(w.items) : h('p', { class: 'muted' }, 'Ще нічого немає. Зняття з картки позначають у самому платежі: «Це зняття готівки».'),
+    w.total > w.items.length ? h('button', {
+      class: 'primary',
+      onclick: () => { screen.limit = limit + 100; show(window.scrollY); },
+    }, `Показати ще (${w.items.length} з ${w.total})`) : null,
+    w.total ? null : h('div', { class: 'card form' }, asksTwice('Вимкнути гаманець', () => 'Точно вимкнути?', async () => {
+      await api('wallet', { close: true });
+      toast('✓ Гаманець вимкнено');
+      back();
+    })));
+};
+
+// In an operation: it is a withdrawal or a deposit, it is not after all, or drop an entry.
+function cashActions(data) {
+  const t = data.txn;
+  const { role, sure } = data.cash;
+  if (!role) return null;
+  const send = (on, done) => async () => {
+    const { txn } = await api(`txns/${t.id}/cash`, { on });
+    haptic('success');
+    toast(done);
+    if (txn === t.id) show();
+    else back(); // what was on screen is gone
+  };
+  if (role === 'can_link') {
+    const label = t.amount < 0 ? '💵 Це зняття готівки' : '💵 Це готівка з гаманця';
+    const question = () => (t.amount < 0 ? 'Точно перенести в гаманець?' : 'Точно взяти з гаманця?');
+    const button = asksTwice(label, question, send(true, '✓ Гаманець оновлено'));
+    if (!sure) button.className = 'chip';
+    return h('div', { class: 'card-gap' }, button);
+  }
+  const undo = role === 'entry'
+    ? asksTwice('Видалити запис', () => 'Точно видалити?', send(false, '✓ Запис видалено'))
+    : asksTwice('Це не готівка: скасувати переказ', () => 'Точно скасувати?', send(false, '✓ Скасовано, розподіліть платіж'));
+  undo.className = 'chip';
+  return h('div', { class: 'card-gap' }, undo);
+}
 
 // --- importing old history ---------------------------------------------------
 
@@ -1010,6 +1132,9 @@ function txnScreen(data, screen) {
       parts.push(h('p', { class: 'small' }, `👤 ${s.person}: ${line}`));
     }
   }
+  const cash = cashActions(data);
+  const cashFirst = data.cash.role === 'can_link' && data.cash.sure;
+  if (cashFirst) parts.push(cash);
   if (t.status !== 'cancelled') parts.push(allocationForm(data, part, screen, noteSaved));
   if (data.top_ups.length) {
     parts.push(h('h2', null, 'На банки з цього платежу'), h('div', { class: 'list' }, data.top_ups.map((c) => h('button', {
@@ -1021,6 +1146,7 @@ function txnScreen(data, screen) {
       h('div', { class: 'sub' }, c.partner_description)),
     h('span', { class: 'amount' }, money(c.amount))))));
   }
+  if (!cashFirst) parts.push(cash);
   return h('div', null, parts);
 }
 

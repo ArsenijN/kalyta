@@ -44,7 +44,7 @@ from aiogram.types import (
     WebAppInfo,
 )
 
-from kalyta import deduction, history, settlements
+from kalyta import deduction, history, settlements, wallet
 from kalyta.bot import logic
 from kalyta.bot.parse import ParseError, parse_allocation
 from kalyta.ledger import (
@@ -86,6 +86,7 @@ HELP = (
     "/debts [ім'я] — хто кому винен; з іменем — історія розрахунку\n"
     "/owe Ім'я сума [за що] — я винен без руху грошей (річ у розстрочку, старий борг)\n"
     "/owed Ім'я сума [за що] — мені винні без руху грошей\n"
+    "/cash 120 кава — готівка з гаманця (якщо ви його ведете); без суми — скільки там має бути\n"
     "/categories — список категорій\n"
     "/tithe — десятина чи інше відрахування, якщо увімкнене\n"
     "/import дата — завантажити старіші платежі з monobank\n"
@@ -105,6 +106,8 @@ GUIDE = (
     "📤 Повернули людині гроші чи віддали борг → її ім'я\n"
     "💵 Людина дала вам готівку (картка не бачить) → <code>/owe Ім'я сума</code>\n"
     "💵 Ви дали людині готівку → <code>/owed Ім'я сума</code>\n"
+    "💵 Якщо ведете «Гаманець», то замість цих двох: <code>/cash +100</code> чи"
+    " <code>/cash 100</code>, далі — ім'я людини\n"
     "📱 Річ у розстрочку → один раз <code>/owe Ім'я повна_сума за що</code>,"
     " далі кожен платіж — її ім'я\n"
     "🏦 Зняли з банки на ціль → кнопка фонду цілі (напр. «Підписки»)\n"
@@ -128,6 +131,7 @@ COMMANDS = (
     ("guide", "Шпаргалка: як позначати різні випадки"),
     ("owe", "Я винен / отримав від людини готівку: Ім'я сума"),
     ("owed", "Мені винні / дав людині готівку: Ім'я сума"),
+    ("cash", "Гаманець: 120 кава — витратили, +500 — отримали"),
     ("categories", "Категорії"),
     ("tithe", "Відрахування (десятина)"),
     ("import", "Завантажити старіші платежі"),
@@ -265,6 +269,8 @@ def keyboard(conn: sqlite3.Connection, txn_id: int) -> InlineKeyboardMarkup:
     if proposal:
         label = "💬 " + logic.comment_split_label(conn, proposal)
         rows.insert(0, [InlineKeyboardButton(text=label, callback_data=f"c:{txn_id}")])
+    if wallet.role(conn, txn_id) == (wallet.CashRole.CAN_LINK, True):
+        rows.insert(0, [InlineKeyboardButton(text="💵 У гаманець", callback_data=f"w:{txn_id}")])
     rows.append(
         [
             InlineKeyboardButton(text="✂️ Розбити", callback_data=f"s:{txn_id}"),
@@ -507,6 +513,32 @@ def build_dispatcher(ctx: BotContext) -> Dispatcher:
             await _after_allocation(
                 bot, ctx, query.message.chat.id, txn_id, query.message.message_id
             )
+
+    @owner.callback_query(F.data.startswith("w:"))
+    async def on_cash(query: CallbackQuery, bot: Bot) -> None:
+        txn_id = int((query.data or "").split(":")[1])
+        try:
+            wallet.link(ctx.conn, txn_id)
+        except LedgerError:
+            await query.answer("Операція вже змінилась", show_alert=True)
+            return
+        await query.answer("✓ Готівка в гаманці")
+        if isinstance(query.message, Message):
+            await _after_allocation(
+                bot, ctx, query.message.chat.id, txn_id, query.message.message_id
+            )
+
+    @owner.message(Command("cash"))
+    async def on_cash_entry(message: Message, command: CommandObject, bot: Bot) -> None:
+        if not command.args:
+            await message.answer(logic.cash_report(ctx.conn))
+            return
+        try:
+            txn_id = logic.cash_entry(ctx.conn, command.args, now=int(time.time()))
+        except ParseError as exc:
+            await message.answer(f"⚠️ {html.escape(str(exc))}")
+            return
+        await send_txn(bot, ctx, txn_id)
 
     @owner.callback_query(F.data.startswith("x:"))
     async def on_cancel(query: CallbackQuery) -> None:

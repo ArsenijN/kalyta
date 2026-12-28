@@ -18,6 +18,7 @@ from collections import defaultdict
 
 from kalyta.db import transaction
 from kalyta.ledger import AllocationPart, FundKind, LedgerError, set_allocations
+from kalyta.wallet import follow_bank
 
 log = logging.getLogger(__name__)
 
@@ -30,7 +31,8 @@ FROM txn AS j
 JOIN account AS ja ON ja.id = j.account_id AND ja.is_jar = 1
 JOIN txn AS c ON c.amount = -j.amount AND c.time BETWEEN j.time - :w AND j.time + :w
 JOIN account AS ca
-  ON ca.id = c.account_id AND ca.is_jar = 0 AND ca.currency_code = ja.currency_code
+  ON ca.id = c.account_id AND ca.kind = 'bank' AND ca.is_jar = 0
+ AND ca.currency_code = ja.currency_code
 WHERE j.amount <> 0
   AND NOT EXISTS (SELECT 1 FROM txn_link WHERE out_txn_id = j.id OR in_txn_id = j.id)
   AND NOT EXISTS (SELECT 1 FROM txn_link WHERE out_txn_id = c.id OR in_txn_id = c.id)
@@ -184,4 +186,5 @@ def automatic_top_ups(conn: sqlite3.Connection) -> dict[int, int]:
 def process_own_transfers(conn: sqlite3.Connection) -> tuple[int, int]:
     """Link new pairs, then allocate what can be allocated. Returns (linked, allocated)."""
     with transaction(conn):
+        follow_bank(conn)
         return link_own_transfers(conn), allocate_own_transfers(conn)

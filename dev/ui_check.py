@@ -16,6 +16,8 @@ import asyncio
 import json
 import os
 import socket
+import sqlite3
+import subprocess
 import sys
 import threading
 import time
@@ -101,11 +103,11 @@ class Servers:
         self.loop.call_soon_threadsafe(self.loop.stop)
 
 
-def prepare_database(mono_port: int) -> Path:
+def prepare_database(mono_port: int, name: str) -> Path:
     from kalyta import cli
 
-    db = OUT / "ui.db"
-    for leftover in OUT.glob("ui.db*"):
+    db = OUT / f"ui-{name}.db"
+    for leftover in OUT.glob(f"ui-{name}.db*"):
         leftover.unlink()
     mono_url = f"http://127.0.0.1:{mono_port}"  # the stand-in started by main()
     os.environ["KALYTA_DB"] = str(db)
@@ -350,10 +352,7 @@ def walk(page: Page, name: str) -> None:
     page.wait_for_selector("#view:not(.busy) .chip.on:has-text('Усі')")
     page.locator("#view:not(.busy) button.row", has_text="Фонд «Приклад»").first.click()
     page.wait_for_selector("#view:not(.busy) .hero")
-    if name == "light":
-        shot("15-proposal")
-    else:  # the first theme has decided it already
-        page.locator("#view:not(.busy) details summary").click()
+    shot("15-proposal")
     page.get_by_role("button", name="💬").click()
     page.locator("#view:not(.busy) .list button.row", has_text="Цдака").click()
     page.wait_for_selector("#view:not(.busy) .list button.row.picked:has-text('Цдака')")
@@ -460,6 +459,61 @@ def ask_model(page: Page, name: str) -> None:
     page.wait_for_selector("#toast:not([hidden]):has-text('озподілено')")
 
 
+def cash_wallet(page: Page, name: str, withdraw: Callable[[], None]) -> None:
+    """Open the wallet, spend cash, count it, take a withdrawal in and back."""
+    page.locator("#view:not(.busy) .back").click()  # the next one to allocate is open
+    page.locator("#tabs button", has_text="Огляд").click()
+    page.locator("#view:not(.busy) button.row", has_text="Гаманець").click()
+    page.wait_for_selector("#view:not(.busy) .hero .desc:has-text('Гаманець')")
+    page.screenshot(path=OUT / f"{name}-25-wallet-off.png")
+    page.get_by_label("Скільки готівки зараз").fill("1000")
+    page.get_by_role("button", name="Почати").click()
+    page.get_by_text("Стільки має бути готівкою").wait_for()
+    page.get_by_label("Сума", exact=True).fill("120,50")
+    page.get_by_label("На що чи від кого").fill("ринок")
+    page.get_by_role("button", name="Записати").click()
+    page.wait_for_selector("#view:not(.busy) .hero .desc:has-text('ринок')")
+    page.locator("#view:not(.busy) .chips .chip", has_text="Особисті").first.click()
+    page.wait_for_selector("#toast:not([hidden]):has-text('Збережено')")
+    page.locator("#view:not(.busy) h2", has_text="Розподіл").wait_for()
+    page.screenshot(path=OUT / f"{name}-26-cash-entry.png", full_page=True)
+    page.locator("#view:not(.busy) .back").click()
+    page.locator("#view:not(.busy) button.row", has_text="ринок").first.wait_for()
+    page.locator("#view:not(.busy) details summary", has_text="Звірити").click()
+    page.screenshot(path=OUT / f"{name}-27-wallet.png", full_page=True)
+    page.get_by_label("Перерахували готівку").fill("800")
+    page.get_by_role("button", name="Звірити", exact=True).click()
+    page.wait_for_selector("#view:not(.busy) .hero .desc:has-text('Звірка готівки')")
+    page.get_by_role("button", name="Видалити запис").click()
+    page.get_by_role("button", name="Точно видалити?").click()
+    page.get_by_text("Стільки має бути готівкою").wait_for()
+    withdraw()
+    page.locator("#view:not(.busy) .back").click()
+    page.locator("#tabs button", has_text="Операції").click()
+    page.locator("#view:not(.busy) button.row", has_text="Банкомат").first.click()
+    page.get_by_role("button", name="Це зняття готівки").click()
+    page.screenshot(path=OUT / f"{name}-28-withdrawal.png", full_page=True)
+    page.get_by_role("button", name="Точно перенести").click()
+    page.get_by_text("Переказ між своїми рахунками: Гаманець").wait_for()
+    page.screenshot(path=OUT / f"{name}-29-linked.png", full_page=True)
+    page.get_by_role("button", name="Це не готівка").click()
+    page.get_by_role("button", name="Точно скасувати?").click()
+    page.get_by_role("button", name="Це зняття готівки").wait_for()
+    width = page.evaluate("[document.documentElement.scrollWidth, innerWidth]")
+    assert width[0] <= width[1], f"the page is wider than the screen: {width}"
+    page.locator("#view:not(.busy) .back").click()
+
+
+def add_withdrawal(conn: sqlite3.Connection) -> None:
+    from kalyta.ledger import add_manual_transaction
+
+    card = conn.execute("SELECT id FROM account WHERE kind = 'bank' AND is_jar = 0").fetchone()[0]
+    txn = add_manual_transaction(
+        conn, card, time=int(time.time()), amount=-50_000, description="Банкомат"
+    )
+    conn.execute("UPDATE txn SET mcc = 6011 WHERE id = ?", (txn,))
+
+
 def stand_in_model() -> LocalModel:
     """Always the same answer, in place of LM Studio."""
     content = json.dumps({"fund": "Особисті", "category": "Дім"})
@@ -469,11 +523,19 @@ def stand_in_model() -> LocalModel:
 
 
 def main() -> int:
+    """Each theme in its own process and on its own database, side by side."""
     OUT.mkdir(parents=True, exist_ok=True)
+    if len(sys.argv) > 1:
+        return check(sys.argv[1])
+    runs = [subprocess.Popen([sys.executable, __file__, name]) for name in THEMES]
+    return max([run.wait() for run in runs])
+
+
+def check(name: str) -> int:
     servers = Servers()
     mono_port, app_port = free_port(), free_port()
     servers.start(FakeMono(seed=7, days=50).app(), mono_port)
-    db = prepare_database(mono_port)
+    db = prepare_database(mono_port, name)
     decide_some(db)
 
     from kalyta import db as kdb
@@ -488,7 +550,7 @@ def main() -> int:
     try:
         with sync_playwright() as p:
             browser = p.chromium.launch()
-            for name, theme in THEMES.items():
+            for theme in (THEMES[name],):
                 context = browser.new_context(
                     viewport={"width": 390, "height": 844},
                     device_scale_factor=2,
@@ -524,6 +586,7 @@ def main() -> int:
                     hide_old(page, name)
                     edit_category(page, name)
                     ask_model(page, name)
+                    cash_wallet(page, name, lambda: servers.call(lambda: add_withdrawal(conn)))
                 except Exception as exc:
                     page.screenshot(path=OUT / f"{name}-failed.png", full_page=True)
                     problems.append(f"{name}: {type(exc).__name__}: {exc}")

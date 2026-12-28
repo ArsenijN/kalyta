@@ -23,7 +23,7 @@ from typing import Any
 
 from aiohttp import web
 
-from kalyta import deduction, history
+from kalyta import deduction, history, wallet
 from kalyta.bot import logic
 from kalyta.bot.parse import MissingPartError, ParseError, parse_allocation
 from kalyta.categories import (
@@ -46,6 +46,7 @@ from kalyta.ledger import (
     save_draft_note,
 )
 from kalyta.llm import LocalModel, ModelError, ModelRefusedError, suggest
+from kalyta.money import parse_amount
 from kalyta.mono.client import MAX_STATEMENT_WINDOW
 from kalyta.settlements import settlements, suggested_settlement
 from kalyta.transfers import automatic_top_ups
@@ -102,6 +103,9 @@ def add_routes(app: web.Application, webapp: WebApp) -> None:
     r.add_get("/api/txns/{id:\\d+}/around", _api(_around))
     r.add_post("/api/txns/{id:\\d+}/allocate", _api(_allocate))
     r.add_post("/api/txns/{id:\\d+}/suggest", _api(_suggest))
+    r.add_post("/api/txns/{id:\\d+}/cash", _api(_cash))
+    r.add_get("/api/wallet", _api(_wallet))
+    r.add_post("/api/wallet", _api(_change_wallet))
     r.add_get("/api/categories", _api(_categories))
     r.add_post("/api/categories/{id:\\d+}", _api(_change_category))
     r.add_post("/api/stale", _api(_hide_stale))
@@ -193,6 +197,7 @@ async def _overview(_: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:
     ]
     st = deduction.status(conn)
     _, pending = logic.todo(conn, limit=0)
+    cash = wallet.wallet(conn)
     return {
         "todo": pending,
         "funds": funds,
@@ -209,6 +214,7 @@ async def _overview(_: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:
             "uncategorized": st.uncategorized,
         },
         "import": _import_state(conn),
+        "cash": None if cash is None else cash.balance,
     }
 
 
@@ -253,11 +259,11 @@ async def _txns(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any
     return {"items": items, "total": total, **extra}
 
 
-# The jar side of an own transfer is not listed: it is in the card side's details.
+# The jar or cash side of an own transfer is not listed: it is in the card side's details.
 _LISTED = (
     " FROM txn t JOIN account a ON a.id = t.account_id"
     " JOIN txn_allocation_status s ON s.txn_id = t.id"
-    " WHERE NOT (a.is_jar AND EXISTS (SELECT 1 FROM txn_link l"
+    " WHERE NOT ((a.is_jar OR a.kind = 'cash') AND EXISTS (SELECT 1 FROM txn_link l"
     "            WHERE (l.out_txn_id = t.id OR l.in_txn_id = t.id)))"
 )
 # Everything a search looks in.
@@ -364,8 +370,10 @@ async def _txn(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any]
     ]
     cause = logic.load_txn(conn, parent_of[view.id]) if view.id in parent_of else None
     proposal = logic.comment_split(conn, view.id)
+    cash_role, at_bank = wallet.role(conn, view.id)
     return {
         "txn": _txn_json(view),
+        "cash": {"role": cash_role, "sure": at_bank},
         "text": logic.allocation_text(conn, view.id),
         "proposal": logic.comment_split_label(conn, proposal) if proposal else None,
         "choices": choices,
@@ -448,6 +456,87 @@ async def _allocate(request: web.Request, conn: sqlite3.Connection) -> dict[str,
     updated = logic.load_txn(conn, view.id)
     assert updated is not None
     return {"txn": _txn_json(updated), "text": logic.allocation_text(conn, view.id)}
+
+
+async def _cash(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:
+    """Body {"on": true}: this card operation is a cash withdrawal or deposit;
+    {"on": false}: it is not after all, or delete an entry of the wallet."""
+    view = _load(conn, request)
+    on = (await _json(request)).get("on")
+    if type(on) is not bool:
+        raise ApiError(400, "Потрібне on")
+    try:
+        if on:
+            wallet.link(conn, view.id)
+            card = view.id
+        else:
+            card = wallet.remove(conn, view.id)
+    except LedgerError:
+        raise ApiError(400, "З цією операцією так не можна") from None
+    request.app[WEBAPP_KEY].on_allocated(view.id if card is None else card)
+    return {"txn": card}
+
+
+async def _wallet(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:
+    """The cash there should be and the wallet's entries, latest first; ?limit=."""
+    found = wallet.wallet(conn)
+    if found is None:
+        return {"on": False}
+    ids = [
+        r[0]
+        for r in conn.execute(
+            "SELECT id FROM txn WHERE account_id = ? ORDER BY time DESC, id DESC",
+            (found.account_id,),
+        )
+    ]
+    views = [logic.load_txn(conn, txn_id) for txn_id in ids[: _limit(request)]]
+    return {
+        "on": True,
+        "balance": found.balance,
+        "since": found.since,
+        "items": [_txn_json(v) for v in views if v is not None],
+        "total": len(ids),
+    }
+
+
+async def _change_wallet(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:
+    """One of:
+
+    * {"open": "350"} — start with this much cash;
+    * {"spent": "120,50"} or {"received": "500"}, with "what" and "date" (optional);
+    * {"count": "340"} — what there really is;
+    * {"close": true} — undo opening, while there are no entries.
+
+    Answers {"txn": id} of the new entry, which waits for its allocation, or null.
+    """
+    body = await _json(request)
+    now = int(request.app[WEBAPP_KEY].clock())
+    txn = None
+    try:
+        if body.get("close") is True:
+            wallet.close_wallet(conn)
+        elif "open" in body:
+            wallet.open_wallet(conn, _amount(body, "open"), now=now)
+        elif "count" in body:
+            txn = wallet.count(conn, _amount(body, "count"), now=now)
+        else:
+            key, sign = ("received", 1) if "received" in body else ("spent", -1)
+            amount = _amount(body, key)
+            day = _past_day(request, body) if body.get("date") else None
+            what = _short(body, "what") or ""
+            txn = logic.cash_entry_on(conn, sign * amount, what, day, now=now)
+    except ParseError as exc:
+        raise ApiError(400, str(exc)) from None
+    except LedgerError:
+        raise ApiError(400, "Так не вийде: гаманець уже змінився або сума нульова") from None
+    return {"txn": txn}
+
+
+def _amount(body: dict[str, Any], key: str) -> int:
+    amount = parse_amount("".join((_short(body, key) or "").split()))
+    if amount is None:
+        raise ApiError(400, "Сума — число, напр. 350 або 120,50")
+    return amount
 
 
 async def _suggest(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:
