@@ -1352,6 +1352,11 @@ def deduction_report(conn: sqlite3.Connection) -> str:
         lines.append(f"<b>Сплачено наперед: {format_money(-st.due)}</b>")
     else:
         lines.append("<b>Сплачено повністю ✓</b>")
+    early, early_income = deduction.before_start(conn, st.config)
+    if early:
+        lines.append(
+            f"<i>Доходи до {since} не враховано: {early} на {format_money(early_income)}</i>"
+        )
     lines.append("")
     paid = deduction.payments(conn, st.config)
     if paid and st.config.period != "payment":  # else it is the current period below

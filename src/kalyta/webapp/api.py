@@ -605,12 +605,14 @@ async def _deduction(request: web.Request, conn: sqlite3.Connection) -> dict[str
     skipped = deduction.skipped(conn, st.config, since=since, until=until)
     current, previous = deduction.PERIODS[every]
     income = sum(e.amount for e in incomes)
+    early, early_income = deduction.before_start(conn, st.config)
     return {
         "on": True,
         "name": st.config.name,
         "tag": "_".join(st.config.name.split()),
         "percent": st.config.percent,
         "started": st.config.since,
+        "early": {"count": early, "income": early_income},
         "due": st.due,
         "accrued": st.accrued,
         "paid": st.paid,

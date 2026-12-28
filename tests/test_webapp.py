@@ -538,6 +538,8 @@ def test_deduction_from_the_app(conn: sqlite3.Connection, w: dict[str, int]) -> 
         early = await get(client, "/api/deduction?period=previous")
         assert early["until"] <= early["started"] and early["incomes"] == []
         assert "early" in [e["reason"] for e in early["skipped"]]
+        assert early["early"] == {"count": 3, "income": 220_000}  # only what would count
+        assert "не враховано: 3 на 2 200,00 ₴" in logic.deduction_report(conn)
         await post(client, "/api/deduction", body)
         await get(client, "/api/deduction?period=era", status=400)
 

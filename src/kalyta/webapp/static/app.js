@@ -788,6 +788,8 @@ SCREENS.deduction = async () => {
       h('div', { class: 'amount' }, status),
       h('div', { class: 'muted small' }, `З ${when(d.started, true)}: нараховано ${money(d.accrued)}, сплачено ${money(d.paid)}`
         + (d.forgiven ? `, переплату ${money(d.forgiven)} скинуто` : ''))),
+    d.early.count ? h('p', { class: 'muted small center' },
+      `Відлік почався ${when(d.started, true)}. Раніші доходи не враховано: ${d.early.count} на ${money(d.early.income)}. Дату початку можна змінити внизу.`) : null,
     overpayment(d),
     d.uncategorized.length ? [
       h('h2', null, 'Без категорії — ще не враховані'),

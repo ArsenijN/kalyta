@@ -294,6 +294,17 @@ def incomes(
     )
 
 
+def before_start(conn: sqlite3.Connection, cfg: DeductionConfig) -> tuple[int, int]:
+    """Incomes that would count had the deduction started earlier: how many, and their sum."""
+    row = conn.execute(
+        "SELECT count(*), coalesce(sum(al.amount), 0)"
+        + _OWN_INCOME
+        + " AND c.counted = 1 AND t.time < ?",
+        (self_person(conn) or 0, 0, cfg.since),
+    ).fetchone()
+    return int(row[0]), int(row[1])
+
+
 def uncategorized(conn: sqlite3.Connection, cfg: DeductionConfig) -> list[Entry]:
     """Incomes with no category: it is not known yet whether they count."""
     return _entries(
