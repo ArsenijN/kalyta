@@ -269,6 +269,7 @@ body.sub #tabs { display: none; }
 
 #toast {
   position: fixed;
+  pointer-events: none; /* it may lie over the button to tap next */
   left: 50%;
   bottom: calc(84px + env(safe-area-inset-bottom));
   transform: translateX(-50%);
