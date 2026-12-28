@@ -13,7 +13,7 @@ import pytest
 from kalyta.bot import logic
 from kalyta.bot.parse import parse_allocation
 from kalyta.ledger import AllocationState, allocation_status
-from kalyta.llm import LocalModel, ModelError, suggest
+from kalyta.llm import LocalModel, ModelError, ModelRefusedError, suggest
 from tests.bot_helpers import T0, op
 
 
@@ -44,6 +44,14 @@ def test_suggests_from_what_exists(conn: sqlite3.Connection, w: dict[str, int]) 
     # A server that ignores the schema.
     invented = asyncio.run(suggest(conn, model({"fund": "Чорний день", "category": "Робота"}), txn))
     assert (invented.fund_id, invented.fund, invented.category) == (None, None, None)
+
+
+def test_a_refusal_says_why(conn: sqlite3.Connection, w: dict[str, int]) -> None:
+    txn = op(conn, w["card"], "a1", T0, -5_000)
+    body = {"error": {"message": "No models loaded."}}
+    transport = httpx.MockTransport(lambda _: httpx.Response(400, json=body))
+    with pytest.raises(ModelRefusedError, match="400: No models loaded"):
+        asyncio.run(suggest(conn, LocalModel("http://pc.test", transport=transport), txn))
 
 
 @pytest.mark.parametrize("llm", [model("не знаю"), model([]), model("{}"), model({}, status=500)])

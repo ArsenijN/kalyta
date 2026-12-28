@@ -45,7 +45,7 @@ from kalyta.ledger import (
     get_or_create_person,
     save_draft_note,
 )
-from kalyta.llm import LocalModel, ModelError, suggest
+from kalyta.llm import LocalModel, ModelError, ModelRefusedError, suggest
 from kalyta.mono.client import MAX_STATEMENT_WINDOW
 from kalyta.settlements import settlements, suggested_settlement
 from kalyta.transfers import automatic_top_ups
@@ -458,6 +458,9 @@ async def _suggest(request: web.Request, conn: sqlite3.Connection) -> dict[str, 
     view = _load(conn, request)
     try:
         found = await suggest(conn, llm, view.id)
+    except ModelRefusedError as exc:
+        log.warning("no suggestion: %s", exc)
+        raise ApiError(502, f"LM Studio відмовив ({exc.status}): {exc.reason}") from None
     except ModelError as exc:
         log.warning("no suggestion: %s", exc)
         raise ApiError(502, "Модель не відповіла: перевірте, чи ввімкнено LM Studio") from None

@@ -30,6 +30,15 @@ class ModelError(RuntimeError):
     """The model did not give a usable answer."""
 
 
+class ModelRefusedError(ModelError):
+    """The server is there but would not do it, e.g. no model is loaded or named."""
+
+    def __init__(self, status: int, reason: str) -> None:
+        super().__init__(f"the model server answered {status}: {reason}")
+        self.status = status
+        self.reason = reason
+
+
 @dataclass(frozen=True, slots=True)
 class LocalModel:
     url: str
@@ -138,6 +147,14 @@ def request_body(conn: sqlite3.Connection, txn_id: int, model: str = "") -> dict
     return {**body, "model": model} if model else body
 
 
+def _reason(response: httpx.Response) -> str:
+    try:
+        message = response.json()["error"]["message"]
+    except (ValueError, KeyError, TypeError):
+        return "no details"
+    return _cut(message) if isinstance(message, str) else "no details"
+
+
 async def suggest(conn: sqlite3.Connection, llm: LocalModel, txn_id: int) -> Suggestion:
     headers = {"Authorization": f"Bearer {llm.api_key}"} if llm.api_key else {}
     timeout = httpx.Timeout(TIMEOUT, connect=5.0)
@@ -148,7 +165,7 @@ async def suggest(conn: sqlite3.Connection, llm: LocalModel, txn_id: int) -> Sug
     except httpx.HTTPError as exc:
         raise ModelError(f"the model is unreachable: {type(exc).__name__}") from exc
     if response.status_code != 200:
-        raise ModelError(f"the model server answered {response.status_code}")
+        raise ModelRefusedError(response.status_code, _reason(response))
     try:
         answer = json.loads(response.json()["choices"][0]["message"]["content"])
         fund, category = answer["fund"], answer["category"]
