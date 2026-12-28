@@ -462,6 +462,7 @@ async def cmd_serve(settings: Settings, _: argparse.Namespace) -> int:
         notification_loop,
         run_polling,
     )
+    from kalyta.suggestions import suggestion_loop
     from kalyta.webapp.api import WebApp
     from kalyta.webapp.api import add_routes as add_webapp_routes
 
@@ -515,6 +516,9 @@ async def cmd_serve(settings: Settings, _: argparse.Namespace) -> int:
                     history.import_loop(conn, settings.mono_client, import_wake, finished)
                 )
             )
+
+        if (llm := settings.local_model()) is not None:
+            tasks.append(asyncio.create_task(suggestion_loop(conn, llm)))
 
         stop = asyncio.Event()
         loop = asyncio.get_running_loop()

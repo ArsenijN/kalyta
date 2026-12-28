@@ -232,3 +232,64 @@ def convert_to_fund(conn: sqlite3.Connection, person_id: int, kind: FundKind) ->
         )
         conn.execute("DELETE FROM person WHERE id = ?", (person_id,))  # counterparties cascade
     return fund_id
+
+
+ERRAND_WINDOW = 24 * 3600
+
+
+@dataclass(frozen=True, slots=True)
+class Errand:
+    """Money a person sent shortly before a purchase that it would cover."""
+
+    fund_id: int
+    person: str
+    amount: int  # what they sent
+    time: int
+
+
+def errand(conn: sqlite3.Connection, txn_id: int) -> Errand | None:
+    """Whose money a purchase may be: somebody sent some within a day before it, and
+    what is left of it is enough. Only a guess, for the owner to confirm."""
+    txn = conn.execute(
+        "SELECT t.time, t.amount FROM txn t JOIN account a ON a.id = t.account_id"
+        " WHERE t.id = ? AND t.amount < 0 AND t.mcc IS NOT ? AND a.is_jar = 0"
+        "   AND t.cancelled_at IS NULL AND NOT EXISTS (SELECT 1 FROM txn_link l"
+        "     WHERE l.out_txn_id = t.id OR l.in_txn_id = t.id)",
+        (txn_id, TRANSFER_MCC),
+    ).fetchone()
+    if txn is None:
+        return None
+    received = conn.execute(
+        "SELECT t.id, t.time, t.amount, EXISTS (SELECT 1 FROM allocation WHERE txn_id = t.id)"
+        "   AS decided"
+        " FROM txn t JOIN account a ON a.id = t.account_id"
+        " WHERE t.time > ? AND t.time <= ? AND t.amount > 0 AND t.mcc = ? AND a.is_jar = 0"
+        "   AND t.cancelled_at IS NULL AND NOT EXISTS (SELECT 1 FROM txn_link l"
+        "     WHERE l.out_txn_id = t.id OR l.in_txn_id = t.id)"
+        " ORDER BY t.time DESC",
+        (txn["time"] - ERRAND_WINDOW, txn["time"], TRANSFER_MCC),
+    ).fetchall()
+    for r in received:
+        if r["decided"]:  # a gift or pay went to the owner's own fund: not an errand
+            part = conn.execute(
+                "SELECT al.fund_id, al.amount, p.name FROM allocation al"
+                " JOIN fund f ON f.id = al.fund_id JOIN person p ON p.id = f.owner_id"
+                " WHERE al.txn_id = ? AND f.is_settlement = 1 AND f.status = 'open'",
+                (r["id"],),
+            ).fetchone()
+            if part is None:
+                continue
+            fund_id, amount, person = int(part[0]), int(part[1]), str(part[2])
+        else:
+            known = suggested_settlement(conn, r["id"])
+            if known is None:
+                continue
+            fund_id, amount, person = known.fund_id, int(r["amount"]), known.person
+        spent = conn.execute(
+            "SELECT coalesce(-sum(al.amount), 0) FROM txn t JOIN allocation al ON al.txn_id = t.id"
+            " WHERE t.time >= ? AND t.id <> ? AND al.fund_id = ? AND al.amount < 0",
+            (r["time"], txn_id, fund_id),
+        ).fetchone()[0]
+        if amount - spent >= -txn["amount"]:
+            return Errand(fund_id, person, amount, int(r["time"]))
+    return None

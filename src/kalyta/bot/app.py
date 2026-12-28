@@ -265,6 +265,10 @@ def keyboard(conn: sqlite3.Connection, txn_id: int) -> InlineKeyboardMarkup:
                 )
             ],
         )
+    elif (sent := settlements.errand(conn, txn_id)) is not None:
+        label = f"👤 {sent.person} (перед цим {format_money(sent.amount, sign=True)})"
+        data = f"a:{txn_id}:{sent.fund_id}"
+        rows.insert(0, [InlineKeyboardButton(text=label, callback_data=data)])
     proposal = logic.comment_split(conn, txn_id)
     if proposal:
         label = "💬 " + logic.comment_split_label(conn, proposal)

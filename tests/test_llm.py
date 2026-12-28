@@ -11,10 +11,12 @@ import httpx
 import pytest
 
 from kalyta.bot import logic
+from kalyta.bot.app import keyboard
 from kalyta.bot.parse import parse_allocation
 from kalyta.ledger import AllocationState, allocation_status
-from kalyta.llm import LocalModel, ModelError, ModelRefusedError, suggest
-from kalyta.settlements import settlement_fund
+from kalyta.llm import LocalModel, ModelError, ModelRefusedError, question, suggest
+from kalyta.settlements import errand, settlement_fund
+from kalyta.suggestions import ask_ahead, cached
 from tests.bot_helpers import T0, op
 
 
@@ -68,6 +70,54 @@ def test_the_rules_and_the_evidence_come_first(conn: sqlite3.Connection, w: dict
     before = op(conn, w["card"], "a4", T0, -100, description="Ліки", mcc=1)
     logic.allocate_text(conn, before, parse_allocation("тітка"))
     assert ask("a5", description="Ліки", mcc=1)[1][0] == "Тітка"
+
+
+def test_money_sent_for_a_purchase(conn: sqlite3.Connection, w: dict[str, int]) -> None:
+    aunt = settlement_fund(conn, w["aunt"])
+    sent = op(conn, w["card"], "i1", T0, 30_000, mcc=4829, description="Від: Тітка")
+    first = op(conn, w["card"], "o1", T0 + 600, -20_000, description="Кебаб", mcc=5814)
+    assert errand(conn, first) is None  # not known whose the money is
+    logic.allocate_text(conn, sent, parse_allocation("тітка"))
+    found = errand(conn, first)
+    assert found is not None and (found.fund_id, found.amount) == (aunt, 30_000)
+    assert "Тітка" in str(keyboard(conn, first).inline_keyboard[0][0].text)
+    asked = question(conn, first)
+    assert "Тітка" in asked.funds and asked.neighbours[0]["фонд"] == "Тітка"
+    second = op(conn, w["card"], "o2", T0 + 900, -15_000, description="Кіно", mcc=1)
+    assert errand(conn, second) is not None
+    logic.allocate_text(conn, first, parse_allocation("тітка"))
+    assert errand(conn, second) is None  # only 100.00 is left
+    late = op(conn, w["card"], "o3", T0 + 2 * 86_400, -100, description="Кіно", mcc=1)
+    assert errand(conn, late) is None
+    logic.allocate_text(conn, sent, parse_allocation("я"))  # a gift, not an errand
+    assert errand(conn, first) is None
+
+
+def test_answers_are_ready_before_they_are_asked_for(
+    conn: sqlite3.Connection, w: dict[str, int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("kalyta.bot.logic.time.time", lambda: T0 + 100)
+    txn = op(conn, w["card"], "a1", T0, -5_000, description="Лампа", mcc=1)
+    seen: list[dict[str, Any]] = []
+    llm = model({"fund": "Особисті", "category": "Дім"}, seen)
+
+    def ahead(llm: LocalModel = llm) -> None:
+        asyncio.run(ask_ahead(conn, llm, failed))
+
+    failed: set[str] = set()
+    ahead()
+    ahead()
+    ready = cached(conn, llm, txn)
+    assert ready is not None and (ready.fund, ready.category, len(seen)) == ("Особисті", "Дім", 1)
+    logic.new_fund(conn, "Ремонт")  # there is more to choose from now
+    assert cached(conn, llm, txn) is None
+    ahead()
+    assert len(seen) == 2 and cached(conn, llm, txn) is not None
+    op(conn, w["card"], "a2", T0 + 50, -100, description="Кава", mcc=1)
+    bad: list[dict[str, Any]] = []
+    for _ in range(2):  # no usable answer: not asked for again and again
+        ahead(model("не знаю", bad))
+    assert len(bad) == 2
 
 
 def test_a_refusal_says_why(conn: sqlite3.Connection, w: dict[str, int]) -> None:

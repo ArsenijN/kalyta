@@ -45,10 +45,11 @@ from kalyta.ledger import (
     get_or_create_person,
     save_draft_note,
 )
-from kalyta.llm import LocalModel, ModelError, ModelRefusedError, suggest
+from kalyta.llm import LocalModel, ModelError, ModelRefusedError
 from kalyta.money import parse_amount
 from kalyta.mono.client import MAX_STATEMENT_WINDOW
-from kalyta.settlements import settlements, suggested_settlement
+from kalyta.settlements import errand, settlements, suggested_settlement
+from kalyta.suggestions import ask, cached
 from kalyta.transfers import automatic_top_ups
 from kalyta.webapp.auth import AuthError, verify_init_data
 
@@ -371,6 +372,10 @@ async def _txn(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any]
     cause = logic.load_txn(conn, parent_of[view.id]) if view.id in parent_of else None
     proposal = logic.comment_split(conn, view.id)
     cash_role, at_bank = wallet.role(conn, view.id)
+    undecided = view.status is AllocationState.UNALLOCATED
+    sent = errand(conn, view.id) if undecided else None
+    llm = request.app[WEBAPP_KEY].llm
+    ready = cached(conn, llm, view.id) if undecided and llm is not None else None
     return {
         "txn": _txn_json(view),
         "cash": {"role": cash_role, "sure": at_bank},
@@ -380,7 +385,9 @@ async def _txn(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any]
         "categories": tags,
         "top_ups": [_txn_json(c) for c in children if c is not None],
         "cause": None if cause is None else _txn_json(cause),
-        "assistant": request.app[WEBAPP_KEY].llm is not None,
+        "assistant": llm is not None,
+        "suggestion": None if ready is None else asdict(ready),
+        "errand": None if sent is None else asdict(sent),
     }
 
 
@@ -546,7 +553,7 @@ async def _suggest(request: web.Request, conn: sqlite3.Connection) -> dict[str, 
         raise ApiError(503, "Локальну модель не налаштовано (LMSTUDIO_URL)")
     view = _load(conn, request)
     try:
-        found = await suggest(conn, llm, view.id)
+        found = await ask(conn, llm, view.id)
     except ModelRefusedError as exc:
         log.warning("no suggestion: %s", exc)
         raise ApiError(502, f"LM Studio відмовив ({exc.status}): {exc.reason}") from None

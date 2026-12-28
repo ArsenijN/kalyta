@@ -1334,22 +1334,31 @@ function allocationForm(data, part, screen, noteSaved) {
 
   // The local model's opinion; the owner applies it or not.
   const opinion = h('div', { class: 'card', hidden: true });
-  const ask = data.assistant && !balanced ? h('button', {
+  const showOpinion = (s) => {
+    const category = data.categories.find((c) => c.name === s.category);
+    opinion.replaceChildren(h('div', null,
+      h('p', null, !s.fund && !category ? '🤖 Не знаю, що запропонувати.'
+        : `🤖 ${[s.fund ? `«${s.fund}»` : 'фонд — не знаю', category ? `#${category.tag}` : 'категорія — не знаю'].join(' · ')}`),
+      s.fund_id ? h('button', {
+        class: 'primary',
+        onclick: () => submit({ fund_id: s.fund_id, tag: category ? category.tag : chosen || undefined, note: note.value.trim() }),
+      }, 'Так і записати') : null));
+    opinion.hidden = false;
+  };
+  if (data.suggestion && !balanced) showOpinion(data.suggestion); // thought of in the background
+  const sent = data.errand ? h('div', { class: 'card' },
+    h('p', null, `👤 ${data.errand.person}: ${money(data.errand.amount, true)} ${when(data.errand.time)}. Це покупка з тих грошей?`),
+    h('button', {
+      class: 'primary',
+      onclick: () => submit({ fund_id: data.errand.fund_id, tag: chosen || undefined, note: note.value.trim() }),
+    }, `Так, за гроші: ${data.errand.person}`)) : null;
+  const ask = data.assistant && !balanced && !data.suggestion ? h('button', {
     class: 'chip',
     onclick: async () => {
       ask.disabled = true;
       ask.textContent = '🤖 Думає…';
       try {
-        const s = await api(`txns/${t.id}/suggest`, {});
-        const category = data.categories.find((c) => c.name === s.category);
-        opinion.replaceChildren(h('div', null,
-          h('p', null, !s.fund && !category ? '🤖 Не знаю, що запропонувати.'
-            : `🤖 ${[s.fund ? `«${s.fund}»` : 'фонд — не знаю', category ? `#${category.tag}` : 'категорія — не знаю'].join(' · ')}`),
-          s.fund_id ? h('button', {
-            class: 'primary',
-            onclick: () => submit({ fund_id: s.fund_id, tag: category ? category.tag : chosen || undefined, note: note.value.trim() }),
-          }, 'Так і записати') : null));
-        opinion.hidden = false;
+        showOpinion(await api(`txns/${t.id}/suggest`, {}));
       } catch (e) {
         toast('⚠️ ' + e.message);
       }
@@ -1371,7 +1380,7 @@ function allocationForm(data, part, screen, noteSaved) {
   return h('div', null,
     proposal ? [h('h2', null, 'Як у коментарі до платежу'), proposal] : null,
     h('h2', null, 'Коментар'), field, keep,
-    ask ? h('div', { class: 'chips card-gap' }, ask) : null, opinion,
+    sent, ask ? h('div', { class: 'chips card-gap' }, ask) : null, opinion,
     h('h2', null, 'Категорія'), h('div', { class: 'chips' }, tags),
     h('h2', null, 'Уся сума — чиї це гроші'), h('div', { class: 'chips' }, funds),
     error,
