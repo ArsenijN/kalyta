@@ -278,3 +278,23 @@ body.sub #tabs { display: none; }
   padding: 10px 14px;
   font-size: 14px;
 }
+
+/* Short, and only when the screen changes: going in comes from the right, back from the left. */
+@media (prefers-reduced-motion: no-preference) {
+  .enter { animation: slide 180ms ease-out; --from: 28px; }
+  .return { animation: slide 180ms ease-out; --from: -28px; }
+  .appear { animation: slide 140ms ease-out; --from: 0; }
+  #toast { animation: rise 160ms ease-out; }
+  .row, .chip, .primary { transition: opacity 120ms, background-color 160ms; }
+  button.row:active, .chip:active, .primary:active { opacity: 0.6; }
+}
+
+@keyframes slide {
+  from { opacity: 0; transform: translateX(var(--from)); }
+}
+
+@keyframes rise {
+  from { opacity: 0; transform: translate(-50%, 12px); }
+}
+
+html { overflow-x: clip; }

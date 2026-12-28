@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 import time
+from datetime import datetime
 
 import pytest
 
@@ -443,3 +444,24 @@ def test_shares_must_make_the_whole(conn: sqlite3.Connection, w: dict[str, int])
         parse_allocation("я 150%")
     assert parse_allocation("я знижка 20%")[0].note == "знижка 20%"
     assert parse_allocation("я 100 знижка 20%")[0].percent is None
+
+
+def test_evening_reminder(conn: sqlite3.Connection, w: dict[str, int]) -> None:
+    def at(text: str) -> int:
+        return int(datetime.fromisoformat(text).replace(tzinfo=logic.LOCAL_TZ).timestamp())
+
+    op(conn, w["card"], "a1", at("2030-03-20T10:00"), -1_000)
+    evening = at("2030-03-20T20:30")
+    assert logic.reminder_due(conn, now=evening) == 0  # off by default
+    for bad in ("25:00", "20:61", "увечері"):
+        with pytest.raises(ParseError):
+            logic.set_reminder(conn, bad, now=evening)
+    logic.set_reminder(conn, "20:30", now=evening - 3_600)
+    assert logic.reminder_due(conn, now=evening - 60) == 0
+    assert logic.reminder_due(conn, now=evening + 10) == 1
+    logic.mark_reminded(conn, now=evening + 10)
+    assert logic.reminder_due(conn, now=evening + 40) == 0  # once a day
+    assert logic.reminder_due(conn, now=evening + 86_400) == 1
+    assert logic.reminder_due(conn, now=evening + 86_400 + 3 * 3_600) == 0  # too late
+    logic.set_reminder(conn, None, now=evening)
+    assert logic.reminder(conn) is None

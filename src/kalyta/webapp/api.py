@@ -26,7 +26,17 @@ from aiohttp import web
 from kalyta import deduction, history
 from kalyta.bot import logic
 from kalyta.bot.parse import MissingPartError, ParseError, parse_allocation
-from kalyta.categories import categories, get_category, set_counted
+from kalyta.categories import (
+    CategoryExistsError,
+    CategoryNotFoundError,
+    categories,
+    delete_category,
+    get_category,
+    merge_category,
+    rename_category,
+    set_counted,
+    usage,
+)
 from kalyta.ledger import (
     FUND_CURRENCY,
     AllocationState,
@@ -35,6 +45,7 @@ from kalyta.ledger import (
     get_or_create_person,
     save_draft_note,
 )
+from kalyta.llm import LocalModel, ModelError, suggest
 from kalyta.mono.client import MAX_STATEMENT_WINDOW
 from kalyta.settlements import settlements, suggested_settlement
 from kalyta.transfers import automatic_top_ups
@@ -65,6 +76,7 @@ class WebApp:
     on_allocated: Callable[[int], None] = field(default=lambda _: None)
     # Called after queueing a history import; None when there is no monobank token.
     start_import: Callable[[], None] | None = None
+    llm: LocalModel | None = None  # suggestions, if the owner runs a model
     clock: Callable[[], float] = time.time
 
 
@@ -89,6 +101,9 @@ def add_routes(app: web.Application, webapp: WebApp) -> None:
     r.add_get("/api/txns/{id:\\d+}", _api(_txn))
     r.add_get("/api/txns/{id:\\d+}/around", _api(_around))
     r.add_post("/api/txns/{id:\\d+}/allocate", _api(_allocate))
+    r.add_post("/api/txns/{id:\\d+}/suggest", _api(_suggest))
+    r.add_get("/api/categories", _api(_categories))
+    r.add_post("/api/categories/{id:\\d+}", _api(_change_category))
     r.add_post("/api/stale", _api(_hide_stale))
     r.add_post("/api/names", _api(_add_name))
     r.add_get("/api/month", _api(_month))
@@ -357,6 +372,7 @@ async def _txn(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any]
         "categories": tags,
         "top_ups": [_txn_json(c) for c in children if c is not None],
         "cause": None if cause is None else _txn_json(cause),
+        "assistant": request.app[WEBAPP_KEY].llm is not None,
     }
 
 
@@ -434,6 +450,20 @@ async def _allocate(request: web.Request, conn: sqlite3.Connection) -> dict[str,
     return {"txn": _txn_json(updated), "text": logic.allocation_text(conn, view.id)}
 
 
+async def _suggest(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:
+    """What the local model would choose; changes nothing."""
+    llm = request.app[WEBAPP_KEY].llm
+    if llm is None:
+        raise ApiError(503, "Локальну модель не налаштовано (LMSTUDIO_URL)")
+    view = _load(conn, request)
+    try:
+        found = await suggest(conn, llm, view.id)
+    except ModelError as exc:
+        log.warning("no suggestion: %s", exc)
+        raise ApiError(502, "Модель не відповіла: перевірте, чи ввімкнено LM Studio") from None
+    return asdict(found)
+
+
 async def _add_name(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:
     """Body {"kind": "fund" | "person" | "category", "name": ..., "txn_id": ...}.
 
@@ -458,6 +488,46 @@ async def _add_name(request: web.Request, conn: sqlite3.Connection) -> dict[str,
             raise ApiError(400, "Невідомо, що додати")
     except LedgerError as exc:
         raise ApiError(400, str(exc)) from None
+    return {"ok": True}
+
+
+async def _categories(_: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:
+    used = usage(conn)
+    return {
+        "items": [
+            {
+                "id": c.id,
+                "name": c.name,
+                "income": c.kind is CategoryKind.INCOME,
+                "deduction": c.deduction,
+                "used": used.get(c.id, 0),
+            }
+            for c in categories(conn)
+        ]
+    }
+
+
+async def _change_category(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:
+    """Body {"name": "Кава"}, {"merge": 7} (into that one), or {"delete": true}."""
+    category_id = int(request.match_info["id"])
+    body = await _json(request)
+    into = body.get("merge")
+    try:
+        if type(into) is int:
+            merge_category(conn, category_id, into)
+        elif body.get("delete") is True:
+            delete_category(conn, category_id)
+        else:
+            name = _short(body, "name")
+            if not name or not name.strip() or len(name) > 100:
+                raise ApiError(400, "Потрібна назва")
+            rename_category(conn, category_id, name)
+    except CategoryNotFoundError:
+        raise ApiError(404, "Такої категорії немає") from None
+    except CategoryExistsError as exc:
+        raise ApiError(400, f"«{exc.name}» вже є — об'єднайте їх") from None
+    except LedgerError:
+        raise ApiError(400, "Цю категорію так змінити не можна") from None
     return {"ok": True}
 
 

@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from kalyta import categories as cat
 from kalyta import cli, deduction
 from kalyta.bot import logic
 from kalyta.bot.app import BotContext, build_dispatcher
@@ -255,3 +256,36 @@ def test_cli_deduction_and_categories(
     with pytest.raises(SystemExit):
         cli.main(["categories", "Кафе", "--counted"])  # an expense cannot count
     assert cli.main(["deduction", "off"]) == 0
+
+
+def test_rename_merge_delete(conn: sqlite3.Connection, w: dict[str, int]) -> None:
+    def named(name: str) -> int:
+        return next(c.id for c in cat.categories(conn) if c.name == name)
+
+    txn = op(conn, w["card"], "r1", T0, -10_000, description="Крамниця")
+    logic.allocate_text(conn, txn, parse_allocation("я #кафе"))
+    cafe, food, work = named("Кафе"), named("Продукти"), named("Робота")
+    with pytest.raises(cat.CategoryExistsError):
+        cat.rename_category(conn, cafe, "продукти")
+    cat.rename_category(conn, cafe, "кафе")  # only the case
+    for bad in (cafe, work):
+        with pytest.raises(LedgerError):
+            cat.merge_category(conn, cafe, bad)
+    cat.merge_category(conn, cafe, food)
+    assert cat.usage(conn) == {food: 1} and cat.get_category(conn, cafe) is None
+    again = op(conn, w["card"], "r2", T0 + 1, -10_000, description="Крамниця")
+    assert cat.suggest_category(conn, again) == food  # what was learned moved along
+    cat.delete_category(conn, food)
+    assert cat.usage(conn) == {}
+    assert allocation_status(conn, txn).state is AllocationState.BALANCED
+
+    own = deduction.enable(conn, "Десятина", 1_000, since=T0)
+    for gone in (
+        lambda: cat.delete_category(conn, own),
+        lambda: cat.merge_category(conn, own, named("Дім")),
+    ):
+        with pytest.raises(LedgerError):
+            gone()
+    cat.rename_category(conn, own, "Внесок")
+    cfg = deduction.config(conn)
+    assert cfg is not None and cfg.name == "Внесок"

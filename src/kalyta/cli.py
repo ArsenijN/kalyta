@@ -361,7 +361,13 @@ def cmd_deduction(settings: Settings, args: argparse.Namespace) -> int:
 
 def cmd_categories(settings: Settings, args: argparse.Namespace) -> int:
     """List categories, or change one: rename it, mark income as counted for the deduction."""
-    from kalyta.categories import CategoryNotFoundError, categories, find_category
+    from kalyta.categories import (
+        CategoryExistsError,
+        CategoryNotFoundError,
+        categories,
+        find_category,
+        rename_category,
+    )
 
     conn = _open_db(settings)
     try:
@@ -383,9 +389,12 @@ def cmd_categories(settings: Settings, args: argparse.Namespace) -> int:
             raise SystemExit(f"«{args.name}» неоднозначно: {', '.join(exc.options)}") from None
         with db.transaction(conn):
             if args.rename:
-                conn.execute(
-                    "UPDATE category SET name = ? WHERE id = ?", (args.rename.strip(), category.id)
-                )
+                try:
+                    rename_category(conn, category.id, args.rename)
+                except CategoryExistsError as exc:
+                    raise SystemExit(
+                        f"«{exc.name}» вже є; об'єднати їх можна в застосунку"
+                    ) from None
             if args.counted is not None:
                 if category.kind != "income":
                     raise SystemExit("враховуватись для відрахування може лише категорія доходу")
@@ -473,6 +482,7 @@ async def cmd_serve(settings: Settings, _: argparse.Namespace) -> int:
             settings.tg_owner_id,
             on_allocated=app_listener(bot, ctx) if bot is not None else lambda _: None,
             start_import=start_import,
+            llm=settings.local_model(),
         ),
     )
     runner = web.AppRunner(app, access_log=None)

@@ -88,7 +88,8 @@ HELP = (
     "/owed Ім'я сума [за що] — мені винні без руху грошей\n"
     "/categories — список категорій\n"
     "/tithe — десятина чи інше відрахування, якщо увімкнене\n"
-    "/import дата — завантажити старіші платежі з monobank"
+    "/import дата — завантажити старіші платежі з monobank\n"
+    "/remind 20:30 — щодня нагадувати про нерозподілене; /remind off — вимкнути"
 )
 
 
@@ -130,6 +131,7 @@ COMMANDS = (
     ("categories", "Категорії"),
     ("tithe", "Відрахування (десятина)"),
     ("import", "Завантажити старіші платежі"),
+    ("remind", "Щоденне нагадування про нерозподілене"),
     ("help", "Як розподіляти"),
 )
 
@@ -424,6 +426,22 @@ def build_dispatcher(ctx: BotContext) -> Dispatcher:
             return
         logic.set_hints(ctx.conn, arg == "on")
         await message.answer("Підказки увімкнено" if arg == "on" else "Підказки вимкнено")
+
+    @owner.message(Command("remind"))
+    async def on_remind(message: Message, command: CommandObject) -> None:
+        arg = (command.args or "").strip().casefold()
+        if arg:
+            try:
+                logic.set_reminder(ctx.conn, None if arg == "off" else arg, now=int(time.time()))
+            except ParseError as exc:
+                await message.answer(str(exc))
+                return
+        at = logic.reminder(ctx.conn)
+        await message.answer(
+            "Нагадування вимкнене. Увімкнути: <code>/remind 20:30</code>"
+            if at is None
+            else f"Нагадую щодня о {at}, якщо є нерозподілене. Вимкнути: /remind off"
+        )
 
     @owner.message(Command("funds"))
     async def on_funds(message: Message) -> None:
@@ -774,6 +792,10 @@ async def notification_loop(bot: Bot, ctx: BotContext) -> None:
                 for txn_id in logic.due_notifications(ctx.conn, now=int(time.time())):
                     await send_txn(bot, ctx, txn_id)
                     logic.mark_notified(ctx.conn, txn_id, at=int(time.time()))
+                if waiting := logic.reminder_due(ctx.conn, now=int(time.time())):
+                    text = f"🌙 Чекають розподілу: {waiting}. Розібрати: /todo"
+                    await bot.send_message(ctx.owner_id, text)
+                    logic.mark_reminded(ctx.conn, now=int(time.time()))
             except TelegramAPIError as exc:
                 log.warning("could not send a notification, will retry: %s", exc)
             except Exception:

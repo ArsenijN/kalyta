@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from kalyta.llm import LocalModel
 from kalyta.mono import MonoClient
 from kalyta.mono.client import BASE_URL, SharedRateLimiter
 
@@ -29,6 +30,10 @@ class Settings:
     tg_owner_id: int | None = None
     # monobank's API; another address only for a development stand-in (dev/fake_mono.py)
     mono_api: str = "https://api.monobank.ua"
+    # LM Studio on the owner's computer; empty = no suggestions from a model
+    lmstudio_url: str = ""
+    lmstudio_model: str = ""
+    lmstudio_api_key: str = ""
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -59,7 +64,15 @@ class Settings:
             public_url=get("KALYTA_PUBLIC_URL").rstrip("/"),
             webhook_secret=get("KALYTA_WEBHOOK_SECRET"),
             mono_api=get("KALYTA_MONO_API", "https://api.monobank.ua").rstrip("/"),
+            lmstudio_url=get("LMSTUDIO_URL").rstrip("/"),
+            lmstudio_model=get("LMSTUDIO_MODEL"),
+            lmstudio_api_key=get("LMSTUDIO_API_KEY"),
         )
+
+    def local_model(self) -> LocalModel | None:
+        if not self.lmstudio_url:
+            return None
+        return LocalModel(self.lmstudio_url, self.lmstudio_model, self.lmstudio_api_key)
 
     def mono_client(self) -> MonoClient:
         # The limit is monobank's; a stand-in for development does not need it.

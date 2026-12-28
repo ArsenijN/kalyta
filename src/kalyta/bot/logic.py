@@ -6,6 +6,7 @@ Kept free of aiogram so it can be tested directly against the database.
 from __future__ import annotations
 
 import html
+import re
 import sqlite3
 import time
 from collections.abc import Collection, Sequence
@@ -313,6 +314,56 @@ def load_txn(conn: sqlite3.Connection, txn_id: int) -> TxnView | None:
 def _counterparty(name: str | None, description: str) -> str | None:
     name = " ".join((name or "").split())
     return name if name and name.casefold() not in description.casefold() else None
+
+
+# --- the evening reminder (off by default) -----------------------------------
+
+REMIND_WITHIN = 2 * 3600  # later than this it is not worth it: the service was off
+
+
+def reminder(conn: sqlite3.Connection) -> str | None:
+    """ "HH:MM", Kyiv time, or None when off."""
+    row = conn.execute("SELECT value FROM setting WHERE key = 'remind.at'").fetchone()
+    return None if row is None else str(row[0])
+
+
+def set_reminder(conn: sqlite3.Connection, text: str | None, *, now: int) -> None:
+    """ "20:30", "20" or None to turn it off; the first one is the next such moment."""
+    if text is None:
+        conn.execute("DELETE FROM setting WHERE key IN ('remind.at', 'remind.last')")
+        return
+    match = re.fullmatch(r"(\d{1,2})(?:[:.](\d{2}))?", text.strip())
+    if match is None or int(match[1]) > 23 or int(match[2] or 0) > 59:
+        raise ParseError("Час — у вигляді 20:30")
+    with transaction(conn):
+        _set(conn, "remind.at", f"{int(match[1]):02d}:{int(match[2] or 0):02d}")
+        _set(conn, "remind.last", str(now))
+
+
+def _set(conn: sqlite3.Connection, key: str, value: str) -> None:
+    conn.execute(
+        "INSERT INTO setting (key, value) VALUES (?, ?)"
+        " ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        (key, value),
+    )
+
+
+def reminder_due(conn: sqlite3.Connection, *, now: int) -> int:
+    """How many operations to remind about right now; 0: nothing to send."""
+    at = reminder(conn)
+    if at is None:
+        return 0
+    hour, minute = map(int, at.split(":"))
+    today = datetime.fromtimestamp(now, LOCAL_TZ)
+    moment = int(today.replace(hour=hour, minute=minute, second=0, microsecond=0).timestamp())
+    last = int(conn.execute("SELECT value FROM setting WHERE key = 'remind.last'").fetchone()[0])
+    if not moment <= now < moment + REMIND_WITHIN or last >= moment:
+        return 0
+    return todo(conn, limit=0, now=now)[1]
+
+
+def mark_reminded(conn: sqlite3.Connection, *, now: int) -> None:
+    _set(conn, "remind.last", str(now))
 
 
 def hints_on(conn: sqlite3.Connection) -> bool:

@@ -24,9 +24,12 @@ from datetime import date, timedelta
 from pathlib import Path
 from urllib.parse import quote, urlencode
 
+import httpx
 from aiohttp import web
 from fake_mono import TOKEN, FakeMono
 from playwright.sync_api import Page, sync_playwright
+
+from kalyta.llm import LocalModel
 
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "dev" / "out"
@@ -427,6 +430,41 @@ def hide_old(page: Page, name: str) -> None:
     page.get_by_text("без розподілу").wait_for()
 
 
+def edit_category(page: Page, name: str) -> None:
+    """Rename a category there and back."""
+    page.locator("#tabs button", has_text="Огляд").click()
+    page.locator("#view:not(.busy) button.row", has_text="перейменувати").click()
+    page.wait_for_selector("#view:not(.busy) .hero .desc:has-text('Категорії')")
+    page.screenshot(path=OUT / f"{name}-22-categories.png")
+    for old, new in (("Розваги", "Дозвілля"), ("Дозвілля", "Розваги")):
+        page.locator("#view:not(.busy) button.row", has_text=old).click()
+        page.get_by_label("Назва", exact=True).fill(new)
+        page.screenshot(path=OUT / f"{name}-23-category.png", full_page=True)
+        page.get_by_role("button", name="Перейменувати").click()
+        page.get_by_role("button", name=f"Точно «{new}»?").click()
+        page.locator("#view:not(.busy) button.row", has_text=new).wait_for()
+
+
+def ask_model(page: Page, name: str) -> None:
+    """The stand-in model suggests; the owner agrees."""
+    page.locator("#view:not(.busy) .back").click()
+    page.locator("#tabs button", has_text="Розподіл").click()
+    page.locator("#view:not(.busy) .list .row", has_text="Продуктовий").first.click()
+    page.get_by_role("button", name="Підказати").click()
+    page.get_by_text("🤖 «Особисті» · #Дім").wait_for()
+    page.screenshot(path=OUT / f"{name}-24-model.png")
+    page.get_by_role("button", name="Так і записати").click()
+    page.wait_for_selector("#toast:not([hidden]):has-text('озподілено')")
+
+
+def stand_in_model() -> LocalModel:
+    """Always the same answer, in place of LM Studio."""
+    content = json.dumps({"fund": "Особисті", "category": "Дім"})
+    answer = {"choices": [{"message": {"content": content}}]}
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, json=answer))
+    return LocalModel("http://model.test", transport=transport)
+
+
 def main() -> int:
     OUT.mkdir(parents=True, exist_ok=True)
     servers = Servers()
@@ -440,7 +478,7 @@ def main() -> int:
 
     conn = servers.call(lambda: kdb.connect(db))
     app = web.Application()
-    add_routes(app, WebApp(conn, BOT_TOKEN, OWNER, start_import=lambda: None))
+    add_routes(app, WebApp(conn, BOT_TOKEN, OWNER, start_import=lambda: None, llm=stand_in_model()))
     servers.start(app, app_port)
 
     problems: list[str] = []
@@ -481,6 +519,8 @@ def main() -> int:
                     walk(page, name)
                     forget_overpayment(page, name)
                     hide_old(page, name)
+                    edit_category(page, name)
+                    ask_model(page, name)
                 except Exception as exc:
                     page.screenshot(path=OUT / f"{name}-failed.png", full_page=True)
                     problems.append(f"{name}: {type(exc).__name__}: {exc}")

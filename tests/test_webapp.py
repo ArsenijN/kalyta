@@ -815,6 +815,33 @@ def test_note_moves_with_the_money(conn: sqlite3.Connection, w: dict[str, int]) 
     assert notes() == ["інше"]
 
 
+def test_categories_from_the_app(conn: sqlite3.Connection, w: dict[str, int]) -> None:
+    txn = op(conn, w["card"], "a1", T0, -1_000)
+    logic.allocate_text(conn, txn, parse_allocation("я #кафе"))
+
+    async def scenario(client: TestClient) -> None:
+        async def ids() -> dict[str, int]:
+            return {c["name"]: c["id"] for c in (await get(client, "/api/categories"))["items"]}
+
+        found = await ids()
+        cafe = f"/api/categories/{found['Кафе']}"
+        await post(client, cafe, {"name": " "}, status=400)
+        assert "вже є" in (await post(client, cafe, {"name": "дім"}, status=400))["error"]
+        await post(client, cafe, {"name": "Кавʼярні"})
+        await post(client, cafe, {"merge": found["Робота"]}, status=400)
+        await post(client, cafe, {"merge": found["Дім"]})
+        await post(client, cafe, {"delete": True}, status=404)
+        items = (await get(client, "/api/categories"))["items"]
+        assert [c["used"] for c in items if c["name"] == "Дім"] == [1]
+        await post(client, f"/api/categories/{found['Дім']}", {"delete": True})
+        assert "Дім" not in await ids()
+        # No model is set up: the app does not offer it.
+        assert (await get(client, f"/api/txns/{txn}"))["assistant"] is False
+        await post(client, f"/api/txns/{txn}/suggest", {}, status=503)
+
+    run(conn, scenario)
+
+
 def test_old_undecided_can_be_hidden(conn: sqlite3.Connection, w: dict[str, int]) -> None:
     now = int(conn.execute("SELECT unixepoch()").fetchone()[0])
     old, older = now - 60 * 86_400, now - 90 * 86_400

@@ -178,6 +178,7 @@ const state = {
 };
 let generation = 0;
 let shown = null; // the screen or tab on display
+let depth = 0; // of the stack then: tells going in from coming back
 
 function open(screen) {
   (state.stack[state.stack.length - 1] || state).scroll = window.scrollY;
@@ -263,7 +264,9 @@ async function show(scroll = 0) {
   clearTimeout(slow);
   if (mine !== generation) return; // the owner moved on meanwhile
   view.classList.remove('busy');
+  if (key !== shown) node.classList.add(state.stack.length > depth ? 'enter' : state.stack.length < depth ? 'return' : 'appear');
   shown = key;
+  depth = state.stack.length;
   view.replaceChildren(...bar, node);
   renderTabs();
   window.scrollTo(0, scroll);
@@ -408,7 +411,11 @@ const TAB_VIEWS = {
       h('div', { class: 'title' }, d ? `${d.name}, ${d.percent}%` : 'Десятина чи благодійність'),
       h('div', { class: 'sub' }, !d ? 'вимкнене' : d.uncategorized ? `без категорії: ${d.uncategorized}` : 'за тиждень, після сплати…')),
     h('span', { class: 'amount' }, due))));
-    parts.push(h('h2', null, 'Дані'), h('div', { class: 'list' }, importRow(data.import)));
+    parts.push(h('h2', null, 'Дані'), h('div', { class: 'list' },
+      h('button', { class: 'row', onclick: () => open({ kind: 'categories' }) },
+        h('span', { class: 'main' }, h('div', { class: 'title' }, 'Категорії'),
+          h('div', { class: 'sub' }, 'перейменувати, об\u2019єднати, видалити'))),
+      importRow(data.import)));
     return h('div', null, parts);
   },
 
@@ -577,6 +584,51 @@ SCREENS.fund = async (screen) => {
       onclick: () => { screen.limit = limit + 100; show(window.scrollY); },
     }, `Показати ще (${f.events.length} з ${f.total})`)
       : f.opening ? h('p', { class: 'muted small' }, `До першої операції на рахунках фонду було ${money(f.opening)}`) : null);
+};
+
+// --- categories ---------------------------------------------------------------
+
+SCREENS.categories = async () => {
+  const { items } = await api('categories');
+  const list = (income) => h('div', { class: 'list' }, items.filter((c) => c.income === income).map((c) => h('button', {
+    class: 'row', onclick: () => open({ kind: 'category_edit', id: c.id }),
+  }, h('span', { class: 'main' }, h('div', { class: 'title' }, c.name)),
+  h('span', { class: 'amount muted' }, c.used || '—'))));
+  return h('div', null,
+    h('div', { class: 'hero' }, h('div', { class: 'desc' }, 'Категорії')),
+    h('h2', null, 'Витрати'), list(false), h('h2', null, 'Доходи'), list(true),
+    h('p', { class: 'muted small' }, 'Праворуч — скільки записів під категорією. Нова з\u2019являється, коли пишете невідомий #хештег у розподілі.'));
+};
+
+SCREENS.category_edit = async (screen) => {
+  const { items } = await api('categories');
+  const c = items.find((item) => item.id === screen.id);
+  if (!c) return h('p', { class: 'empty' }, 'Такої категорії вже немає');
+  const change = (body, done) => async () => {
+    await api(`categories/${c.id}`, body());
+    haptic('success');
+    toast(done);
+    back();
+  };
+  const name = h('input', { value: c.name, maxlength: 100, 'aria-label': 'Назва' });
+  const rename = asksTwice('Перейменувати', () => `Точно «${name.value.trim()}»?`,
+    change(() => ({ name: name.value }), '✓ Перейменовано'));
+  name.addEventListener('input', rename.calm);
+  const into = h('select', { 'aria-label': 'Об\u2019єднати з' }, items.filter((o) => o.income === c.income && o.id !== c.id)
+    .map((o) => h('option', { value: o.id }, o.name)));
+  const merge = asksTwice('Об\u2019єднати', () => `Перенести все до «${into.selectedOptions[0].textContent}»?`,
+    change(() => ({ merge: Number(into.value) }), '✓ Об\u2019єднано'));
+  into.addEventListener('change', merge.calm);
+  return h('div', null,
+    h('div', { class: 'hero' }, h('div', { class: 'desc' }, c.name),
+      h('div', { class: 'muted small' }, `${c.income ? 'Дохід' : 'Витрата'} · записів: ${c.used}`)),
+    h('h2', null, 'Назва'), h('div', { class: 'card form' }, name, rename),
+    c.deduction ? h('p', { class: 'muted small' }, 'За цією категорією рахуються сплати відрахування, тому її можна лише перейменувати.') : [
+      into.options.length ? [h('h2', null, 'Об\u2019єднати з іншою'), h('div', { class: 'card form' }, into, merge,
+        h('p', { class: 'muted small' }, 'Усі записи перейдуть до вибраної категорії, а ця зникне. Повернути розділення не вийде.'))] : null,
+      h('h2', null, 'Видалити'), h('div', { class: 'card form' },
+        asksTwice('Видалити категорію', () => (c.used ? `Записів без категорії стане: ${c.used}. Видалити?` : 'Точно видалити?'),
+          change(() => ({ delete: true }), '✓ Видалено')))]);
 };
 
 // --- importing old history ---------------------------------------------------
@@ -1152,6 +1204,32 @@ function allocationForm(data, part, screen, noteSaved) {
     },
   }, note);
 
+  // The local model's opinion; the owner applies it or not.
+  const opinion = h('div', { class: 'card', hidden: true });
+  const ask = data.assistant && !balanced ? h('button', {
+    class: 'chip',
+    onclick: async () => {
+      ask.disabled = true;
+      ask.textContent = '🤖 Думає…';
+      try {
+        const s = await api(`txns/${t.id}/suggest`, {});
+        const category = data.categories.find((c) => c.name === s.category);
+        opinion.replaceChildren(h('div', null,
+          h('p', null, !s.fund && !category ? '🤖 Не знаю, що запропонувати.'
+            : `🤖 ${[s.fund ? `«${s.fund}»` : 'фонд — не знаю', category ? `#${category.tag}` : 'категорія — не знаю'].join(' · ')}`),
+          s.fund_id ? h('button', {
+            class: 'primary',
+            onclick: () => submit({ fund_id: s.fund_id, tag: category ? category.tag : chosen || undefined, note: note.value.trim() }),
+          }, 'Так і записати') : null));
+        opinion.hidden = false;
+      } catch (e) {
+        toast('⚠️ ' + e.message);
+      }
+      ask.disabled = false;
+      ask.textContent = '🤖 Підказати';
+    },
+  }, '🤖 Підказати') : null;
+
   if (balanced) {
     return h('div', null,
       h('h2', null, 'Коментар' + of), field, keep,
@@ -1165,6 +1243,7 @@ function allocationForm(data, part, screen, noteSaved) {
   return h('div', null,
     proposal ? [h('h2', null, 'Як у коментарі до платежу'), proposal] : null,
     h('h2', null, 'Коментар'), field, keep,
+    ask, opinion,
     h('h2', null, 'Категорія'), h('div', { class: 'chips' }, tags),
     h('h2', null, 'Уся сума — чиї це гроші'), h('div', { class: 'chips' }, funds),
     error,

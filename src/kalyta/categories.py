@@ -52,6 +52,14 @@ class AmbiguousCategoryError(LookupError):
         self.options = options
 
 
+class CategoryExistsError(LedgerError):
+    """Another category has this name; the two can be merged."""
+
+    def __init__(self, name: str) -> None:
+        super().__init__(name)
+        self.name = name
+
+
 @dataclass(frozen=True, slots=True)
 class Category:
     id: int
@@ -137,6 +145,65 @@ def add_category(conn: sqlite3.Connection, typed: str, kind: CategoryKind) -> in
     name = name[:1].upper() + name[1:]
     existing = next((c for c in categories(conn) if c.name.casefold() == name.casefold()), None)
     return existing.id if existing is not None else create_category(conn, name, kind)
+
+
+def usage(conn: sqlite3.Connection) -> dict[int, int]:
+    """Category id -> how many parts of operations are under it."""
+    return {
+        int(r[0]): int(r[1])
+        for r in conn.execute(
+            "SELECT category_id, count(*) FROM allocation"
+            " WHERE category_id IS NOT NULL GROUP BY category_id"
+        )
+    }
+
+
+def _existing(conn: sqlite3.Connection, category_id: int) -> Category:
+    found = get_category(conn, category_id)
+    if found is None:
+        raise CategoryNotFoundError(str(category_id))
+    return found
+
+
+def rename_category(conn: sqlite3.Connection, category_id: int, typed: str) -> None:
+    """The deduction is called as its category, so it is renamed along."""
+    category = _existing(conn, category_id)
+    name = _clean(typed)
+    if not name:
+        raise LedgerError("category name must not be empty")
+    for other in categories(conn):
+        if other.id != category_id and other.name.casefold() == name.casefold():
+            raise CategoryExistsError(other.name)
+    with transaction(conn):
+        conn.execute("UPDATE category SET name = ? WHERE id = ?", (name, category_id))
+        if category.deduction:
+            conn.execute("UPDATE setting SET value = ? WHERE key = 'deduction.name'", (name,))
+
+
+def merge_category(conn: sqlite3.Connection, category_id: int, into_id: int) -> None:
+    """Move everything under one category to another of the same kind and drop the first."""
+    category, into = _existing(conn, category_id), _existing(conn, into_id)
+    if category_id == into_id or category.kind is not into.kind:
+        raise LedgerError("only two different categories of one kind can be merged")
+    if category.deduction:
+        raise LedgerError("the category of the deduction cannot go")
+    with transaction(conn):
+        for table in ("allocation", "category_rule"):
+            conn.execute(
+                f"UPDATE {table} SET category_id = ? WHERE category_id = ?", (into_id, category_id)
+            )
+        conn.execute("DELETE FROM category WHERE id = ?", (category_id,))
+
+
+def delete_category(conn: sqlite3.Connection, category_id: int) -> None:
+    """What was under it has no category then; the amounts stay as they are."""
+    if _existing(conn, category_id).deduction:
+        raise LedgerError("the category of the deduction cannot go")
+    with transaction(conn):
+        conn.execute(
+            "UPDATE allocation SET category_id = NULL WHERE category_id = ?", (category_id,)
+        )
+        conn.execute("DELETE FROM category WHERE id = ?", (category_id,))
 
 
 # --- rules -------------------------------------------------------------------
