@@ -815,6 +815,34 @@ def test_note_moves_with_the_money(conn: sqlite3.Connection, w: dict[str, int]) 
     assert notes() == ["інше"]
 
 
+def test_old_undecided_can_be_hidden(conn: sqlite3.Connection, w: dict[str, int]) -> None:
+    now = int(conn.execute("SELECT unixepoch()").fetchone()[0])
+    old, older = now - 60 * 86_400, now - 90 * 86_400
+    for n, time in enumerate((now - 100, old, older)):
+        op(conn, w["card"], f"a{n}", time, -1_000)
+    date_of = lambda time: datetime.fromtimestamp(time, logic.LOCAL_TZ).date().isoformat()  # noqa: E731
+
+    async def scenario(client: TestClient) -> None:
+        async def state() -> tuple[int, int]:
+            data = await get(client, "/api/txns?view=todo")
+            return data["total"], data["stale"]
+
+        assert await state() == (1, 2)
+        await post(client, "/api/stale", {}, status=400)
+        await post(client, "/api/stale", {"date": "2050-01-01"}, status=400)
+        await post(client, "/api/stale", {"date": date_of(older)})
+        assert await state() == (1, 1)
+        hidden = (await get(client, "/api/txns?view=todo"))["hidden"]
+        assert date_of(hidden) == date_of(older)
+        await post(client, "/api/stale", {"date": date_of(old)})
+        assert await state() == (1, 0)  # the recent one still waits
+        assert (await get(client, "/api/txns?open=1"))["total"] == 3  # and all can be found
+        await post(client, "/api/stale", {"date": None})
+        assert await state() == (1, 2)
+
+    run(conn, scenario)
+
+
 def test_no_table_is_scanned_for_every_operation(
     conn: sqlite3.Connection, w: dict[str, int]
 ) -> None:

@@ -355,10 +355,11 @@ const TAB_VIEWS = {
   async todo() {
     const data = await api('txns?view=todo');
     state.todo = data.total;
-    const stale = data.stale
-      ? h('div', { class: 'center' },
+    const stale = data.stale || data.hidden !== null
+      ? h('div', { class: 'center' }, data.stale ? [
         h('p', { class: 'muted small' }, `Старіших за ${data.days} днів без розподілу: ${data.stale}. Про них не нагадую, розподіляти їх не обов\u2019язково.`),
-        h('button', { class: 'chip', onclick: () => showOpen() }, 'Переглянути за місяцями'))
+        h('button', { class: 'chip', onclick: () => showOpen() }, 'Переглянути за місяцями')] : null,
+        hideStale(data))
       : null;
     if (!data.items.length) {
       return h('div', { class: 'empty' }, h('div', { class: 'big' }, '✓'), h('p', null, 'Усе розподілено'), stale);
@@ -644,7 +645,7 @@ function importProgress(data, update) {
     h('h2', null, data.running ? 'Триває' : stopped ? 'Зупинено' : 'Останній імпорт'),
     data.running ? h('p', { class: 'small' }, `Лишилось щонайменше ${duration(data.requests_left)}. Застосунок можна закрити: коли все буде готово, бот напише.`) : null,
     h('div', { class: 'list' }, data.tasks.map((t) => {
-      const share = Math.round(((t.started_from - t.done_to) / (t.started_from - t.since)) * 100);
+      const share = t.status === 'done' ? 100 : Math.round(((t.started_from - t.done_to) / (t.started_from - t.since)) * 100);
       return h('div', { class: 'row' },
         h('span', { class: 'main' },
           h('div', { class: 'title' }, `${TASK_STATUS[t.status]} ${t.account}`),
@@ -792,6 +793,28 @@ function asksTwice(label, question, action) {
     }
   });
   return button;
+}
+
+// Not mentioning old undecided operations up to a day, moving it, and taking it back.
+function hideStale(data) {
+  const send = (date, done) => async () => {
+    await api('stale', { date: date() });
+    haptic('success');
+    toast(done);
+    show(window.scrollY);
+  };
+  const today = isoDay(Date.now() / 1000);
+  const day = h('input', { type: 'date', value: data.hidden === null ? today : isoDay(data.hidden), max: today });
+  const hide = asksTwice(data.hidden === null ? 'Приховати' : 'Змінити дату',
+    () => `Точно приховати до ${day.value.split('-').reverse().join('.')}?`,
+    send(() => day.value, '✓ Старі приховано'));
+  day.addEventListener('input', hide.calm);
+  return fold(state.folds, 'stale', data.hidden === null ? 'Приховати старі' : `Старі до ${when(data.hidden, true)} приховано`, false,
+    h('div', { class: 'card form' },
+      h('p', { class: 'muted small' }, `Застосунок і бот не згадуватимуть нерозподілені до цього дня включно. Баланси не зміняться, а знайти їх можна в «Операції» → «Нерозподілені». Платежі за останні ${data.days} днів чекатимуть розподілу як і раніше.`),
+      h('label', null, 'До дня', day), hide,
+      data.hidden === null ? null : asksTwice('Показувати знову', () => 'Точно показувати старі знову?',
+        send(() => null, '✓ Старі знову видно'))));
 }
 
 // Forgetting an overpayment, moving the day of that, and taking it back.

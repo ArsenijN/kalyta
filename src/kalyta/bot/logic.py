@@ -216,15 +216,32 @@ def todo(
 
 
 def stale_count(conn: sqlite3.Connection, *, now: int | None = None) -> int:
-    """Unallocated transactions too old to be asked about."""
+    """Unallocated transactions too old to be asked about, except those the owner hid."""
     since = _todo_since(conn, now)
     if since == 0:
         return 0
     return int(
         conn.execute(
-            "SELECT count(*)" + _NEEDS_DECISION + " AND t.time < ?", (FUND_CURRENCY, since)
+            "SELECT count(*)" + _NEEDS_DECISION + " AND t.time < ? AND t.time >= ?",
+            (FUND_CURRENCY, since, stale_hidden(conn) or 0),
         ).fetchone()[0]
     )
+
+
+def stale_hidden(conn: sqlite3.Connection) -> int | None:
+    """Old undecided transactions before this time are not mentioned; None: all are."""
+    row = conn.execute("SELECT value FROM setting WHERE key = 'stale.hidden'").fetchone()
+    return None if row is None else int(row[0])
+
+
+def hide_stale(conn: sqlite3.Connection, before: int | None) -> None:
+    """Stop mentioning them, or (None) mention them again. Nothing else about them changes."""
+    with transaction(conn):
+        conn.execute("DELETE FROM setting WHERE key = 'stale.hidden'")
+        if before is not None:
+            conn.execute(
+                "INSERT INTO setting (key, value) VALUES ('stale.hidden', ?)", (str(before),)
+            )
 
 
 # --- how it reads ------------------------------------------------------------

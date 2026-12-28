@@ -18,13 +18,14 @@ from dataclasses import dataclass
 from kalyta.db import transaction
 from kalyta.ledger import LedgerError
 from kalyta.mono import MonoClient, MonoError
-from kalyta.mono.client import MAX_STATEMENT_WINDOW, MonoAuthError
+from kalyta.mono.client import MAX_STATEMENT_WINDOW, MonoAuthError, MonoResponseError
 from kalyta.sync import SyncError, UpsertResult, import_history
 
 log = logging.getLogger(__name__)
 
 RETRY_PAUSE = 60.0
 MAX_FAILURES = 5  # in a row, each already retried by the client
+JAR_FAILURES = 2  # enough when the jar is known to be empty before that
 
 
 @dataclass(frozen=True, slots=True)
@@ -149,6 +150,32 @@ async def import_step(conn: sqlite3.Connection, client: MonoClient) -> bool:
     return True
 
 
+def _whole_jar_known(conn: sqlite3.Connection, account_id: int) -> bool:
+    """Whether the account is a jar that was empty before its first known operation.
+
+    monobank answers with an error, not an empty list, about the time before a
+    jar was opened; an account gets the empty list.
+    """
+    row = conn.execute(
+        "SELECT 1 FROM account a JOIN opening_balance o ON o.account_id = a.id"
+        " WHERE a.id = ? AND a.is_jar = 1 AND o.source = 'statement' AND o.amount = 0",
+        (account_id,),
+    ).fetchone()
+    return row is not None
+
+
+def _refused(conn: sqlite3.Connection, task: sqlite3.Row, exc: MonoResponseError) -> None:
+    """The account's older history is not to be had: the end of a jar's, or a failure."""
+    said = f"{exc.status}: {exc.reason}"
+    if _whole_jar_known(conn, task["account_id"]):
+        conn.execute(
+            "UPDATE import_task SET status = 'done', error = ? WHERE id = ? AND status = 'queued'",
+            (f"раніше на банці нічого не було (monobank: {said})", task["id"]),
+        )
+    else:
+        _fail(conn, f"monobank відповів помилкою {said}", task["id"])
+
+
 def _fail(conn: sqlite3.Connection, error: str, task_id: int | None = None) -> None:
     conn.execute(
         "UPDATE import_task SET status = 'failed', error = ?"
@@ -189,6 +216,15 @@ async def _drain(
         except SyncError as exc:
             log.error("history import of account %d failed: %s", task["account_id"], exc)
             _fail(conn, "дані не збігаються з monobank", task["id"])
+        except MonoResponseError as exc:
+            failures += 1
+            log.warning("history import of account %d: %s", task["account_id"], exc)
+            enough = JAR_FAILURES if _whole_jar_known(conn, task["account_id"]) else MAX_FAILURES
+            if exc.status < 500 or failures >= enough:  # 4xx: asking again changes nothing
+                _refused(conn, task, exc)
+                failures = 0
+            else:
+                await sleep(RETRY_PAUSE)
         except MonoError as exc:
             failures += 1
             log.warning("history import of account %d: %s", task["account_id"], exc)

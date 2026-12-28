@@ -412,6 +412,21 @@ def forget_overpayment(page: Page, name: str) -> None:
     percent("10")
 
 
+def hide_old(page: Page, name: str) -> None:
+    """Old undecided operations: hide (asked twice), then show again."""
+    page.locator("#view:not(.busy) .back").click()
+    page.locator("#tabs button", has_text="Розподіл").click()
+    page.locator("#view:not(.busy) details summary", has_text="Приховати старі").click()
+    page.get_by_role("button", name="Приховати", exact=True).click()
+    page.screenshot(path=OUT / f"{name}-21-hide-old.png", full_page=True)
+    page.get_by_role("button", name="Точно приховати").click()
+    page.wait_for_selector("#view:not(.busy) summary:has-text('приховано')")
+    assert not page.get_by_text("без розподілу").count()
+    page.get_by_role("button", name="Показувати знову").click()
+    page.get_by_role("button", name="Точно показувати").click()
+    page.get_by_text("без розподілу").wait_for()
+
+
 def main() -> int:
     OUT.mkdir(parents=True, exist_ok=True)
     servers = Servers()
@@ -465,6 +480,7 @@ def main() -> int:
                 try:
                     walk(page, name)
                     forget_overpayment(page, name)
+                    hide_old(page, name)
                 except Exception as exc:
                     page.screenshot(path=OUT / f"{name}-failed.png", full_page=True)
                     problems.append(f"{name}: {type(exc).__name__}: {exc}")

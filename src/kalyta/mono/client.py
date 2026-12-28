@@ -41,6 +41,15 @@ class MonoAuthError(MonoError):
     """The token was rejected; retrying will not help."""
 
 
+class MonoResponseError(MonoError):
+    """monobank answered with an error status."""
+
+    def __init__(self, message: str, status: int, reason: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.reason = reason
+
+
 class RateLimiter:
     """Spaces requests at least ``interval`` seconds apart."""
 
@@ -211,6 +220,7 @@ class MonoClient:
 
     async def _request(self, method: str, path: str, json: Any = None) -> Any:
         last_error = "no attempts made"
+        refused: tuple[int, str] | None = None  # the server's error, if that was the last one
         for attempt in range(1, self._max_attempts + 1):
             await self._limiter.wait()
             try:
@@ -221,7 +231,7 @@ class MonoClient:
                     headers={"X-Token": self._token, "User-Agent": f"kalyta/{__version__}"},
                 )
             except httpx.TransportError as exc:
-                last_error = f"network error: {type(exc).__name__}"
+                last_error, refused = f"network error: {type(exc).__name__}", None
                 log.warning("monobank request failed (attempt %d): %s", attempt, last_error)
                 continue
 
@@ -238,17 +248,17 @@ class MonoClient:
                 raise MonoAuthError(f"monobank rejected the token ({status}): {reason}")
             if status == 429:
                 self._limiter.restart()
-                last_error = "rate limited (429)"
+                last_error, refused = "rate limited (429)", None
                 log.warning("monobank rate limit hit (attempt %d), waiting", attempt)
                 continue
             if status >= 500:
-                last_error = f"server error {status}: {reason}"
+                last_error, refused = f"server error {status}: {reason}", (status, reason)
                 log.warning("monobank server error (attempt %d): %s", attempt, last_error)
                 continue
-            raise MonoError(f"monobank request failed ({status}): {reason}")
-        raise MonoError(
-            f"monobank request failed after {self._max_attempts} attempts: {last_error}"
-        )
+            message = f"monobank request failed ({status}): {reason}"
+            raise MonoResponseError(message, status, reason)
+        message = f"monobank request failed after {self._max_attempts} attempts: {last_error}"
+        raise MonoError(message) if refused is None else MonoResponseError(message, *refused)
 
 
 def _error_description(response: httpx.Response) -> str:

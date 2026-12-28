@@ -104,11 +104,34 @@ def test_failures_end_the_task_not_the_service(conn: sqlite3.Connection, w: dict
     history.start(conn, T0 - DAY, now=T0, only=[w["card"], w["save"]])
     asyncio.run(drain(conn, refuse_card))
     assert [t.status for t in history.latest(conn)] == ["failed", "done"]
-    assert "не відповідає" in logic.import_report(conn)
+    assert "помилкою 400: no" in logic.import_report(conn)
 
     history.start(conn, T0 - DAY, now=T0, only=[w["card"], w["eur"]])
     asyncio.run(drain(conn, lambda _: json_response({"errorDescription": "no"}, 403)))
     assert {t.status for t in history.latest(conn)} == {"failed"}
+
+
+@pytest.mark.parametrize("status", [400, 500])
+@pytest.mark.parametrize("before", [0, 7_000])
+def test_a_jar_has_no_statement_before_it_was_opened(
+    conn: sqlite3.Connection, w: dict[str, int], status: int, before: int
+) -> None:
+    """An error there is the end of its history, if it was empty by then; else a failure."""
+    op(conn, w["save"], "new", T0, 5_000, balance=12_000)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        _, _, from_, to = request.url.path.rsplit("/", 3)
+        if int(to) < T0 - 20 * DAY:
+            return json_response({"errorDescription": "no such time"}, status)
+        first = item("first", T0 - 10 * DAY, 7_000 - before, balance=7_000)
+        return json_response([first] if int(from_) <= first["time"] <= int(to) else [])
+
+    history.start(conn, T0 - 200 * DAY, now=T0 + DAY, only=[w["save"]])
+    asyncio.run(drain(conn, handler))
+    (task,) = history.latest(conn)
+    assert (task.status, task.operations) == ("failed" if before else "done", 1)
+    assert task.error is not None and f"{status}: no such time" in task.error
+    assert task.done_to == T0 - 31 * DAY  # what was not received is not claimed
 
 
 def test_dates_are_checked(conn: sqlite3.Connection, w: dict[str, int]) -> None:

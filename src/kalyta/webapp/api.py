@@ -17,7 +17,7 @@ import sqlite3
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass, field
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -89,6 +89,7 @@ def add_routes(app: web.Application, webapp: WebApp) -> None:
     r.add_get("/api/txns/{id:\\d+}", _api(_txn))
     r.add_get("/api/txns/{id:\\d+}/around", _api(_around))
     r.add_post("/api/txns/{id:\\d+}/allocate", _api(_allocate))
+    r.add_post("/api/stale", _api(_hide_stale))
     r.add_post("/api/names", _api(_add_name))
     r.add_get("/api/month", _api(_month))
     r.add_get("/api/month/category", _api(_month_category))
@@ -202,7 +203,7 @@ def _import_state(conn: sqlite3.Connection) -> dict[str, Any] | None:
     if not tasks:
         return None
     whole = sum(t.started_from - t.since for t in tasks)
-    done = sum(t.started_from - t.done_to for t in tasks)
+    done = sum(t.started_from - (t.since if t.status == "done" else t.done_to) for t in tasks)
     return {
         "running": any(t.status == "queued" for t in tasks),
         "requests_left": sum(t.requests_left for t in tasks),
@@ -217,7 +218,12 @@ async def _txns(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any
     extra: dict[str, Any] = {}
     if query.get("view") == "todo":
         ids, total = logic.todo(conn, limit=MAX_ITEMS)
-        extra = {"stale": logic.stale_count(conn), "days": logic.todo_days(conn)}
+        hidden = logic.stale_hidden(conn)
+        extra = {
+            "stale": logic.stale_count(conn),
+            "days": logic.todo_days(conn),
+            "hidden": None if hidden is None else hidden - 1,  # within its day
+        }
     else:
         ids, total = _search(
             conn,
@@ -596,18 +602,35 @@ async def _reset_overpaid(request: web.Request, conn: sqlite3.Connection) -> dic
     if "date" in body and body["date"] is None:
         deduction.set_reset(conn, None)
         return {"ok": True}
-    try:
-        day = datetime.strptime(_short(body, "date") or "", "%Y-%m-%d").date()
-    except ValueError:
-        raise ApiError(400, "Вкажіть дату") from None
     now = int(request.app[WEBAPP_KEY].clock())
-    if day > datetime.fromtimestamp(now, logic.LOCAL_TZ).date():
-        raise ApiError(400, "Ця дата ще не настала")
+    day = _past_day(request, body)
     before = min(deduction.day_end(day), now + 1)  # a payment later today is not included
     if not deduction.overpaid(conn, cfg, before=before):
         raise ApiError(400, "Станом на цей день переплати не було")
     deduction.set_reset(conn, before)
     return {"ok": True}
+
+
+async def _hide_stale(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:
+    """Body {"date": "2026-12-20"}: do not mention old undecided operations up to
+    the end of that day; {"date": null} takes it back."""
+    body = await _json(request)
+    if "date" in body and body["date"] is None:
+        logic.hide_stale(conn, None)
+    else:
+        logic.hide_stale(conn, deduction.day_end(_past_day(request, body)))
+    return {"ok": True}
+
+
+def _past_day(request: web.Request, body: dict[str, Any]) -> date:
+    try:
+        day = datetime.strptime(_short(body, "date") or "", "%Y-%m-%d").date()
+    except ValueError:
+        raise ApiError(400, "Вкажіть дату") from None
+    now = request.app[WEBAPP_KEY].clock()
+    if day > datetime.fromtimestamp(now, logic.LOCAL_TZ).date():
+        raise ApiError(400, "Ця дата ще не настала")
+    return day
 
 
 async def _set_source(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:
