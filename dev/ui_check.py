@@ -480,6 +480,7 @@ def stand_in_reader(conn: sqlite3.Connection) -> int:
         f"{datetime.fromtimestamp(paid['time'], LOCAL_TZ):%d.%m.%Y %H-%M-%S}\n"
     )
     ocr.available = lambda: True
+    ocr.look = lambda image: (image, [])
     ocr.qr_codes = lambda _: []
     ocr.texts = lambda _: iter([text])
     return rest
@@ -501,9 +502,25 @@ def receipt(page: Page, name: str, rest: int) -> None:
     page.get_by_role("button", name="Зберегти").click()
     page.get_by_role("button", name="Не сходиться. Зберегти так?").wait_for()
     page.get_by_label("Ціна").nth(1).fill(f"{rest // 100},{rest % 100:02d}")
+    page.get_by_label("Вказати кількість").first.click()
+    page.get_by_label("Ціна за одиницю").fill("12,75")
+    page.get_by_role("button", name="Зберегти", exact=True).click()
+    page.get_by_text("Скільки: «").wait_for()
+    page.get_by_label("Кількість чи вага").fill("3")
+    page.get_by_label("Готово").click()
+    page.get_by_label("Змінити кількість: 3 × 12,75").click()
+    page.screenshot(path=OUT / f"{name}-31-quantity.png", full_page=True)
+    page.get_by_label("Кількість чи вага").fill("2")  # and saved without "done"
+    page.locator(".form .item").nth(1).get_by_label("Вище").click()
+    assert "Ліхтар" in page.get_by_label("Назва", exact=True).first.input_value()
+    page.screenshot(path=OUT / f"{name}-31-moved.png", full_page=True)
     page.get_by_role("button", name="Зберегти", exact=True).click()
     page.wait_for_selector("#toast:not([hidden]):has-text('Чек збережено')")
     page.locator("#view:not(.busy) .list .row", has_text="Ліхтар кишеньковий").wait_for()
+    goods = page.locator("#view:not(.busy) .list .row", has_text="Батарейки")
+    assert "2 × 12,75" in goods.inner_text()
+    order = page.locator("#view").inner_text()
+    assert order.index("Ліхтар кишеньковий") < order.index("Батарейки"), "the order is lost"
     page.screenshot(path=OUT / f"{name}-32-receipt-saved.png", full_page=True)
     bank = page.locator("#view .hero .desc").inner_text()
     page.get_by_label("Змінити назву").click()

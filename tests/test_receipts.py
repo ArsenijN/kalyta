@@ -990,6 +990,50 @@ def test_a_scan_added_to_a_payment(
     assert len(receipts.unsaved(conn)) == 5
 
 
+def test_the_same_receipt_once_more(
+    conn: sqlite3.Connection, w: dict[str, int], reader: list[str]
+) -> None:
+    paid = op(conn, w["card"], "p", T0, -15050)
+    bot = PhotoBot()
+    ctx = BotContext(conn, OWNER)
+
+    def send() -> str:
+        async def go() -> None:
+            await build_dispatcher(ctx).feed_update(bot, photo_update())
+            conn.execute("UPDATE receipt SET created_at = ?", (NOW,))
+            read_now = await receipts.read_next(conn)
+            assert read_now is not None
+            await receipt_read(bot, ctx, read_now)
+
+        asyncio.run(go())
+        return str(bot.calls[-1][1])
+
+    assert "Цей платіж?" in send()
+    assert "Цей платіж?" in send()  # not saved yet: the later reading stays
+    (receipt,) = receipts.unsaved(conn)
+    receipts.save(conn, receipt.id, receipt.items, txn_id=paid)
+    assert "уже є" in send()
+    assert receipts.unsaved(conn) == []
+    app = receipts.add_photo(conn, b"photo")  # the app has its page open, so it stays
+    read_all(conn)
+    assert stored(conn, app).error == receipts.ALREADY
+    # In reply to the payment it takes the place of the saved one.
+    assert receipts.add_photo(conn, b"photo", txn_id=paid) == receipt.id
+    read_all(conn)
+    assert stored(conn, receipt.id).status == "read"
+
+
+def test_the_same_scan_once_more(
+    conn: sqlite3.Connection, w: dict[str, int], scan: list[list[paddle.Box]]
+) -> None:
+    scan[0].append(box(50, 400, STAMP))
+    scan[1].append(box(620, 400, STAMP))
+    for _ in range(2):
+        receipts.add_photo(conn, b"scan")
+        read_all(conn)
+    assert sorted(r.total or 0 for r in receipts.unsaved(conn)) == [1000, 2000]
+
+
 def test_the_slip_of_a_receipt_is_left_out() -> None:
     bought = (Receipt(1000, T0, True, "Крамниця", (Item("Лампа", 1000),)), None)
     slip = (Receipt(1000, T0 + 60, True, "Банк"), None)

@@ -129,7 +129,12 @@ button.row:active { background: var(--sep); }
 .form .item { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 8px; }
 .form .item input { flex: 1; font-size: 16px; }
 .form .item .price { flex: 0 0 88px; text-align: right; padding-left: 6px; padding-right: 8px; }
-.form .item .qty { flex: 1 0 100%; padding-left: 12px; }
+.form .item .under { flex: 1 0 100%; display: flex; align-items: center; gap: 6px; }
+.form .item .under input { padding: 6px 10px; }
+.form .item .qty, .form .item .move { border: 0; background: none; color: var(--hint); font: inherit; font-size: 14px; }
+.form .item .qty { flex: 1; text-align: left; padding: 6px 12px; }
+.form .item .move { min-width: 40px; padding: 6px 4px; font-size: 17px; }
+.form .item:first-child .move[aria-label="Вище"], .form .item:last-child .move[aria-label="Нижче"] { visibility: hidden; }
 .form .item .remove { border: 0; background: none; color: var(--hint); font: inherit; padding: 8px 4px; }
 .row .title.wrap { white-space: normal; overflow-wrap: anywhere; }
 .chip:disabled, .primary:disabled { opacity: 0.5; }

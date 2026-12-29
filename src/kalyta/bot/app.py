@@ -993,37 +993,39 @@ def _receipt_keyboard(
     return InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
 
 
-async def receipt_read(bot: Bot, ctx: BotContext, ids: Sequence[int]) -> None:
+async def receipt_read(bot: Bot, ctx: BotContext, read: Sequence[receipts.Told]) -> None:
     """A photo sent to the bot is read: its message says what came out of it.
 
     Other receipts found on the same scan get messages of their own below.
     """
-    receipt = receipts.load(ctx.conn, ids[0])
-    if receipt is None or receipt.message_id is None or ctx.owner_id is None:
+    if read[0].message_id is None or ctx.owner_id is None:
         return
-    try:
-        await bot.edit_message_text(
-            text=logic.render_receipt(ctx.conn, receipt),
-            chat_id=ctx.owner_id,
-            message_id=receipt.message_id,
-            reply_markup=_receipt_keyboard(ctx, receipt),
-        )
-    except TelegramAPIError as exc:
-        log.warning("could not tell about a receipt: %s", exc)
-    for receipt_id in ids[1:]:
-        another = receipts.load(ctx.conn, receipt_id)
-        if another is None:
+    for one in read:
+        receipt = receipts.load(ctx.conn, one.id)
+        if receipt is None:
             continue
-        try:
-            sent = await bot.send_message(
-                ctx.owner_id,
-                logic.render_receipt(ctx.conn, another),
-                reply_markup=_receipt_keyboard(ctx, another),
+        text = logic.render_receipt(ctx.conn, receipt)
+        keyboard = None if one.again else _receipt_keyboard(ctx, receipt)
+        if one.again:
+            text += (
+                "\n\nТакий чек уже є, удруге не додаю. Щоб замінити його,"
+                " надішліть файл відповіддю на сам платіж."
             )
+        try:
+            if one.message_id is not None:
+                await bot.edit_message_text(
+                    text=text,
+                    chat_id=ctx.owner_id,
+                    message_id=one.message_id,
+                    reply_markup=keyboard,
+                )
+                continue
+            sent = await bot.send_message(ctx.owner_id, text, reply_markup=keyboard)
         except TelegramAPIError as exc:
             log.warning("could not tell about a receipt: %s", exc)
             continue
-        receipts.told(ctx.conn, receipt_id, sent.message_id)
+        if not one.again:
+            receipts.set_message(ctx.conn, one.id, sent.message_id)
 
 
 async def notification_loop(bot: Bot, ctx: BotContext) -> None:

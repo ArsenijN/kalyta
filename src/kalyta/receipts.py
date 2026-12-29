@@ -31,6 +31,7 @@ DAY = 86400
 LATELY = 14 * DAY  # where to look when the receipt's date could not be read
 UNREADABLE = "Не вдалося прочитати. Сфотографуйте рівніше, при доброму світлі, або впишіть самі."
 TOO_LARGE = "Завелике зображення для сервера. Додайте його в застосунку або скануйте на 300 dpi."
+ALREADY = "Цей чек уже додано до платежу. Цей другий можна видалити."
 NOT_AMONG = "На зображенні кілька чеків, але жодного на цю суму. Вони серед незавершених."
 UNREADABLE_PDF = "Не вдалося прочитати цей PDF. Надішліть XML чи знімок чека або впишіть самі."
 
@@ -302,7 +303,7 @@ def delete(conn: sqlite3.Connection, receipt_id: int) -> None:
     conn.execute("DELETE FROM receipt WHERE id = ?", (receipt_id,))
 
 
-def told(conn: sqlite3.Connection, receipt_id: int, message_id: int) -> None:
+def set_message(conn: sqlite3.Connection, receipt_id: int, message_id: int) -> None:
     """The bot's message about it."""
     conn.execute("UPDATE receipt SET message_id = ? WHERE id = ?", (message_id, receipt_id))
 
@@ -319,6 +320,15 @@ def _put_items(conn: sqlite3.Connection, receipt_id: int, items: Sequence[Item])
 
 
 Found = tuple[Receipt, str | None]  # and the QR code's text
+
+
+@dataclass(frozen=True, slots=True)
+class Told:
+    """A receipt read, to tell the owner about."""
+
+    id: int
+    message_id: int | None = None  # the bot's message waiting for it
+    again: bool = False  # it was saved before; nothing was added
 
 
 def read_photo(photo: bytes, *, now: int, total: int | None) -> list[Found]:
@@ -388,10 +398,11 @@ def _without_slips(found: Sequence[Found]) -> list[Found]:
     return [f for f in found if not told(f[0])]
 
 
-async def read_next(conn: sqlite3.Connection) -> list[int] | None:
+async def read_next(conn: sqlite3.Connection) -> list[Told] | None:
     """Read one queued photo; None when there is none.
 
-    The first id is the one queued; the others are of more receipts found on the scan.
+    The first is the one queued; the others are more receipts found on the scan.
+    One that is saved already is not added again.
     """
     row = conn.execute(
         "SELECT id, photo, created_at FROM receipt WHERE status = 'queued' ORDER BY id LIMIT 1"
@@ -423,7 +434,7 @@ async def read_next(conn: sqlite3.Connection) -> list[int] | None:
         found = [mine or (Receipt(), None), *others]
     first, code = found[0] if found else (Receipt(), None)
     read = bool(first.items) or first.total is not None
-    ids = [receipt_id]
+    told = [Told(receipt_id, before.message_id)]
     with transaction(conn):
         # The owner may have deleted it or sent a better photo meanwhile.
         changed = conn.execute(
@@ -447,12 +458,47 @@ async def read_next(conn: sqlite3.Connection) -> list[int] | None:
         if changed.rowcount:
             if first.items:
                 _put_items(conn, receipt_id, first.items)
-            ids += [_add_read(conn, *another) for another in found[1:]]
-    return ids
+            told += [_add_read(conn, *another) for another in found[1:]]
+            if before.txn_id is None and (same := _same(conn, first, code, receipt_id)):
+                if same.status != "saved":
+                    delete(conn, same.id)  # read anew
+                elif before.message_id is not None:
+                    delete(conn, receipt_id)
+                    told[0] = Told(same.id, before.message_id, again=True)
+                else:  # the app is showing it
+                    conn.execute(
+                        "UPDATE receipt SET status = 'failed', error = ? WHERE id = ?",
+                        (ALREADY, receipt_id),
+                    )
+    return told
 
 
-def _add_read(conn: sqlite3.Connection, found: Receipt, code: str | None) -> int:
+def _same(
+    conn: sqlite3.Connection, found: Receipt, code: str | None, but: int | None = None
+) -> StoredReceipt | None:
+    """The same receipt read before: its code, or the sum and the minute, a saved one first."""
+    row = conn.execute(
+        "SELECT id FROM receipt WHERE status IN ('read', 'saved') AND id IS NOT :but"
+        " AND (qr = :qr OR ((qr IS NULL OR :qr IS NULL) AND :exact AND exact_time = 1"
+        "   AND total = :total AND abs(printed_at - :at) < 60))"
+        " ORDER BY status = 'saved' DESC, id DESC LIMIT 1",
+        {
+            "but": but,
+            "qr": code,
+            "exact": found.exact_time,
+            "total": found.total,
+            "at": found.printed_at,
+        },
+    ).fetchone()
+    return None if row is None else load(conn, row[0])
+
+
+def _add_read(conn: sqlite3.Connection, found: Receipt, code: str | None) -> Told:
     """One more receipt off the same scan."""
+    if same := _same(conn, found, code):
+        if same.status == "saved":
+            return Told(same.id, again=True)
+        delete(conn, same.id)
     read = bool(found.items) or found.total is not None
     row = conn.execute(
         "INSERT INTO receipt (status, error, total, printed_at, exact_time, qr, shop)"
@@ -468,17 +514,17 @@ def _add_read(conn: sqlite3.Connection, found: Receipt, code: str | None) -> int
         ),
     ).fetchone()
     _put_items(conn, int(row[0]), found.items)
-    return int(row[0])
+    return Told(int(row[0]))
 
 
 async def receipt_loop(
     conn: sqlite3.Connection,
     wake: asyncio.Event,
-    on_read: Callable[[list[int]], Awaitable[None]],
+    on_read: Callable[[list[Told]], Awaitable[None]],
 ) -> None:
     """Read queued photos one after another, those left from before a restart too."""
     while True:
         wake.clear()
-        while (ids := await read_next(conn)) is not None:
-            await on_read(ids)
+        while (told := await read_next(conn)) is not None:
+            await on_read(told)
         await wake.wait()

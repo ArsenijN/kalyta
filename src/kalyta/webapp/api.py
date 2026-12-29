@@ -738,7 +738,8 @@ async def _save_receipt(request: web.Request, conn: sqlite3.Connection) -> dict[
     if txn_id is not None and type(txn_id) is not int:
         raise ApiError(400, "txn — число")
     items = [
-        Item(_short(i, "name") or "", _signed_amount(i), _short(i, "quantity")) for i in listed
+        Item(_short(i, "name") or "", _signed_amount(i), _short(i, "quantity") or None)
+        for i in listed
     ]
     if not items or not all(i.name for i in items):
         raise ApiError(400, "Кожній позиції потрібна назва")

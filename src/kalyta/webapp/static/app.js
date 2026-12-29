@@ -1103,12 +1103,51 @@ function receiptForm(data) {
       inputmode: item.discount || item.amount < 0 ? 'text' : 'decimal', // the number pad of iOS has no minus
       maxlength: 12, placeholder: '0,00', 'aria-label': 'Ціна',
     });
+    let quantity = item.quantity || '';
+    let typed = null; // reads the fields while the quantity is being changed
+    const under = h('div', { class: 'under' });
+    const shown = () => under.replaceChildren(
+      h('button', { class: 'qty', onclick: edit, 'aria-label': quantity ? `Змінити кількість: ${quantity}` : 'Вказати кількість' },
+        quantity ? `${quantity} ✏️` : '＋ кількість чи вага'),
+      h('button', { class: 'move', 'aria-label': 'Вище', onclick: () => move(-1) }, '↑'),
+      h('button', { class: 'move', 'aria-label': 'Нижче', onclick: () => move(1) }, '↓'));
+    function edit() {
+      const [count, each] = [quantity.split(' × ')[0], quantity.split(' × ')[1] || ''].map((value, i) => h('input', {
+        value: value.replace('.', ','), inputmode: 'decimal', maxlength: 12,
+        placeholder: i ? 'ціна за одну' : 'скільки', 'aria-label': i ? 'Ціна за одиницю' : 'Кількість чи вага',
+      }));
+      const before = quantity;
+      const [count0, each0] = [count.value, each.value];
+      typed = () => {
+        const [a, b] = [count.value.trim(), each.value.trim()];
+        if (a === count0 && b === each0) return before;
+        if (!a && b) return null; // a price of how many?
+        return a && b ? `${a} × ${b}` : a;
+      };
+      under.replaceChildren(count, h('span', { class: 'muted' }, '×'), each, h('button', {
+        class: 'move', 'aria-label': 'Готово', onclick: () => {
+          const now = typed();
+          if (now === null) { count.focus(); return; }
+          quantity = now;
+          typed = null;
+          shown();
+        },
+      }, '✓'));
+      count.focus();
+    }
+    function move(by) {
+      const other = by < 0 ? row.previousElementSibling : row.nextElementSibling;
+      if (!other) return;
+      if (by < 0) other.before(row);
+      else other.after(row);
+    }
     const row = h('div', { class: 'item' }, name, amount, h('button', {
       class: 'remove', 'aria-label': 'Прибрати', onclick: () => { row.remove(); refresh(); },
-    }, '✕'), item.quantity ? h('div', { class: 'muted small qty' }, item.quantity) : null);
+    }, '✕'), under);
+    shown();
     // A discount counts as one even if typed without the minus.
     const minus = () => (item.discount && !/^\s*[-−]/.test(amount.value) ? '-' : '');
-    row.item = () => ({ name: name.value.trim(), amount: minus() + amount.value.trim(), quantity: item.quantity || undefined });
+    row.item = () => ({ name: name.value.trim(), amount: minus() + amount.value.trim(), quantity: typed ? typed() : quantity });
     amount.addEventListener('input', refresh);
     rows.append(row);
     if (focus) (item.discount ? amount : name).focus();
@@ -1118,6 +1157,8 @@ function receiptForm(data) {
     error.hidden = true;
     const wrong = listed().find((i) => !i.name || kopiyky(i.amount) === null);
     if (wrong) throw new Error(wrong.name ? `Яка ціна: «${wrong.name}»?` : 'Кожній позиції потрібна назва');
+    const vague = listed().find((i) => i.quantity === null);
+    if (vague) throw new Error(`Скільки: «${vague.name}»?`);
     const { txn } = await api('receipts/' + r.id, { items: listed(), txn: cash ? null : paid, anyway });
     haptic('success');
     toast('✓ Чек збережено');

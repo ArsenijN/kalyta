@@ -467,7 +467,7 @@ async def cmd_serve(settings: Settings, _: argparse.Namespace) -> int:
         run_polling,
     )
     from kalyta.local_model import unload_loop
-    from kalyta.receipts import receipt_loop
+    from kalyta.receipts import Told, receipt_loop
     from kalyta.suggestions import suggestion_loop
     from kalyta.webapp.api import WebApp
     from kalyta.webapp.api import add_routes as add_webapp_routes
@@ -531,9 +531,9 @@ async def cmd_serve(settings: Settings, _: argparse.Namespace) -> int:
                 )
             )
 
-        async def receipt_ready(ids: list[int]) -> None:
+        async def receipt_ready(read: list[Told]) -> None:
             if bot is not None:
-                await receipt_read(bot, ctx, ids)
+                await receipt_read(bot, ctx, read)
 
         tasks.append(asyncio.create_task(receipt_loop(conn, receipt_wake, receipt_ready)))
 
