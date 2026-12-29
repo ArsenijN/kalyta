@@ -35,7 +35,7 @@ SURE = 0.6
 
 _PRICE = re.compile(r"[-−]?\d[\d ]*[.,]\s?\d\d\s?\S{0,3}")
 _WORD = re.compile(r"[^\W\d_]+")
-_LATIN, _CYRILLIC = "ABCEHIKMOPTXaceikopxy", "АВСЕНІКМОРТХасеікорху"
+_LATIN, _CYRILLIC = "ABCEHIKMOPTXYaceikopxy", "АВСЕНІКМОРТХУасеікорху"
 _TO_CYRILLIC = str.maketrans(_LATIN, _CYRILLIC)
 _TO_LATIN = str.maketrans(_CYRILLIC, _LATIN)
 
@@ -90,6 +90,17 @@ def lines(boxes: Iterable[Box]) -> str:
             rows[id(price)] = (price.left_y, price.text)
     ordered = sorted(rows.values(), key=lambda row: row[0])
     return "\n".join(_WORD.sub(_one_alphabet, text) for _, text in ordered)
+
+
+def unmixed(text: str) -> str:
+    """Shops write Cyrillic words with some Latin letters in them; no search finds those."""
+
+    def one(match: re.Match[str]) -> str:
+        word = match[0]
+        mixed = re.search("[A-Za-z]", word) and re.search("[А-ЯІЇЄҐа-яіїєґ]", word)
+        return _one_alphabet(match) if mixed else word
+
+    return _WORD.sub(one, text)
 
 
 def _apart(name: Box, price: Box) -> float:

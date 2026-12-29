@@ -31,6 +31,7 @@ _QUANTITY = re.compile(
     r"(\d{1,4}(?:[.,]\d{1,3})?)\s*(?:шт|кг)?\s*[xх*×]\s*(\d{1,6}[.,] ?\d{2})", re.I
 )
 _TOTAL = re.compile(r"\bсум[аи]\b|до\s*сплати|зго[тr][іi][вb]к|\bразом\b|\bвсього\b|\bгрн\b", re.I)
+_EACH = re.compile(r"\bціна\b", re.I)  # of one piece or kilogram: not what was paid
 _DISCOUNT = re.compile(r"знижк", re.I)
 # After the goods: payment details, taxes, the total.
 _AFTER = re.compile(
@@ -172,7 +173,7 @@ def _prices(goods: list[str]) -> list[tuple[int, int]]:
     for i, line in enumerate(goods):
         if _QUANTITY.search(line) and not _PRICE.search(_QUANTITY.sub("", line)):
             continue  # "1.250 x 64.00" is not what was paid
-        if _DATE.search(line):
+        if _DATE.search(line) or _EACH.search(line):
             continue
         if (m := _PRICE.search(line)) and (amount := _kopiyky(m[1], m[2])):
             # The minus is printed right before the sum; the word may be misread.
@@ -203,15 +204,19 @@ def _named(goods: list[str], prices: list[tuple[int, int]]) -> tuple[Item, ...]:
     items = []
     start = 0
     for i, amount in prices:
-        same = _words(_PRICE.sub("", goods[i]))
-        quantity = _QUANTITY.search(goods[i])
+        same = _words(_PRICE.sub("", goods[i]), least=3)
+        above = goods[start:i]
+        counted = (m for line in reversed(goods[start : i + 1]) if (m := _QUANTITY.search(line)))
+        quantity = next(counted, None)
         parts = [same] if same else []
-        for line in reversed(goods[start:i]):
-            if (m := _QUANTITY.search(line)) and quantity is None:
-                quantity = m
+        # Between the bar code and the price there is nothing but the name.
+        coded = any(_is_code(line) for line in above)
+        for line in reversed(above):
+            if _QUANTITY.search(line):
                 continue
             # Enough of a name, unless it begins in the middle of one.
-            if sum(map(str.isalpha, "".join(parts))) >= 12 and not parts[0][0].islower():
+            enough = sum(map(str.isalpha, "".join(parts))) >= 12 and not parts[0][0].islower()
+            if enough and not coded:
                 break
             words = _words(line)
             if not words:
@@ -226,13 +231,18 @@ def _named(goods: list[str], prices: list[tuple[int, int]]) -> tuple[Item, ...]:
     return tuple(items)
 
 
-def _words(line: str) -> str:
+def _is_code(line: str) -> bool:
+    return not _words(line) and re.search(r"\d{4,}", line) is not None
+
+
+def _words(line: str, least: int = 4) -> str:
     """The line if it can be a part of a name; codes and service lines are not."""
     if _SERVICE.search(line) or _PRICE.search(line):
         return ""
+    line = re.sub(r"^\d{1,2}  ", "", line)  # the number of the item, in a column of its own
     text = _CODES.sub("", " ".join(line.split())).strip(" -—.,:;|/\\_=~*'`")
     letters, digits = sum(map(str.isalpha, text)), sum(map(str.isdigit, text))
-    return text if letters >= 4 and letters > digits else ""
+    return text if letters >= least and letters > digits else ""
 
 
 def _shop(lines: list[str]) -> str | None:

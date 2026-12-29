@@ -113,6 +113,34 @@ def test_discounts_that_come_to_the_total_are_still_discounts() -> None:
     ]
 
 
+def test_long_names_between_the_code_and_the_price() -> None:
+    text = """Крамниця вигадана
+          Штрих код 4820000000001
+    1     Коржик 0,5 кг Вигаданий
+          хліб Приклад нарізний               30.50 А
+    2     0.100 X 300.00
+          Штрих код 40000
+          Сиp напiвтвepдий
+          EXAMPLE Гірський 45%
+          Країна, вагов                       30.00 А
+          Штрих код 4820000000002
+    3     Ковбаса 450 г Вигадана
+          Гільдія Приклад в/к в/с
+          вак/                         100.00 А
+          ЗНИЖКА                       -10.00 А
+          ЦІНА КГ/ШТ ЗІ ЗНИЖКОЮ 90.00 А
+    БЕЗГОТІВКОВА                       150.50 ГРН
+"""
+    found = read([paddle.unmixed(text)], now=NOW)
+    assert found.clean
+    assert [(i.name, i.amount, i.quantity) for i in found.items] == [
+        ("Коржик 0,5 кг Вигаданий хліб Приклад нарізний", 3050, None),
+        ("Сир напівтвердий EXAMPLE Гірський 45% Країна, вагов", 3000, "0.100 × 300.00"),
+        ("Ковбаса 450 г Вигадана Гільдія Приклад в/к в/с вак", 10000, None),
+        ("Знижка", -1000, None),
+    ]
+
+
 def test_a_number_at_the_end_of_a_name_is_not_thousands() -> None:
     text = """Крамниця вигадана
 Штрихкод 4820000000001
@@ -854,7 +882,7 @@ def test_prices_go_to_their_lines_on_tilted_paper() -> None:
 
 
 def test_look_alike_letters_and_stray_capitals() -> None:
-    mixed = "C\u0423MA \u041aapTk\u043e\u044e B\u0430kel \u043eПЛ\u0430Т\u0430 eSIM PLUS"
+    mixed = "CYMA \u041aapTk\u043e\u044e B\u0430kel \u043eПЛ\u0430Т\u0430 eSIM PLUS"
     assert paddle.lines([box(0, 0, mixed)]) == "СУМА Карткою Bakel оплата eSIM PLUS"
 
 

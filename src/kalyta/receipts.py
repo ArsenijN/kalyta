@@ -328,7 +328,7 @@ def read_photo(photo: bytes, *, now: int, total: int | None) -> list[Found]:
     """
     if pdf.is_pdf(photo):
         images = [ocr.open_photo(page) for page in pdf.pages(photo)]
-        text = pdf.text(photo)
+        text = paddle.unmixed(pdf.text(photo))
         if receipt_text.read([text], now=now, total=total).items:
             return [_read_one(images, text, now, total)]
         # Only pictures: a scanner's file, each page with receipts of its own.
