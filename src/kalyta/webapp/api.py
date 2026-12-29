@@ -17,7 +17,7 @@ import re
 import sqlite3
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
@@ -38,6 +38,7 @@ from kalyta.categories import (
     set_counted,
     usage,
 )
+from kalyta.chat import Chat, Turn
 from kalyta.ledger import (
     FUND_CURRENCY,
     AllocationState,
@@ -50,6 +51,7 @@ from kalyta.ledger import (
 from kalyta.local_model import LocalModel, ModelError, ModelRefusedError
 from kalyta.money import parse_amount
 from kalyta.mono.client import MAX_STATEMENT_WINDOW
+from kalyta.question import Form
 from kalyta.receipt_text import Item
 from kalyta.settlements import errand, settlements, suggested_settlement
 from kalyta.suggestions import ask, cached
@@ -84,6 +86,7 @@ class WebApp:
     llm: LocalModel | None = None  # suggestions, if the owner runs a model
     on_receipt: Callable[[], None] = field(default=lambda: None)  # a photo is queued
     clock: Callable[[], float] = time.time
+    chat: Chat = field(default_factory=Chat)  # the questions asked in the app
 
 
 WEBAPP_KEY = web.AppKey("webapp", WebApp)
@@ -112,6 +115,7 @@ def add_routes(app: web.Application, webapp: WebApp) -> None:
     r.add_post("/api/txns/{id:\\d+}/cash", _api(_cash))
     r.add_get("/api/wallet", _api(_wallet))
     r.add_post("/api/wallet", _api(_change_wallet))
+    r.add_get("/api/ask", _api(_chat))
     r.add_post("/api/ask", _api(_ask))
     r.add_get("/api/receipts", _api(_receipts))
     r.add_post("/api/receipts/photo", _api(_receipt_photo))
@@ -134,6 +138,11 @@ def add_routes(app: web.Application, webapp: WebApp) -> None:
     r.add_get("/api/import", _api(_import))
     r.add_post("/api/import", _api(_start_import))
     app.on_response_prepare.append(_headers)
+    app.on_shutdown.append(_end_chat)
+
+
+async def _end_chat(app: web.Application) -> None:
+    await app[WEBAPP_KEY].chat.clear()
 
 
 async def _headers(request: web.Request, response: web.StreamResponse) -> None:
@@ -195,7 +204,7 @@ def _error(status: int, message: str, **extra: Any) -> web.Response:
     return web.json_response({"error": message, **extra}, status=status)
 
 
-async def _overview(_: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:
+async def _overview(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:
     funds = [
         {
             "id": f.id,
@@ -213,6 +222,7 @@ async def _overview(_: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:
     cash = wallet.wallet(conn)
     return {
         "todo": pending,
+        "asked": bool(request.app[WEBAPP_KEY].chat.turns),
         "funds": funds,
         "settlements": [asdict(s) for s in settlements(conn, nonzero=True)],
         "deduction": None
@@ -615,14 +625,32 @@ async def _suggest(request: web.Request, conn: sqlite3.Connection) -> dict[str, 
     return asdict(found)
 
 
+def _turn_json(turn: Turn) -> dict[str, Any]:
+    answer = None if turn.answer is None else asdict(replace(turn.answer, form=None))
+    return {"id": turn.id, "question": turn.question, "answer": answer, "error": turn.error}
+
+
+async def _chat(request: web.Request, _: sqlite3.Connection) -> dict[str, Any]:
+    """The conversation; an "answer" of null with no "error" is still to come."""
+    return {"chat": [_turn_json(t) for t in request.app[WEBAPP_KEY].chat.turns]}
+
+
 async def _ask(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:
-    """Body {"question": "скільки я витратив на каву?"}."""
-    asked = " ".join((_short(await _json(request), "question") or "").split())
+    """Body {"question": "скільки я витратив на каву?"}, or {"clear": true}."""
+    body = await _json(request)
+    if body.get("clear") is True:
+        await request.app[WEBAPP_KEY].chat.clear()
+        return {"chat": []}
+    asked = " ".join((_short(body, "question") or "").split())
     if not asked or len(asked) > assistant.MAX_QUESTION:
         raise ApiError(400, "Напишіть коротке запитання")
     webapp = request.app[WEBAPP_KEY]
-    found = await assistant.ask(conn, webapp.llm, asked, now=int(webapp.clock()))
-    return asdict(found)
+
+    async def answer(question: str, before: Form | None) -> assistant.Answer:
+        now = int(webapp.clock())
+        return await assistant.ask(conn, webapp.llm, question, now=now, before=before)
+
+    return _turn_json(await webapp.chat.ask(asked, answer))
 
 
 def _receipt_json(conn: sqlite3.Connection, receipt: receipts.StoredReceipt) -> dict[str, Any]:

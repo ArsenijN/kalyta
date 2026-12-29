@@ -22,13 +22,15 @@ from kalyta.categories import categories
 from kalyta.ledger import FUND_CURRENCY, self_person
 from kalyta.local_model import LocalModel, ModelError, complete, completion
 from kalyta.money import format_money
-from kalyta.question import Form, ever, mentions, read_question, this_month
+from kalyta.question import Form, ever, follow, mentions, read_question, this_month
 from kalyta.settlements import settlements
 
 log = logging.getLogger(__name__)
 
 MAX_QUESTION = 300
 LINES = 7
+OPERATIONS = 15  # listed one by one
+ITEMS = 4  # of one receipt
 ABOUT = ("spending", "income", "balance", "debts", "deduction")
 
 
@@ -48,14 +50,28 @@ class Answer:
     lines: tuple[Line, ...] = ()
     empty: bool = False  # looked for something, and there is none
     notes: tuple[str, ...] = ()
+    form: Form | None = None  # for the question after it
 
 
 # --- the question ----------------------------------------------------------------
 
 
-async def ask(conn: sqlite3.Connection, llm: LocalModel | None, asked: str, *, now: int) -> Answer:
-    form = read_question(conn, asked, now=now)
+async def ask(
+    conn: sqlite3.Connection,
+    llm: LocalModel | None,
+    asked: str,
+    *,
+    now: int,
+    before: Form | None = None,
+) -> Answer:
+    """``before`` is what the previous question of the same conversation was about."""
+    form = follow(before, asked, read_question(conn, asked, now=now))
     found = answer(conn, form, now=now)
+    if form.words and form.category and found.empty:
+        # "Побутова техніка": not a word of it in the records, but there is such a category.
+        words, form = form.words, replace(form, words=None)
+        found = _instead(answer(conn, form, now=now), words)
+    found = replace(found, form=form)
     if llm is None or (form.about is not None and not (form.words and found.empty)):
         return found
     try:
@@ -66,9 +82,13 @@ async def ask(conn: sqlite3.Connection, llm: LocalModel | None, asked: str, *, n
     again = fill_in(conn, form, data)
     better = answer(conn, again, now=now)
     if form.words and better.title.endswith(f": {again.category}"):
-        note = f"За словами «{form.words}» нічого не знайшов, показую категорію."
-        better = replace(better, notes=(note, *better.notes))
-    return better
+        better = _instead(better, form.words)
+    return replace(better, form=again)
+
+
+def _instead(found: Answer, words: str) -> Answer:
+    note = f"За словами «{words}» нічого не знайшов, показую категорію."
+    return replace(found, notes=(note, *found.notes))
 
 
 def request_body(conn: sqlite3.Connection, asked: str, model: str) -> dict[str, Any]:
@@ -184,6 +204,11 @@ class _Part:
     amount: int
     description: str
     category: str
+    bought: str  # what exactly, if the receipt or a comment says so
+
+    @property
+    def label(self) -> str:
+        return f"{self.description}: {self.bought}" if self.bought else self.description
 
 
 def _operations(conn: sqlite3.Connection, form: Form, now: int) -> Answer:
@@ -230,8 +255,8 @@ def _operations(conn: sqlite3.Connection, form: Form, now: int) -> Answer:
     else:
         chosen = sorted(decided, key=lambda p: (-p.amount if by_size else 0, -p.time))
         lines = tuple(
-            Line(p.description, p.amount, f"{_day(p.time)} · {p.category}", p.txn_id)
-            for p in chosen[:LINES]
+            Line(p.label, p.amount, f"{_day(p.time)} · {p.category}", p.txn_id)
+            for p in chosen[:OPERATIONS]
         )
         operations = len({p.txn_id for p in decided})
         if form.show != "total" and not form.words:
@@ -239,9 +264,9 @@ def _operations(conn: sqlite3.Connection, form: Form, now: int) -> Answer:
             title = ("Найбільші " if by_size else "Останні ") + title[0].lower() + title[1:]
             notes.insert(0, f"Усього за цей час: {operations} на {format_money(total)}.")
             return Answer(title, period, None, lines, notes=tuple(notes))
-        if len(decided) > LINES:
+        if len(decided) > OPERATIONS:
             which = "найбільші" if by_size else "останні"
-            notes.insert(0, f"Операцій: {operations}, показано {which} {LINES}.")
+            notes.insert(0, f"Операцій: {operations}, показано {which} {OPERATIONS}.")
     return Answer(title, period, total, lines, notes=tuple(notes))
 
 
@@ -263,6 +288,15 @@ def _match(row: sqlite3.Row, words: str | None) -> int | None:
     return min(sum(items), amount) if items and sum(items) > 0 else None
 
 
+def _bought(row: sqlite3.Row) -> str:
+    """The goods of its receipt, or else what the owner or the sender wrote."""
+    items = [name for name, paid in json.loads(row["bought"]) if paid > 0]
+    if items:
+        more = f" і ще {len(items) - ITEMS}" if len(items) > ITEMS else ""
+        return ", ".join(items[:ITEMS]) + more
+    return " ".join((row["note"] or "").split())
+
+
 def _decided(
     conn: sqlite3.Connection,
     start: int,
@@ -277,14 +311,14 @@ def _decided(
         "SELECT t.id, t.time, al.amount, t.shown AS description,"
         " coalesce(c.name, 'Без категорії') AS name,"
         " t.description || ' ' || coalesce(t.title, '') || ' ' || coalesce(t.comment, '')"
-        " || ' ' || coalesce(al.note, '') AS texts,"
+        " || ' ' || coalesce(al.note, '') AS texts, coalesce(al.note, t.comment) AS note,"
         + _BOUGHT
         + logic.MINE
         + f" AND al.amount {'>' if income else '<'} 0 AND (? IS NULL OR c.name = ?)",
         (self_person(conn), start, end, category, category),
     )
     return [
-        _Part(r["id"], r["time"], amount, r["description"] or "Без назви", r["name"])
+        _Part(r["id"], r["time"], amount, r["description"] or "Без назви", r["name"], _bought(r))
         for r in rows
         if (amount := _match(r, words)) is not None
     ]
@@ -296,7 +330,8 @@ def _undecided(
     rows = conn.execute(
         "SELECT t.id, t.time, t.amount, t.shown AS description, t.description || ' '"
         " || coalesce(t.title, '') || ' ' || coalesce(t.comment, '')"
-        " || ' ' || coalesce(t.draft_note, '') AS texts," + _BOUGHT + " FROM txn t"
+        " || ' ' || coalesce(t.draft_note, '') AS texts,"
+        " coalesce(t.draft_note, t.comment) AS note," + _BOUGHT + " FROM txn t"
         " JOIN account a ON a.id = t.account_id"
         " WHERE t.time >= ? AND t.time < ? AND t.cancelled_at IS NULL AND a.currency_code = ?"
         f"  AND t.amount {'>' if income else '<'} 0"
@@ -306,7 +341,14 @@ def _undecided(
         (start, end, FUND_CURRENCY),
     )
     return [
-        _Part(r["id"], r["time"], amount, r["description"] or "Без назви", "не розподілено")
+        _Part(
+            r["id"],
+            r["time"],
+            amount,
+            r["description"] or "Без назви",
+            "не розподілено",
+            _bought(r),
+        )
         for r in rows
         if (amount := _match(r, words)) is not None
     ]

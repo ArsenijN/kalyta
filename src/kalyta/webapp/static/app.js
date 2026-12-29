@@ -394,7 +394,8 @@ const TAB_VIEWS = {
     },
       h('span', { class: 'main' }, h('div', { class: 'title' }, (f.emergency ? '🛟 ' : '') + f.name)),
       h('span', { class: 'amount' }, money(f.balance)))));
-    const parts = [askForm()];
+    const parts = [askForm((q) => open({ kind: 'ask', q })), data.asked ? h('div', { class: 'chips card-gap' },
+      h('button', { class: 'chip tag', onclick: () => open({ kind: 'ask' }) }, '💬 До розмови ›')) : null];
     if (data.todo) {
       parts.push(h('button', { class: 'primary', onclick: () => selectTab('todo') }, `Чекають розподілу: ${data.todo}`));
     }
@@ -771,41 +772,114 @@ function cashActions(data) {
 
 const EXAMPLES = ['Скільки я витратив цього місяця?', 'Найбільші покупки минулого місяця', 'Хто мені винен?', 'На що пішли гроші минулого тижня?'];
 
-function askForm(screen) {
+function askForm(send, placeholder = 'Спитай Калиту…') {
   const q = h('input', {
-    type: 'search', placeholder: 'Спитай Калиту…', 'aria-label': 'Спитай Калиту', maxlength: 300, enterkeyhint: 'send', value: screen && screen.q,
+    type: 'search', placeholder, 'aria-label': 'Спитай Калиту', maxlength: 300, enterkeyhint: 'send',
   });
-  const send = () => {
+  return h('form', { class: 'ask', onsubmit: (e) => {
+    e.preventDefault();
     const text = q.value.trim();
     if (!text) return;
+    q.value = '';
     q.blur();
-    if (screen) {
-      Object.assign(screen, { q: text, answer: null });
-      show();
-    } else open({ kind: 'ask', q: text });
-  };
-  return h('form', { class: 'ask', onsubmit: (e) => { e.preventDefault(); send(); } }, q,
-    h('button', { class: 'primary', 'aria-label': 'Спитати' }, '➤'));
+    send(text);
+  } }, q, h('button', { class: 'primary', 'aria-label': 'Спитати' }, '➤'));
 }
 
-SCREENS.ask = async (screen) => {
-  // Kept: coming back from an operation must not ask again.
-  const a = screen.answer || (screen.answer = await api('ask', { question: screen.q }));
-  return h('div', null,
-    h('div', { class: 'hero' },
-      h('div', { class: 'desc' }, a.title),
-      a.amount === null ? null : h('div', { class: 'amount' }, money(a.amount)),
-      a.period ? h('div', { class: 'muted small' }, a.period) : null),
-    a.lines.length ? h('div', { class: 'list' }, a.lines.map((l) => h(l.txn_id ? 'button' : 'div', {
+function answerBubble(turn) {
+  if (turn.error) return h('div', { class: 'bubble danger' }, '⚠️ ' + turn.error);
+  const a = turn.answer;
+  if (!a) {
+    return h('div', { class: 'bubble thinking', role: 'status', 'aria-label': 'Калита думає' },
+      h('span', { class: 'dots' }, h('i'), h('i'), h('i')),
+      turn.slow ? h('div', { class: 'muted small' }, 'Питаю модель на вашому комп\u2019ютері. Можна вийти: відповідь чекатиме тут.') : null);
+  }
+  return h('div', { class: 'bubble' },
+    h('div', { class: 'said' }, a.title),
+    a.amount === null ? null : h('div', { class: 'total' }, money(a.amount)),
+    a.period ? h('div', { class: 'muted small' }, a.period) : null,
+    a.lines.length ? h('div', { class: 'lines' }, a.lines.map((l) => h(l.txn_id ? 'button' : 'div', {
       class: 'row', onclick: l.txn_id ? () => open({ kind: 'txn', id: l.txn_id }) : null,
     },
-    h('span', { class: 'main' }, h('div', { class: 'title' }, l.label), l.sub ? h('div', { class: 'sub' }, l.sub) : null),
+    h('span', { class: 'main' }, h('div', { class: 'title wrap' }, l.label), l.sub ? h('div', { class: 'sub' }, l.sub) : null),
     h('span', { class: 'amount' }, money(l.amount))))) : null,
-    a.notes.map((note) => h('p', { class: 'muted small' }, note)),
-    h('h2', null, 'Ще запитання'), askForm(screen),
-    h('div', { class: 'chips card-gap' }, EXAMPLES.filter((e) => e !== screen.q).map((text) => h('button', {
-      class: 'chip tag', onclick: () => { Object.assign(screen, { q: text, answer: null }); show(); },
-    }, text))));
+    a.notes.map((note) => h('p', { class: 'muted small' }, note)));
+}
+
+// The conversation is kept by the server: it goes on answering when the app is closed.
+SCREENS.ask = async (screen) => {
+  const { chat } = await api('ask');
+  const log = h('div', { class: 'chat' });
+  const tools = h('div', { class: 'chips' });
+  const root = h('div', null,
+    h('div', { class: 'hero' }, h('div', { class: 'desc' }, 'Спитай Калиту')), log, tools,
+    h('div', { class: 'askbar' }, askForm((text) => send(text), 'Запитання…')));
+  const waiting = (t) => !t.answer && !t.error;
+  let polling = false;
+
+  function draw() {
+    log.replaceChildren(...chat.map((t) => h('div', { class: 'turn' },
+      h('div', { class: 'bubble mine' }, t.question), answerBubble(t))));
+    if (!chat.length) log.append(h('p', { class: 'muted center' }, 'Питайте про витрати, доходи, баланси й борги. Наприклад:'));
+    tools.replaceChildren(...(chat.length
+      ? [h('button', { class: 'chip tag', onclick: clear }, 'Почати спочатку')]
+      : EXAMPLES.map((text) => h('button', { class: 'chip tag', onclick: () => send(text) }, text))));
+  }
+  const toLatest = () => { if (log.lastElementChild) log.lastElementChild.scrollIntoView({ block: 'start' }); };
+
+  async function clear() {
+    try {
+      await api('ask', { clear: true });
+      chat.length = 0;
+      draw();
+    } catch (e) { toast('⚠️ ' + e.message); }
+  }
+  async function send(text) {
+    const turn = { question: text, answer: null, error: null };
+    chat.push(turn);
+    draw();
+    toLatest();
+    try {
+      Object.assign(turn, await api('ask', { question: text }));
+    } catch (e) {
+      turn.error = e instanceof ApiError ? e.message : 'Немає зв\u2019язку з сервером';
+    }
+    turn.slow = waiting(turn);
+    if (!root.isConnected) return;
+    draw();
+    toLatest();
+    poll();
+  }
+  async function poll() {
+    if (polling) return;
+    polling = true;
+    while (root.isConnected && chat.some((t) => t.id && waiting(t))) {
+      await new Promise((resolve) => { setTimeout(resolve, 1500); });
+      if (!root.isConnected) break;
+      try {
+        const now = new Map((await api('ask')).chat.map((t) => [t.id, t]));
+        const ready = chat.filter((t) => t.id && waiting(t) && !(now.has(t.id) && waiting(now.get(t.id))));
+        for (const t of ready) Object.assign(t, now.get(t.id) || { error: 'Відповідь загубилася: сервер перезапускався.' });
+        if (ready.length) draw();
+        if (ready.includes(chat[chat.length - 1])) toLatest();
+      } catch (_) { /* offline for a moment */ }
+    }
+    polling = false;
+  }
+
+  for (const t of chat) t.slow = waiting(t);
+  draw();
+  const first = screen.scroll === undefined;
+  const asked = screen.q;
+  screen.q = null; // coming back from an operation must not ask again
+  setTimeout(() => { // once the screen is on display
+    if (asked) send(asked);
+    else {
+      if (first) toLatest();
+      poll();
+    }
+  }, 0);
+  return root;
 };
 
 // --- receipts -----------------------------------------------------------------

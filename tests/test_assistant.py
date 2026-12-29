@@ -15,12 +15,13 @@ from aiohttp.test_utils import TestClient
 from kalyta import assistant, receipts, wallet
 from kalyta.bot import logic
 from kalyta.bot.parse import parse_allocation
+from kalyta.chat import Chat
 from kalyta.ledger import create_person
 from kalyta.local_model import LocalModel
-from kalyta.question import Period, mentions, read_question
+from kalyta.question import Form, Period, follow, mentions, read_question
 from kalyta.receipt_text import LOCAL_TZ, Item
 from tests.bot_helpers import OWNER, T0, op, run_updates, update
-from tests.test_webapp import post, run
+from tests.test_webapp import get, post, run
 
 NOW = int(datetime(2030, 3, 13, 15, tzinfo=LOCAL_TZ).timestamp())  # a Wednesday
 
@@ -78,6 +79,9 @@ def test_years_and_ever(conn: sqlite3.Connection) -> None:
         ("коли я востаннє купував ліхтар?", {"show": "latest", "words": "ліхтар"}),
         ("що я купував вчора?", {"about": "spending", "show": "latest", "words": None}),
         ("на що пішли гроші?", {"about": "spending", "show": "total", "words": None}),
+        ("яку техніку я купував за останній місяць?", {"category": "Техніка", "words": None}),
+        ("які продукти я купляв?", {"category": "Продукти", "words": None}),
+        ("перелічи техніку, що я купував", {"category": "Техніка", "words": None}),
         ("топ покупок", {"about": "spending", "show": "largest", "words": None}),
         ("скільки я заробив?", {"about": "income"}),
         ("хто мені винен?", {"about": "debts", "person": None}),
@@ -178,12 +182,82 @@ def test_the_model_helps_only_where_the_rules_do_not(
         assert ask(conn, "скільки пішло на таксі?", broken).amount == 0
 
 
+def test_goods_of_a_category_are_named(conn: sqlite3.Connection, w: dict[str, int]) -> None:
+    lamp = op(conn, w["card"], "a", T0, -7_000, description="Крамниця", mcc=1)
+    receipts.save(conn, receipts.add_photo(conn, b"x", txn_id=lamp), [Item("Ліхтар", 7_000)])
+    mouse = op(conn, w["card"], "b", T0 + 60, -3_000, description="Ринок", mcc=1)
+    logic.allocate_text(conn, lamp, parse_allocation("я #техніка"))
+    logic.allocate_text(conn, mouse, parse_allocation("я мишка #техніка"))
+    found = ask(conn, "яку техніку я купував?")
+    assert (found.title, found.amount) == ("Витрати: Техніка", 10_000)
+    assert [line.label for line in found.lines] == ["Ринок: мишка", "Крамниця: Ліхтар"]
+    # Nothing is called so, but there is such a category.
+    other = ask(conn, "скільки я витратив на побутову техніку?")
+    assert other.amount == 10_000 and "«побутову»" in other.notes[0]
+
+
+def test_a_question_goes_on_from_the_one_before(
+    conn: sqlite3.Connection, w: dict[str, int]
+) -> None:
+    first = read_question(conn, "скільки я витратив на продукти цього місяця?", now=NOW)
+
+    def then(asked: str) -> Form:
+        return follow(first, asked, read_question(conn, asked, now=NOW))
+
+    february = then("а минулого місяця?")
+    assert (february.about, february.category) == ("spending", "Продукти")
+    assert february.period is not None and february.period != first.period
+    coffee = then("а на каву?")
+    assert (coffee.words, coffee.category, coffee.period) == ("каву", None, first.period)
+    assert then("а хто мені винен?").about == "debts"
+    assert then("яка завтра погода?").about is None  # does not go on from anything
+    assert then("а?").about is None
+
+
+def test_the_answer_waits_for_the_owner(conn: sqlite3.Connection, w: dict[str, int]) -> None:
+    async def go() -> None:
+        chat, gate = Chat(), asyncio.Event()
+
+        async def slow(question: str, before: Form | None) -> assistant.Answer:
+            await gate.wait()
+            if question == "зламай":
+                raise RuntimeError
+            return assistant.Answer(question, form=Form(about="debts"))
+
+        turn = await chat.ask("перше", slow, patience=0)
+        broken = await chat.ask("зламай", slow, patience=0)
+        assert turn.answer is None and chat.turns == [turn, broken]
+        gate.set()
+        last = await chat.ask("друге", slow)
+        assert turn.answer is not None and last.answer is not None and broken.error
+        gate.clear()
+        pending = await chat.ask("третє", slow, patience=0)
+        await chat.clear()
+        assert chat.turns == [] and pending.answer is None
+
+    asyncio.run(go())
+
+
+def test_the_conversation_in_the_app(conn: sqlite3.Connection, w: dict[str, int]) -> None:
+    async def scenario(client: TestClient) -> None:
+        assert (await get(client, "/api/overview"))["asked"] is False
+        await post(client, "/api/ask", {"question": "скільки я витратив у 2020 році?"})
+        second = await post(client, "/api/ask", {"question": "а у 2021?"})
+        assert (second["answer"]["title"], second["answer"]["period"]) == ("Витрати", "2021 рік")
+        assert len((await get(client, "/api/ask"))["chat"]) == 2
+        assert (await get(client, "/api/overview"))["asked"] is True
+        assert await post(client, "/api/ask", {"clear": True}) == {"chat": []}
+        assert (await get(client, "/api/ask"))["chat"] == []
+
+    run(conn, scenario)
+
+
 def test_in_the_app_and_the_bot(conn: sqlite3.Connection, w: dict[str, int]) -> None:
     create_person(conn, "Друг <b>")
 
     async def scenario(client: TestClient) -> None:
         found = await post(client, "/api/ask", {"question": "хто мені винен?"})
-        assert found["title"] == "Хто кому винен"
+        assert found["answer"]["title"] == "Хто кому винен"
         for wrong in ("", "я" * 301, 5):
             await post(client, "/api/ask", {"question": wrong}, 400)
 

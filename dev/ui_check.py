@@ -543,14 +543,32 @@ def question(page: Page, name: str) -> None:
     page.screenshot(path=OUT / f"{name}-34-overview-ask.png")
     asked.fill("найбільші витрати за весь час")
     asked.press("Enter")
-    page.wait_for_selector("#view:not(.busy) .hero .desc:has-text('Найбільші витрати')")
+    answers = page.locator("#view:not(.busy) .bubble:not(.mine)")
+    answers.filter(has_text="Найбільші витрати").wait_for()
     page.wait_for_timeout(300)
-    page.screenshot(path=OUT / f"{name}-35-answer.png", full_page=True)
-    page.locator("#view:not(.busy) button.row").first.click()
+    page.screenshot(path=OUT / f"{name}-35-answer.png")
+    answers.locator("button.row").first.click()
     page.locator("#view:not(.busy) h2", has_text="Чек").wait_for()
     page.locator("#view:not(.busy) .back").click()
-    page.locator("#view:not(.busy) .chip", has_text="Хто мені винен?").click()
-    page.wait_for_selector("#view:not(.busy) .hero .desc:has-text('Хто кому винен')")
+    asked = page.locator("#view:not(.busy)").get_by_label("Спитай Калиту")
+    asked.fill("чи вистачить мені на єдинорога?")  # only the model could tell
+    asked.press("Enter")
+    page.get_by_text("Можна вийти").wait_for()
+    page.screenshot(path=OUT / f"{name}-36-thinking.png")
+    page.locator("#view:not(.busy) .back").click()  # leave it to think
+    page.get_by_role("button", name="До розмови").click()
+    page.wait_for_selector("#view:not(.busy) .turn")
+    page.locator(".thinking").wait_for(state="detached")
+    assert page.locator(".turn").count() == 2
+    asked = page.locator("#view:not(.busy)").get_by_label("Спитай Калиту")
+    asked.fill("хто мені винен?")
+    asked.press("Enter")
+    answers.filter(has_text="Хто кому винен").wait_for()
+    page.wait_for_timeout(300)
+    page.screenshot(path=OUT / f"{name}-37-chat.png")
+    page.get_by_role("button", name="Почати спочатку").click()
+    page.locator(".chip", has_text="Хто мені винен?").wait_for()
+    page.screenshot(path=OUT / f"{name}-38-chat-empty.png")
 
 
 def cash_wallet(page: Page, name: str, withdraw: Callable[[], None]) -> None:
@@ -612,7 +630,13 @@ def stand_in_model() -> LocalModel:
     """Always the same answer, in place of LM Studio."""
     content = json.dumps({"fund": "Особисті", "category": "Дім"})
     answer = {"choices": [{"message": {"content": content}}]}
-    transport = httpx.MockTransport(lambda _: httpx.Response(200, json=answer))
+
+    async def reply(request: httpx.Request) -> httpx.Response:
+        if "єдинорога" in json.loads(request.content)["messages"][0]["content"]:
+            await asyncio.sleep(3)  # as while it is being loaded
+        return httpx.Response(200, json=answer)
+
+    transport = httpx.MockTransport(reply)
     return LocalModel("http://model.test", transport=transport)
 
 

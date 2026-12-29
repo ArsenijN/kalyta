@@ -11,7 +11,7 @@ from __future__ import annotations
 import re
 import sqlite3
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 
 from kalyta.bot import logic
@@ -71,11 +71,14 @@ _ABOUT = [
 ]
 _CASH = re.compile(r"\bготівк\w*|\bгаман\w*")
 _LARGEST = re.compile(r"\bнай(?:біль|дорож)\w*|\bтоп\b")
-_LATEST = re.compile(r"\bколи\b|\bвостаннє\b|\bостанн\w+|\bпокажи\b|\bсписок\b|(?<!на )\bщо я\b")
+_LATEST = re.compile(
+    r"\bколи\b|\bвостаннє\b|\bостанн\w+|\bпокажи\b|\bперел[іи]ч\w*|\bсписок\b|(?<!на )\bщо я\b"
+)
 _FILLER = re.compile(
     r"\b(?:скільки|сума|суму|загалом|всього|усього|разом|взагалі|приблизно|будь ласка|калит[аоу]"
-    r"|на що|куди|який|яка|яке|які|якій|мене|мені|мій|моя|мої|моїх|грош\w*|кошт\w*|гривень|грн"
-    r"|операці\w*|плат[іе]ж\w*|магазин\w*|фонд\w*|категорі\w*|вит?рат\w*|людин\w*|хто|кому|кого|чого|це"
+    r"|на що|куди|що|чим|чого|саме|як(?:ий|а|е|і|у|ого|ої|ій|ому|ою|им|их|ими)"
+    r"|мене|мені|мій|моя|мої|моїх|грош\w*|кошт\w*|гривень|грн"
+    r"|операці\w*|плат[іе]ж\w*|магазин\w*|фонд\w*|категорі\w*|вит?рат\w*|людин\w*|хто|кому|кого|це"
     r"|цей|той|тоді|зараз|вже|ще|був|була|було|були|або|для|від|без|при|під|про|над|там|тут"
     r"|треба|потрібно|можна|люди|люд[яе]\w*|весь|всі|усі|час|мати|цін\w*|кошту\w*|товар\w*|раз\w*)\b"
 )
@@ -100,6 +103,28 @@ class Form:
     fund: str | None = None
     cash: bool = False
     words: str | None = None
+
+
+def follow(before: Form | None, asked: str, form: Form) -> Form:
+    """A question that names only another time or goods continues the one before it."""
+    if before is None or before.about is None or form.about is not None:
+        return form
+    if not re.match(r"(?:а|і|й|та)\s", _plain(asked).strip()):
+        return form
+    if form == Form():
+        return form  # nothing new was said
+    words = form.words
+    if before.about in ("spending", "income"):
+        words = words or form.person or form.fund
+    new = words or form.category
+    return replace(
+        before,
+        period=form.period or before.period,
+        category=form.category if new else before.category,
+        words=words if new else before.words,
+        person=form.person or before.person,
+        fund=form.fund or before.fund,
+    )
 
 
 def stem(word: str) -> str:

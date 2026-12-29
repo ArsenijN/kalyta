@@ -238,6 +238,20 @@ textarea { resize: vertical; min-height: 64px; }
 .ask input { flex: 1; font-size: 16px; }
 .ask .primary { width: 48px; margin: 0; padding: 0; flex: none; }
 
+/* The conversation: the owner's words on the right, the answers on the left. */
+.turn { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; margin-bottom: 14px; scroll-margin-top: 52px; }
+.bubble { max-width: 100%; background: var(--section); border-radius: 16px 16px 16px 4px; padding: 10px 14px; overflow-wrap: anywhere; }
+.bubble.mine { align-self: flex-end; max-width: 85%; background: var(--button); color: var(--button-text); border-radius: 16px 16px 4px; }
+.bubble .said { font-weight: 600; }
+.bubble .total { font-size: 24px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.bubble .lines { margin: 6px -14px 0; border-top: 1px solid var(--sep); }
+.bubble:has(.lines) { width: 100%; }
+.bubble p { margin: 8px 0 0; }
+.dots { display: inline-flex; gap: 5px; padding: 6px 0; }
+.dots i { width: 8px; height: 8px; border-radius: 50%; background: var(--hint); }
+.askbar { position: sticky; bottom: 0; z-index: 1; margin: 12px -12px 0; padding: 10px 12px calc(10px + env(safe-area-inset-bottom)); background: var(--secondary); }
+.askbar .ask { margin: 0; }
+
 .monthnav { display: flex; align-items: center; justify-content: space-between; }
 .monthnav button { border: 0; background: none; color: var(--link); font-size: 24px; padding: 4px 14px; }
 .monthnav strong { font-size: 18px; }
@@ -299,12 +313,20 @@ body.sub #tabs { display: none; }
   .return { animation: slide 180ms ease-out; --from: -28px; }
   .appear { animation: slide 140ms ease-out; --from: 0; }
   #toast { animation: rise 160ms ease-out; }
+  .dots i { animation: think 1.2s ease-in-out infinite; }
+  .dots i:nth-child(2) { animation-delay: 0.15s; }
+  .dots i:nth-child(3) { animation-delay: 0.3s; }
   .row, .chip, .primary { transition: opacity 120ms, background-color 160ms; }
   button.row:active, .chip:active, .primary:active { opacity: 0.6; }
 }
 
 @keyframes slide {
   from { opacity: 0; transform: translateX(var(--from)); }
+}
+
+@keyframes think {
+  0%, 60%, 100% { opacity: 0.3; transform: none; }
+  30% { opacity: 1; transform: translateY(-4px); }
 }
 
 @keyframes rise {
