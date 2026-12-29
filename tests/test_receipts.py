@@ -18,7 +18,7 @@ from aiogram.types import Update
 from aiohttp.test_utils import TestClient
 from PIL import Image, ImageDraw, ImageFont
 
-from kalyta import ocr, receipts, wallet
+from kalyta import ocr, receipt_xml, receipts, wallet
 from kalyta.bot import logic
 from kalyta.bot.app import BotContext, build_dispatcher, receipt_read
 from kalyta.ledger import LedgerError
@@ -152,6 +152,69 @@ def test_qr_code() -> None:
         QR.replace(f"{PRINTED:%Y%m%d}", "20269999"),
     ):
         assert parse_qr(wrong) is None
+
+
+def test_goods_at_the_top_are_not_the_shop() -> None:
+    found = read(["код УКТЗЕД 0000000000\n" + TEXT.split("Перша, 1")[1]], now=NOW)
+    assert found.shop is None and found.adds_up
+
+
+# --- the tax service's file ------------------------------------------------------
+
+
+# Tills print a Latin "i" in Ukrainian words.
+CLASSIC = f"""<?xml version="1.0" encoding="windows-1251"?>
+<RQ V="1"><DAT DI="1" FN="4000000001"><C T="0"><L N="1">Касир: Вигадана Особа</L>
+<P C="1" N="2" NM="Лiхтар  кишеньковий LED mini" PRC="2500" Q="2000" SM="5000" TX="1"></P>
+<L N="3">1/шт.</L><P C="2" N="4" NM="Батарейки сольовi" SM="10550" TX="1"></P>
+<D N="5" TR="0" SM="500"></D><M N="6" NM="КАРТКОЮ" SM="15050" T="1"></M>
+<E N="7" SM="15050" TS="{PRINTED:%Y%m%d%H%M%S}"></E></C></DAT></RQ>"""
+
+SOFTWARE = f"""<?xml version="1.0" encoding="windows-1251"?>
+<CHECK><CHECKHEAD><DOCTYPE>0</DOCTYPE><DOCSUBTYPE>0</DOCSUBTYPE><ORGNM>ФОП Вигадана</ORGNM>
+<POINTNM>Крамниця</POINTNM><ORDERDATE>{PRINTED:%d%m%Y}</ORDERDATE>
+<ORDERTIME>{PRINTED:%H%M%S}</ORDERTIME></CHECKHEAD><CHECKTOTAL><SUM>150.50</SUM></CHECKTOTAL>
+<CHECKBODY><ROW ROWNUM="1"><NAME>Сир</NAME><AMOUNT>1.250</AMOUNT><PRICE>64.00</PRICE>
+<COST>80.00</COST></ROW><ROW ROWNUM="2"><NAME>Хліб</NAME><AMOUNT>1</AMOUNT><PRICE>75.50</PRICE>
+<COST>75.50</COST><DISCOUNTSUM>5.00</DISCOUNTSUM></ROW></CHECKBODY></CHECK>"""
+
+BOUGHT = (
+    Item("Ліхтар кишеньковий LED mini", 5000, "2 × 25,00"),
+    Item("Батарейки сольові", 10550),
+    Item("Знижка", -500),
+)
+
+
+def test_xml_of_both_kinds_of_tills() -> None:
+    at = T0 - PRINTED.second
+    assert receipt_xml.parse(CLASSIC.encode("cp1251")) == Receipt(15050, at, True, None, BOUGHT)
+    found = receipt_xml.parse(SOFTWARE.encode("cp1251"))
+    assert found is not None and found.adds_up and found.shop == "Крамниця"
+    assert found.printed_at == at
+    assert found.items == (
+        Item("Сир", 8000, "1,25 × 64,00"),
+        Item("Хліб", 7550),
+        Item("Знижка", -500),
+    )
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "",
+        "not xml",
+        "<RQ/>",
+        "<CHECK/>",
+        CLASSIC.replace('<C T="0">', '<C T="1">'),
+        CLASSIC.replace('SM="15050" TS', 'SM="x" TS'),
+        CLASSIC.replace("windows-1251", "no-such-encoding"),
+        CLASSIC.replace("<RQ", "<!DOCTYPE RQ><RQ"),
+        SOFTWARE.replace("150.50", "NaN"),
+        SOFTWARE.replace("<DOCSUBTYPE>0", "<DOCSUBTYPE>1"),
+    ],
+)
+def test_other_files_are_not_receipts(text: str) -> None:
+    assert receipt_xml.parse(text.encode("cp1251")) is None
 
 
 # --- the payment ---------------------------------------------------------------
@@ -453,6 +516,74 @@ def test_photo_in_reply_to_a_payment_and_from_a_stranger(
     assert receipts.unsaved(conn) == []
     dispatcher = build_dispatcher(BotContext(conn, OWNER))
     asyncio.run(dispatcher.feed_update(PhotoBot(), photo_update(reply_to=77)))
+    assert [r.txn_id for r in receipts.unsaved(conn)] == [paid]
+
+
+class FileBot(FakeBot):
+    file = CLASSIC
+
+    async def download(self, *_: Any, destination: Any = None, **__: Any) -> Any:
+        destination.write(self.file.encode("cp1251"))
+        return destination
+
+
+def file_update(reply_to: int | None = None) -> Update:
+    message = update(1, text="x", reply_to=reply_to).model_dump(mode="json", exclude_none=True)
+    del message["message"]["text"]
+    message["message"]["document"] = {
+        "file_id": "f",
+        "file_unique_id": "u",
+        "file_name": "check.XML",
+        "mime_type": "application/octet-stream",
+    }
+    return Update.model_validate(message)
+
+
+def send_file(conn: sqlite3.Connection, text: str = CLASSIC, reply_to: int | None = None) -> str:
+    bot = FileBot()
+    bot.file = text
+    dispatcher = build_dispatcher(BotContext(conn, OWNER))
+    asyncio.run(dispatcher.feed_update(bot, file_update(reply_to)))
+    return str(bot.calls[-1][1])
+
+
+def test_xml_sent_to_the_bot(conn: sqlite3.Connection, w: dict[str, int]) -> None:
+    paid = op(conn, w["card"], "p", T0, -15050, description="Магазин")
+    said = send_file(conn)
+    assert "Ліхтар кишеньковий LED mini — 50,00 ₴" in said and "Цей платіж?" in said
+    (receipt,) = receipts.unsaved(conn)
+    assert receipt.items == BOUGHT and receipt.txn_id is None
+    run_updates(conn, OWNER, update(2, data=f"r:{receipt.id}:{paid}"))
+    assert stored(conn, receipt.id).status == "saved"
+    assert "Додано до платежу" in send_file(conn)  # once more: nothing to confirm again
+    assert receipts.unsaved(conn) == []
+    assert "не схоже" in send_file(conn, "<RQ/>")
+
+
+def test_xml_replaces_what_was_read_from_the_photo(
+    conn: sqlite3.Connection, w: dict[str, int], reader: list[str]
+) -> None:
+    paid = op(conn, w["card"], "p", T0, -15050)
+    receipt_id = receipts.add_photo(conn, b"photo")
+    read_all(conn)
+    receipts.save(conn, receipt_id, stored(conn, receipt_id).items, txn_id=paid)
+    send_file(conn)
+    after = stored(conn, receipt_id)
+    assert (after.status, after.txn_id, after.items) == ("read", paid, BOUGHT)
+    assert after.shop == "ВИГАДАНИЙ МАГАЗИН"
+    assert conn.execute("SELECT count(*) FROM receipt").fetchone()[0] == 1
+
+
+def test_xml_in_reply_to_a_payment(conn: sqlite3.Connection, w: dict[str, int]) -> None:
+    paid = op(conn, w["card"], "p", T0 - 5 * 86400, -15050)
+    other = op(conn, w["card"], "o", T0, -100)
+    income = op(conn, w["card"], "i", T0, 15050)
+    for message_id, txn_id in ((77, paid), (78, other), (79, income)):
+        logic.remember_message(conn, OWNER, message_id, txn_id)
+    assert "іншу суму" in send_file(conn, reply_to=78)
+    assert "не витрата" in send_file(conn, reply_to=79)
+    assert receipts.unsaved(conn) == []
+    send_file(conn, reply_to=77)
     assert [r.txn_id for r in receipts.unsaved(conn)] == [paid]
 
 

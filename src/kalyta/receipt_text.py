@@ -12,7 +12,7 @@ from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
-from itertools import combinations
+from itertools import combinations, takewhile
 from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
@@ -224,7 +224,8 @@ def _words(line: str) -> str:
 
 
 def _shop(lines: list[str]) -> str | None:
-    head = lines[:6]
+    # Printed above the goods; a photo may begin right with them, and then there is none.
+    head = list(takewhile(lambda line: not _SERVICE.search(line), lines[:6]))
     for line in head:
         if m := re.search(r"[\"«“”](.{3,}?)[\"»“”]", line):
             return m[1].strip()[:MAX_NAME]

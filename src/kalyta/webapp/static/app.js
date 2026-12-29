@@ -1071,6 +1071,7 @@ function receiptForm(data) {
     h('div', { class: 'chips' },
       h('button', { class: 'chip', onclick: () => { add({ name: '', amount: null }, true); refresh(); } }, '➕ Позиція'),
       h('button', { class: 'chip', onclick: () => { add({ name: 'Знижка', amount: null, discount: true }, true); refresh(); } }, '➖ Знижка'), site),
+    site ? h('p', { class: 'muted small' }, 'Унизу сторінки ДПС є кнопка «XML». Надішліть цей файл боту, і назви стануть точними.') : null,
     save, error,
     receiptButtons(`?receipt=${r.id}`, { scan: false, label: r.items.length ? '📷 Сфотографувати ще раз' : '📷 Додати фото', reopen: true }));
   refresh();

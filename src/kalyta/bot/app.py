@@ -45,7 +45,7 @@ from aiogram.types import (
     WebAppInfo,
 )
 
-from kalyta import assistant, deduction, history, ocr, receipts, settlements, wallet
+from kalyta import assistant, deduction, history, ocr, receipt_xml, receipts, settlements, wallet
 from kalyta.bot import logic
 from kalyta.bot.parse import ParseError, parse_allocation
 from kalyta.ledger import (
@@ -94,6 +94,7 @@ HELP = (
     "/categories — список категорій\n"
     "🧾 Фото чека (краще файлом, без стиснення) — прочитаю покупки й знайду платіж;"
     " відповіддю на операцію — додам саме до неї\n"
+    "📄 XML чека із сайту ДПС — те саме, але точно, без помилок читання\n"
     "/tithe — десятина чи інше відрахування, якщо увімкнене\n"
     "/import дата — завантажити старіші платежі з monobank\n"
     "/remind 20:30 — щодня нагадувати про нерозподілене; /remind off — вимкнути"
@@ -836,6 +837,40 @@ def build_dispatcher(ctx: BotContext) -> Dispatcher:
             return
         ctx.on_receipt()
 
+    @owner.message(_has_xml)
+    async def on_receipt_file(message: Message, bot: Bot) -> None:
+        """The XML of a receipt from the tax service's site: nothing to recognize."""
+        file = message.document
+        assert file is not None
+        found = None
+        if (file.file_size or 0) <= receipt_xml.MAX_XML:
+            data = io.BytesIO()
+            await bot.download(file, destination=data)
+            found = receipt_xml.parse(data.getvalue())
+        if found is None:
+            await message.reply("⚠️ Це не схоже на XML чека про покупку із сайту ДПС.")
+            return
+        target = None
+        if message.reply_to_message is not None:
+            replied = message.reply_to_message.message_id
+            target = logic.message_target(ctx.conn, message.chat.id, replied)
+        try:
+            receipt_id = receipts.add_xml(
+                ctx.conn, found, txn_id=None if target is None else target.txn_id
+            )
+        except receipts.MismatchError:
+            await message.reply("⚠️ Цей чек на іншу суму, ніж операція.")
+            return
+        except LedgerError:
+            await message.reply("⚠️ До цієї операції чек не додати: це не витрата.")
+            return
+        receipt = receipts.load(ctx.conn, receipt_id)
+        assert receipt is not None
+        await message.reply(
+            logic.render_receipt(ctx.conn, receipt),
+            reply_markup=None if receipt.status == "saved" else _receipt_keyboard(ctx, receipt),
+        )
+
     @owner.callback_query(F.data.startswith("r:"))
     async def on_receipt_saved(query: CallbackQuery, bot: Bot) -> None:
         """The receipt as it was read belongs to this payment."""
@@ -895,6 +930,14 @@ def build_dispatcher(ctx: BotContext) -> Dispatcher:
     dp.include_router(owner)
     dp.include_router(strangers)
     return dp
+
+
+def _has_xml(message: Message) -> bool:
+    file = message.document
+    if file is None:
+        return False
+    name = (file.file_name or "").lower()
+    return name.endswith(".xml") or file.mime_type in ("text/xml", "application/xml")
 
 
 def _receipt_keyboard(

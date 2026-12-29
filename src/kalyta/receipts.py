@@ -158,6 +158,39 @@ def add_qr(conn: sqlite3.Connection, text: str, *, txn_id: int | None = None) ->
         return int(row[0])
 
 
+def add_xml(conn: sqlite3.Connection, found: Receipt, *, txn_id: int | None = None) -> int:
+    """The tax service's file: exact items, in place of those read from a photo of it."""
+    with transaction(conn):
+        if txn_id is not None:
+            missing = -_expense(conn, txn_id)["amount"] - (found.total or 0)
+            if missing:
+                raise MismatchError(missing)
+        row = conn.execute(
+            "SELECT id FROM receipt WHERE txn_id = :txn"
+            " OR (total = :total AND exact_time = 1 AND abs(printed_at - :at) <= 60"
+            "     AND (:txn IS NULL OR txn_id IS NULL))"
+            " ORDER BY txn_id IS NULL, id DESC",
+            {"txn": txn_id, "total": found.total, "at": found.printed_at},
+        ).fetchone()
+        if row is None:
+            row = conn.execute(
+                "INSERT INTO receipt (status) VALUES ('read') RETURNING id"
+            ).fetchone()
+        receipt_id = int(row[0])
+        before = load(conn, receipt_id)
+        assert before is not None
+        if before.status == "saved" and before.items == found.items:
+            return receipt_id  # the same file once more
+        conn.execute(
+            "UPDATE receipt SET status = 'read', photo = NULL, error = NULL, total = ?,"
+            " printed_at = ?, exact_time = 1, shop = coalesce(?, shop),"
+            " txn_id = coalesce(txn_id, ?) WHERE id = ?",
+            (found.total, found.printed_at, found.shop, txn_id, receipt_id),
+        )
+        _put_items(conn, receipt_id, found.items)
+        return receipt_id
+
+
 def matches(conn: sqlite3.Connection, receipt: StoredReceipt) -> list[int]:
     """Payments of exactly this sum near the printed moment, the nearest first.
 
