@@ -232,6 +232,10 @@ textarea { resize: vertical; min-height: 64px; }
   font: inherit;
 }
 
+.ask { display: flex; gap: 8px; margin-bottom: 10px; }
+.ask input { flex: 1; font-size: 16px; }
+.ask .primary { width: 48px; margin: 0; padding: 0; flex: none; }
+
 .monthnav { display: flex; align-items: center; justify-content: space-between; }
 .monthnav button { border: 0; background: none; color: var(--link); font-size: 24px; padding: 4px 14px; }
 .monthnav strong { font-size: 18px; }

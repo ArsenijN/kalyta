@@ -1115,7 +1115,7 @@ def parse_month(text: str, *, now: int) -> tuple[int, int]:
 
 # The owner's own money (not settlements, not others' funds), no own transfers,
 # no cancelled holds.
-_MINE = (
+MINE = (
     " FROM allocation al JOIN txn t ON t.id = al.txn_id JOIN fund f ON f.id = al.fund_id"
     " LEFT JOIN category c ON c.id = al.category_id"
     " WHERE f.owner_id = ? AND f.is_settlement = 0 AND t.cancelled_at IS NULL"
@@ -1155,7 +1155,7 @@ def month_totals(conn: sqlite3.Connection, year: int, month: int) -> MonthTotals
     for key, sign in (("expense", "<"), ("income", ">")):
         rows = conn.execute(
             "SELECT c.id, coalesce(c.name, 'Без категорії') AS name, sum(al.amount) AS total"
-            + _MINE
+            + MINE
             + f" AND al.amount {sign} 0 GROUP BY c.id ORDER BY abs(sum(al.amount)) DESC",
             (me, start, end),
         ).fetchall()
@@ -1186,7 +1186,7 @@ def month_category(
     """The parts behind one line of ``month_totals``, latest first."""
     rows = conn.execute(
         "SELECT t.id AS txn_id, al.id AS part, t.time, t.description, al.note, al.amount"
-        + _MINE
+        + MINE
         + f" AND al.amount {'>' if income else '<'} 0 AND al.category_id IS ?"
         " ORDER BY t.time DESC, al.id DESC",
         (self_person(conn), *month_bounds(year, month), category_id),

@@ -519,6 +519,24 @@ def receipt(page: Page, name: str, rest: int) -> None:
     page.screenshot(path=OUT / f"{name}-33-receipt-found.png")
 
 
+def question(page: Page, name: str) -> None:
+    page.locator("#tabs button", has_text="Огляд").click()
+    asked = page.locator("#view:not(.busy)").get_by_label("Спитай Калиту")
+    asked.wait_for()
+    page.wait_for_timeout(300)  # the screen has slid in
+    page.screenshot(path=OUT / f"{name}-34-overview-ask.png")
+    asked.fill("найбільші витрати за весь час")
+    asked.press("Enter")
+    page.wait_for_selector("#view:not(.busy) .hero .desc:has-text('Найбільші витрати')")
+    page.wait_for_timeout(300)
+    page.screenshot(path=OUT / f"{name}-35-answer.png", full_page=True)
+    page.locator("#view:not(.busy) button.row").first.click()
+    page.locator("#view:not(.busy) h2", has_text="Чек").wait_for()
+    page.locator("#view:not(.busy) .back").click()
+    page.locator("#view:not(.busy) .chip", has_text="Хто мені винен?").click()
+    page.wait_for_selector("#view:not(.busy) .hero .desc:has-text('Хто кому винен')")
+
+
 def cash_wallet(page: Page, name: str, withdraw: Callable[[], None]) -> None:
     """Open the wallet, spend cash, count it, take a withdrawal in and back."""
     page.locator("#view:not(.busy) .back").click()  # the next one to allocate is open
@@ -660,6 +678,7 @@ def check(name: str) -> int:
                     ask_model(page, name)
                     cash_wallet(page, name, lambda: servers.call(lambda: add_withdrawal(conn)))
                     receipt(page, name, rest)
+                    question(page, name)
                 except Exception as exc:
                     page.screenshot(path=OUT / f"{name}-failed.png", full_page=True)
                     problems.append(f"{name}: {type(exc).__name__}: {exc}")

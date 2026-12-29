@@ -481,6 +481,7 @@ async def cmd_serve(settings: Settings, _: argparse.Namespace) -> int:
         app_url=settings.app_url(),
         start_import=start_import,
         on_receipt=receipt_wake.set,
+        llm=llm,
     )
     bot = make_bot(settings.tg_bot_token) if settings.tg_bot_token else None
     app = make_app(conn, secret, on_change=ctx.wake.set)

@@ -45,7 +45,7 @@ from aiogram.types import (
     WebAppInfo,
 )
 
-from kalyta import deduction, history, ocr, receipts, settlements, wallet
+from kalyta import assistant, deduction, history, ocr, receipts, settlements, wallet
 from kalyta.bot import logic
 from kalyta.bot.parse import ParseError, parse_allocation
 from kalyta.ledger import (
@@ -53,6 +53,7 @@ from kalyta.ledger import (
     LedgerError,
     get_or_create_person,
 )
+from kalyta.local_model import LocalModel
 from kalyta.money import format_money
 
 log = logging.getLogger(__name__)
@@ -83,6 +84,8 @@ HELP = (
     "/todo — що ще не розподілено (по одній, у тому самому повідомленні)\n"
     "/funds — баланси фондів\n"
     "/month [місяць] — мої витрати й доходи за категоріями\n"
+    "/ask запитання — «скільки я витратив на каву в листопаді?»; можна й без команди,"
+    " якщо в кінці «?»\n"
     "/find текст — пошук за описом, коментарем, приміткою\n"
     "/debts [ім'я] — хто кому винен; з іменем — історія розрахунку\n"
     "/owe Ім'я сума [за що] — я винен без руху грошей (річ у розстрочку, старий борг)\n"
@@ -129,6 +132,7 @@ COMMANDS = (
     ("todo", "Що ще не розподілено"),
     ("funds", "Баланси фондів"),
     ("month", "Витрати й доходи за місяць"),
+    ("ask", "Спитати: скільки я витратив на каву?"),
     ("find", "Пошук операцій"),
     ("debts", "Хто кому винен"),
     ("guide", "Шпаргалка: як позначати різні випадки"),
@@ -239,6 +243,7 @@ class BotContext:
     # Called after queueing a history import; None when there is no monobank token.
     start_import: Callable[[], None] | None = None
     on_receipt: Callable[[], None] = field(default=lambda: None)  # a photo is queued
+    llm: LocalModel | None = None  # helps to make out unusual questions
 
 
 @dataclass(frozen=True, slots=True)
@@ -852,8 +857,24 @@ def build_dispatcher(ctx: BotContext) -> Dispatcher:
                 await query.message.edit_text(logic.render_receipt(ctx.conn, saved))
             await _after_allocation(bot, ctx, query.message.chat.id, int(txn_id), None)
 
+    async def answer_question(message: Message, asked: str) -> None:
+        found = await assistant.ask(ctx.conn, ctx.llm, asked, now=int(time.time()))
+        await message.answer(assistant.render(asked, found))
+
+    @owner.message(Command("ask"))
+    async def on_ask(message: Message, command: CommandObject) -> None:
+        asked = " ".join((command.args or "").split())
+        if not asked or len(asked) > assistant.MAX_QUESTION:
+            await message.answer("Наприклад: <code>/ask скільки я витратив на каву?</code>")
+            return
+        await answer_question(message, asked)
+
     @owner.message(F.text)
     async def on_text(message: Message) -> None:
+        asked = " ".join((message.text or "").split())
+        if asked.endswith("?") and len(asked) <= assistant.MAX_QUESTION:
+            await answer_question(message, asked)
+            return
         await message.answer(
             "Щоб розподілити операцію, відповідайте (reply) на її повідомлення. /help"
         )

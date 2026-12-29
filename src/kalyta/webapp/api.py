@@ -24,7 +24,7 @@ from typing import Any
 
 from aiohttp import web
 
-from kalyta import deduction, history, ocr, receipt_text, receipts, wallet
+from kalyta import assistant, deduction, history, ocr, receipt_text, receipts, wallet
 from kalyta.bot import logic
 from kalyta.bot.parse import MissingPartError, ParseError, parse_allocation
 from kalyta.categories import (
@@ -110,6 +110,7 @@ def add_routes(app: web.Application, webapp: WebApp) -> None:
     r.add_post("/api/txns/{id:\\d+}/cash", _api(_cash))
     r.add_get("/api/wallet", _api(_wallet))
     r.add_post("/api/wallet", _api(_change_wallet))
+    r.add_post("/api/ask", _api(_ask))
     r.add_get("/api/receipts", _api(_receipts))
     r.add_post("/api/receipts/photo", _api(_receipt_photo))
     r.add_post("/api/receipts/qr", _api(_receipt_qr))
@@ -573,6 +574,16 @@ async def _suggest(request: web.Request, conn: sqlite3.Connection) -> dict[str, 
     except ModelError as exc:
         log.warning("no suggestion: %s", exc)
         raise ApiError(502, "Модель не відповіла: перевірте, чи ввімкнено LM Studio") from None
+    return asdict(found)
+
+
+async def _ask(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:
+    """Body {"question": "скільки я витратив на каву?"}."""
+    asked = " ".join((_short(await _json(request), "question") or "").split())
+    if not asked or len(asked) > assistant.MAX_QUESTION:
+        raise ApiError(400, "Напишіть коротке запитання")
+    webapp = request.app[WEBAPP_KEY]
+    found = await assistant.ask(conn, webapp.llm, asked, now=int(webapp.clock()))
     return asdict(found)
 
 
