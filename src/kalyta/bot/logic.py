@@ -45,6 +45,7 @@ from kalyta.ledger import (
     set_note,
 )
 from kalyta.money import format_money, parse_amount
+from kalyta.receipts import StoredReceipt, matches
 from kalyta.settlements import (
     TRANSFER_MCC,
     Settlement,
@@ -110,6 +111,7 @@ class TxnView:
     draft_note: str | None = None  # the owner's note, written before allocating
     counterparty: str | None = None  # when the description does not name them
     balance: int | None = None  # on the account right after it, as the bank reported
+    bought: tuple[str, ...] = ()  # items of its receipt, once the owner saved it
 
 
 class UnknownNameError(ParseError):
@@ -309,7 +311,17 @@ def load_txn(conn: sqlite3.Connection, txn_id: int) -> TxnView | None:
         if status.state is AllocationState.UNALLOCATED
         else None,
         hint=_hint(row) if status.state is AllocationState.UNALLOCATED and hints_on(conn) else None,
+        bought=bought(conn, txn_id),
     )
+
+
+def bought(conn: sqlite3.Connection, txn_id: int) -> tuple[str, ...]:
+    rows = conn.execute(
+        "SELECT i.name FROM receipt_item i JOIN receipt r ON r.id = i.receipt_id"
+        " WHERE r.txn_id = ? AND r.status = 'saved' ORDER BY i.id",
+        (txn_id,),
+    )
+    return tuple(r[0] for r in rows)
 
 
 def _counterparty(name: str | None, description: str) -> str | None:
@@ -445,6 +457,47 @@ def settlement_line(s: Settlement) -> str:
     return f"👤 {name}: розрахувалися ✓"
 
 
+def moment(time: int) -> str:
+    return datetime.fromtimestamp(time, LOCAL_TZ).strftime("%d.%m, %H:%M")
+
+
+def render_receipt(conn: sqlite3.Connection, receipt: StoredReceipt) -> str:
+    """HTML text about a receipt read from a photo sent to the bot."""
+    if receipt.status == "failed":
+        return f"⚠️ {receipt.error} Якщо надсилали стисненим — надішліть файлом."
+    head = ["🧾"]
+    if receipt.shop:
+        head.append(f"<b>{html.escape(receipt.shop)}</b>")
+    if receipt.printed_at:
+        head.append(moment(receipt.printed_at))
+    lines = [" ".join(head)]
+    lines += [f"• {html.escape(i.name or '?')} — {format_money(i.amount)}" for i in receipt.items]
+    if receipt.total is not None:
+        lines.append(f"Разом: <b>{format_money(receipt.total)}</b>")
+    if receipt.status == "saved":
+        return "\n".join([*lines, "✓ Додано до платежу"])
+    if receipt.missing:
+        lines.append(
+            f"⚠️ Позиції не сходяться з підсумком на {format_money(abs(receipt.missing))}:"
+            " щось прочитано неправильно, виправте в застосунку."
+        )
+    elif not receipt.ready:
+        lines.append("⚠️ Не все прочиталося, доповніть у застосунку.")
+    elif receipt.txn_id is None:
+        found = len(matches(conn, receipt))
+        lines.append(
+            "Платежу на цю суму не знайшов."
+            if not found
+            else "Цей платіж?"
+            if found == 1
+            else "Який із платежів?"
+        )
+    return "\n".join(lines)
+
+
+MAX_BOUGHT = 5  # items of a receipt named in a message
+
+
 def render(view: TxnView) -> str:
     """HTML text of a transaction message."""
     icon = "💰" if view.amount > 0 else "💸"
@@ -463,6 +516,10 @@ def render(view: TxnView) -> str:
         lines.append(f"💬 {html.escape(view.comment)}")
     if view.draft_note:
         lines.append(f"📝 {html.escape(view.draft_note)}")
+    if view.bought:
+        more = len(view.bought) - MAX_BOUGHT
+        listed = ", ".join(view.bought[:MAX_BOUGHT]) + (f" і ще {more}" if more > 0 else "")
+        lines.append(f"🧾 {html.escape(listed)}")
     if view.status is AllocationState.CANCELLED:
         lines.append("❌ Банк скасував цю операцію — вона не враховується")
     elif view.suggested_category:
@@ -1160,7 +1217,9 @@ def find_report(conn: sqlite3.Connection, query: str, *, limit: int = 15) -> str
     rows = conn.execute(
         "SELECT t.id, t.time, t.amount, t.description, coalesce(t.comment, '') AS comment,"
         " coalesce((SELECT group_concat(coalesce(al.note, ''), ' ') FROM allocation al"
-        "           WHERE al.txn_id = t.id), '') || ' ' || coalesce(t.draft_note, '') AS notes"
+        "           WHERE al.txn_id = t.id), '') || ' ' || coalesce(t.draft_note, '')"
+        " || ' ' || coalesce((SELECT group_concat(i.name, ' ') FROM receipt_item i"
+        "   JOIN receipt r ON r.id = i.receipt_id WHERE r.txn_id = t.id), '') AS notes"
         " FROM txn t ORDER BY t.time DESC, t.id DESC"
     ).fetchall()
     hits = [

@@ -11,6 +11,7 @@ import asyncio
 import contextlib
 import hashlib
 import html
+import io
 import itertools
 import logging
 import sqlite3
@@ -44,7 +45,7 @@ from aiogram.types import (
     WebAppInfo,
 )
 
-from kalyta import deduction, history, settlements, wallet
+from kalyta import deduction, history, ocr, receipts, settlements, wallet
 from kalyta.bot import logic
 from kalyta.bot.parse import ParseError, parse_allocation
 from kalyta.ledger import (
@@ -88,6 +89,8 @@ HELP = (
     "/owed Ім'я сума [за що] — мені винні без руху грошей\n"
     "/cash 120 кава — готівка з гаманця (якщо ви його ведете); без суми — скільки там має бути\n"
     "/categories — список категорій\n"
+    "🧾 Фото чека (краще файлом, без стиснення) — прочитаю покупки й знайду платіж;"
+    " відповіддю на операцію — додам саме до неї\n"
     "/tithe — десятина чи інше відрахування, якщо увімкнене\n"
     "/import дата — завантажити старіші платежі з monobank\n"
     "/remind 20:30 — щодня нагадувати про нерозподілене; /remind off — вимкнути"
@@ -235,6 +238,7 @@ class BotContext:
     app_url: str | None = None  # the Mini App, when the service has a public URL
     # Called after queueing a history import; None when there is no monobank token.
     start_import: Callable[[], None] | None = None
+    on_receipt: Callable[[], None] = field(default=lambda: None)  # a photo is queued
 
 
 @dataclass(frozen=True, slots=True)
@@ -796,6 +800,58 @@ def build_dispatcher(ctx: BotContext) -> Dispatcher:
 
         await run()
 
+    @owner.message(F.photo | F.document.mime_type.startswith("image/"))
+    async def on_receipt_photo(message: Message, bot: Bot) -> None:
+        if not await asyncio.to_thread(ocr.available):
+            await message.answer(
+                "Читати чеки нічим: на сервері потрібен <code>apt install tesseract-ocr-ukr</code>"
+            )
+            return
+        picture = message.photo[-1] if message.photo else message.document
+        assert picture is not None
+        if (picture.file_size or 0) > receipts.MAX_PHOTO:
+            await message.answer("Завелике фото, спробуйте менше.")
+            return
+        target = None
+        if message.reply_to_message is not None:
+            replied = message.reply_to_message.message_id
+            target = logic.message_target(ctx.conn, message.chat.id, replied)
+        photo = io.BytesIO()
+        await bot.download(picture, destination=photo)
+        sent = await message.reply("🧾 Читаю чек…")
+        try:
+            receipts.add_photo(
+                ctx.conn,
+                photo.getvalue(),
+                txn_id=None if target is None else target.txn_id,
+                message_id=sent.message_id,
+            )
+        except LedgerError:
+            await sent.edit_text("⚠️ До цієї операції чек не додати: це не витрата.")
+            return
+        ctx.on_receipt()
+
+    @owner.callback_query(F.data.startswith("r:"))
+    async def on_receipt_saved(query: CallbackQuery, bot: Bot) -> None:
+        """The receipt as it was read belongs to this payment."""
+        _, receipt_id, txn_id = (query.data or "").split(":")
+        receipt = receipts.load(ctx.conn, int(receipt_id))
+        if receipt is None or not receipt.ready:
+            await query.answer("Це вже неактуально", show_alert=True)
+            return
+        try:
+            receipts.save(ctx.conn, receipt.id, receipt.items, txn_id=int(txn_id))
+        except LedgerError:
+            await query.answer("Не вдалося: перевірте чек у застосунку", show_alert=True)
+            return
+        await query.answer("✓ Чек додано")
+        if isinstance(query.message, Message):
+            saved = receipts.load(ctx.conn, receipt.id)
+            assert saved is not None
+            with contextlib.suppress(TelegramBadRequest):
+                await query.message.edit_text(logic.render_receipt(ctx.conn, saved))
+            await _after_allocation(bot, ctx, query.message.chat.id, int(txn_id), None)
+
     @owner.message(F.text)
     async def on_text(message: Message) -> None:
         await message.answer(
@@ -818,6 +874,41 @@ def build_dispatcher(ctx: BotContext) -> Dispatcher:
     dp.include_router(owner)
     dp.include_router(strangers)
     return dp
+
+
+def _receipt_keyboard(
+    ctx: BotContext, receipt: receipts.StoredReceipt
+) -> InlineKeyboardMarkup | None:
+    rows = []
+    if receipt.ready:
+        fixed = receipt.txn_id is not None
+        ids = [receipt.txn_id] if fixed else receipts.matches(ctx.conn, receipt)[:5]
+        for txn_id in ids:
+            view = logic.load_txn(ctx.conn, txn_id)
+            if view is not None:
+                label = f"✓ {logic.moment(view.time)} {view.description}"[:60]
+                data = f"r:{receipt.id}:{txn_id}"
+                rows.append([InlineKeyboardButton(text=label, callback_data=data)])
+    if ctx.app_url is not None:
+        page = WebAppInfo(url=f"{ctx.app_url}?receipt={receipt.id}")
+        rows.append([InlineKeyboardButton(text="✏️ Перевірити чи виправити", web_app=page)])
+    return InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
+
+
+async def receipt_read(bot: Bot, ctx: BotContext, receipt_id: int) -> None:
+    """A photo sent to the bot is read: its message says what came out of it."""
+    receipt = receipts.load(ctx.conn, receipt_id)
+    if receipt is None or receipt.message_id is None or ctx.owner_id is None:
+        return
+    try:
+        await bot.edit_message_text(
+            text=logic.render_receipt(ctx.conn, receipt),
+            chat_id=ctx.owner_id,
+            message_id=receipt.message_id,
+            reply_markup=_receipt_keyboard(ctx, receipt),
+        )
+    except TelegramAPIError as exc:
+        log.warning("could not tell about a receipt: %s", exc)
 
 
 async def notification_loop(bot: Bot, ctx: BotContext) -> None:

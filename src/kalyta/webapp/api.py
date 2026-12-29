@@ -11,6 +11,7 @@ messages for that transaction up to date (``WebApp.on_allocated``).
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import sqlite3
@@ -23,7 +24,7 @@ from typing import Any
 
 from aiohttp import web
 
-from kalyta import deduction, history, wallet
+from kalyta import deduction, history, ocr, receipt_text, receipts, wallet
 from kalyta.bot import logic
 from kalyta.bot.parse import MissingPartError, ParseError, parse_allocation
 from kalyta.categories import (
@@ -48,6 +49,7 @@ from kalyta.ledger import (
 from kalyta.llm import LocalModel, ModelError, ModelRefusedError
 from kalyta.money import parse_amount
 from kalyta.mono.client import MAX_STATEMENT_WINDOW
+from kalyta.receipt_text import Item
 from kalyta.settlements import errand, settlements, suggested_settlement
 from kalyta.suggestions import ask, cached
 from kalyta.transfers import automatic_top_ups
@@ -79,6 +81,7 @@ class WebApp:
     # Called after queueing a history import; None when there is no monobank token.
     start_import: Callable[[], None] | None = None
     llm: LocalModel | None = None  # suggestions, if the owner runs a model
+    on_receipt: Callable[[], None] = field(default=lambda: None)  # a photo is queued
     clock: Callable[[], float] = time.time
 
 
@@ -107,6 +110,11 @@ def add_routes(app: web.Application, webapp: WebApp) -> None:
     r.add_post("/api/txns/{id:\\d+}/cash", _api(_cash))
     r.add_get("/api/wallet", _api(_wallet))
     r.add_post("/api/wallet", _api(_change_wallet))
+    r.add_get("/api/receipts", _api(_receipts))
+    r.add_post("/api/receipts/photo", _api(_receipt_photo))
+    r.add_post("/api/receipts/qr", _api(_receipt_qr))
+    r.add_get("/api/receipts/{id:\\d+}", _api(_receipt))
+    r.add_post("/api/receipts/{id:\\d+}", _api(_save_receipt))
     r.add_get("/api/categories", _api(_categories))
     r.add_post("/api/categories/{id:\\d+}", _api(_change_category))
     r.add_post("/api/stale", _api(_hide_stale))
@@ -275,6 +283,8 @@ _TEXTS = (
     " || ' ' || coalesce((SELECT p.description FROM txn_link l JOIN txn p ON p.id ="
     "                     CASE WHEN l.out_txn_id = t.id THEN l.in_txn_id ELSE l.out_txn_id END"
     "                     WHERE l.out_txn_id = t.id OR l.in_txn_id = t.id), '')"
+    " || ' ' || coalesce((SELECT group_concat(i.name, ' ') FROM receipt_item i"
+    "                     JOIN receipt r ON r.id = i.receipt_id WHERE r.txn_id = t.id), '')"
 )
 _OPEN = f" AND s.status NOT IN ('balanced', 'cancelled') AND a.currency_code = {FUND_CURRENCY}"
 
@@ -388,6 +398,9 @@ async def _txn(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any]
         "assistant": llm is not None,
         "suggestion": None if ready is None else asdict(ready),
         "errand": None if sent is None else asdict(sent),
+        "receipt": None
+        if (receipt := receipts.of_payment(conn, view.id)) is None
+        else _receipt_json(receipt),
     }
 
 
@@ -561,6 +574,122 @@ async def _suggest(request: web.Request, conn: sqlite3.Connection) -> dict[str, 
         log.warning("no suggestion: %s", exc)
         raise ApiError(502, "Модель не відповіла: перевірте, чи ввімкнено LM Studio") from None
     return asdict(found)
+
+
+def _receipt_json(receipt: receipts.StoredReceipt) -> dict[str, Any]:
+    keys = ("id", "txn_id", "status", "total", "printed_at", "exact_time", "shop", "qr", "error")
+    return {
+        **{key: getattr(receipt, key) for key in keys},
+        "items": [asdict(i) for i in receipt.items],
+    }
+
+
+async def _receipts(_: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:
+    """Receipts still to be read or checked."""
+    return {"items": [_receipt_json(r) for r in receipts.unsaved(conn)]}
+
+
+async def _receipt(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:
+    """What was read, and the payments it may belong to unless that is known."""
+    receipt = receipts.load(conn, int(request.match_info["id"]))
+    if receipt is None:
+        raise ApiError(404, "Цього чека вже немає")
+    fixed = receipt.txn_id is not None
+    ids = [receipt.txn_id] if receipt.txn_id is not None else receipts.matches(conn, receipt)
+    views = [logic.load_txn(conn, txn_id) for txn_id in ids[:10]]
+    cash = wallet.wallet(conn)
+    at = receipt.printed_at
+    return {
+        "receipt": _receipt_json(receipt),
+        "payments": [_txn_json(v) for v in views if v is not None],
+        # Not on a card: it can be written down as paid out of the wallet.
+        "cash": not fixed and cash is not None and (at is None or at >= cash.since),
+    }
+
+
+async def _receipt_photo(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:
+    """The body is the photo; ?txn= of this payment, or ?receipt= another photo of it."""
+    if not await asyncio.to_thread(ocr.available):
+        raise ApiError(503, "На сервері немає tesseract: apt install tesseract-ocr-ukr")
+    txn_id, receipt_id = _query_id(request, "txn"), _query_id(request, "receipt")
+    photo = bytearray()
+    async for chunk in request.content.iter_chunked(64 * 1024):
+        photo += chunk
+        if len(photo) > receipts.MAX_PHOTO:
+            raise ApiError(413, "Завелике фото")
+    if not photo:
+        raise ApiError(400, "Фото порожнє")
+    try:
+        added = receipts.add_photo(conn, bytes(photo), txn_id=txn_id, receipt_id=receipt_id)
+    except LedgerError:
+        raise ApiError(400, "До цієї операції чек не додати") from None
+    request.app[WEBAPP_KEY].on_receipt()
+    return {"receipt": added}
+
+
+async def _receipt_qr(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:
+    """Body {"text": what the code says, "txn": 5 (optional)}."""
+    body = await _json(request)
+    txn_id = body.get("txn")
+    if txn_id is not None and type(txn_id) is not int:
+        raise ApiError(400, "txn — число")
+    text = _short(body, "text") or ""
+    if receipt_text.parse_qr(text) is None:
+        raise ApiError(400, "Це не QR-код фіскального чека")
+    try:
+        return {"receipt": receipts.add_qr(conn, text, txn_id=txn_id)}
+    except LedgerError:
+        raise ApiError(400, "Чек на іншу суму, ніж цей платіж") from None
+
+
+async def _save_receipt(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:
+    """{"items": [{"name", "amount": "24,00", "quantity"}], "txn": 5} as the owner
+    checked them; "txn": null for cash; "anyway": true when they do not add up.
+    Or {"delete": true}."""
+    receipt_id = int(request.match_info["id"])
+    body = await _json(request)
+    if body.get("delete") is True:
+        receipts.delete(conn, receipt_id)
+        return {"txn": None}
+    listed, txn_id = body.get("items"), body.get("txn")
+    if not isinstance(listed, list) or not all(isinstance(i, dict) for i in listed):
+        raise ApiError(400, "Потрібні позиції чека")
+    if txn_id is not None and type(txn_id) is not int:
+        raise ApiError(400, "txn — число")
+    items = [
+        Item(_short(i, "name") or "", _signed_amount(i), _short(i, "quantity")) for i in listed
+    ]
+    if not items or not all(i.name for i in items):
+        raise ApiError(400, "Кожній позиції потрібна назва")
+    try:
+        paid = receipts.save(
+            conn, receipt_id, items, txn_id=txn_id, anyway=body.get("anyway") is True
+        )
+    except receipts.MismatchError as exc:
+        raise ApiError(400, "Сума позицій не збігається з платежем", missing=exc.missing) from None
+    except wallet.BeforeWalletError:
+        raise ApiError(400, "Тоді гаманця ще не було") from None
+    except LedgerError:
+        raise ApiError(400, "Не вдалося зберегти: чек чи платіж уже змінився") from None
+    request.app[WEBAPP_KEY].on_allocated(paid)
+    return {"txn": paid}
+
+
+def _signed_amount(item: dict[str, Any]) -> int:
+    """A discount is written with a minus."""
+    text = _short(item, "amount") or ""
+    unsigned = text.lstrip("-−")
+    amount = _amount({"amount": unsigned}, "amount")
+    return amount if unsigned == text else -amount
+
+
+def _query_id(request: web.Request, key: str) -> int | None:
+    text = request.query.get(key)
+    if text is None:
+        return None
+    if not re.fullmatch(r"\d{1,12}", text):
+        raise ApiError(400, f"{key} — число")
+    return int(text)
 
 
 async def _add_name(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:
@@ -946,4 +1075,5 @@ def _txn_json(view: logic.TxnView) -> dict[str, Any]:
         "allocations": [asdict(a) for a in view.allocations],
         "settlements": [asdict(s) for s in view.settlements],
         "suggested_category": view.suggested_category,
+        "bought": view.bought,
     }

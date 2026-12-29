@@ -197,6 +197,12 @@ def _neighbours(conn: sqlite3.Connection, txn_id: int, time: int) -> list[dict[s
     return result
 
 
+_BOUGHT = (
+    "SELECT i.name FROM receipt_item i JOIN receipt r ON r.id = i.receipt_id"
+    " WHERE r.txn_id = ? AND r.status = 'saved' ORDER BY i.id LIMIT 10"
+)
+
+
 def question(conn: sqlite3.Connection, txn_id: int) -> Question:
     row = conn.execute(
         "SELECT time, description, comment, draft_note, counter_name, amount FROM txn WHERE id = ?",
@@ -213,6 +219,8 @@ def question(conn: sqlite3.Connection, txn_id: int) -> Question:
         "контрагент": _cut(row["counter_name"]),
         "сума": abs(row["amount"]) / 100,
     }
+    if bought := [_cut(i["name"]) for i in conn.execute(_BOUGHT, (txn_id,))]:
+        operation["куплено за чеком"] = bought
     return Question(
         income=income,
         operation=operation,

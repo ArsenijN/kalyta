@@ -13,6 +13,7 @@ to dev/out/; browser errors and failed requests are reported and fail the run.
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import os
 import socket
@@ -29,6 +30,7 @@ from urllib.parse import quote, urlencode
 import httpx
 from aiohttp import web
 from fake_mono import TOKEN, FakeMono
+from PIL import Image
 from playwright.sync_api import Page, sync_playwright
 
 from kalyta.llm import LocalModel
@@ -453,10 +455,68 @@ def ask_model(page: Page, name: str) -> None:
     page.locator("#tabs button", has_text="Розподіл").click()
     page.locator("#view:not(.busy) .list .row", has_text="Продуктовий").first.click()
     page.get_by_role("button", name="Підказати").click()
-    page.get_by_text("🤖 «Особисті» · #Дім").wait_for()
+    page.get_by_text("🤖 «Особисті» · #").wait_for()  # a category the rules know stands
     page.screenshot(path=OUT / f"{name}-24-model.png")
     page.get_by_role("button", name="Так і записати").click()
     page.wait_for_selector("#toast:not([hidden]):has-text('озподілено')")
+
+
+def stand_in_reader(conn: sqlite3.Connection) -> int:
+    """Every photo "says" what this payment was for, with one price misread."""
+    from datetime import datetime
+
+    from kalyta import ocr
+    from kalyta.receipt_text import LOCAL_TZ
+
+    paid = conn.execute(
+        "SELECT id, time, -amount AS paid FROM txn WHERE amount < -10000 AND id NOT IN"
+        " (SELECT out_txn_id FROM txn_link) ORDER BY time LIMIT 1"
+    ).fetchone()
+    rest = paid["paid"] - 2550
+    text = (
+        'ТОВ "ВИГАДАНА КРАМНИЦЯ"\nАРТ № 1001 Батарейки сольові\nсині 4ШТ   25,50 A\n'
+        f"Ліхтар кишеньковий     {(rest + 1000) / 100:.2f} A\n"
+        f"СУМА   {paid['paid'] / 100:.2f} ГРН\n"
+        f"{datetime.fromtimestamp(paid['time'], LOCAL_TZ):%d.%m.%Y %H-%M-%S}\n"
+    )
+    ocr.available = lambda: True
+    ocr.qr_codes = lambda _: []
+    ocr.texts = lambda _: iter([text])
+    return rest
+
+
+def receipt(page: Page, name: str, rest: int) -> None:
+    """Photograph a receipt, correct a price, save it to the payment it was found for."""
+    photo = io.BytesIO()
+    Image.effect_noise((3000, 4000), 60).save(photo, "JPEG", quality=95)  # must be shrunk
+    page.locator("#tabs button", has_text="Огляд").click()
+    page.locator("#view:not(.busy) button.row", has_text="Чеки").click()
+    page.wait_for_selector("#view:not(.busy) .hero .desc:has-text('Чеки')")
+    page.screenshot(path=OUT / f"{name}-30-receipts.png", full_page=True)
+    page.locator("input[type=file]").set_input_files(
+        {"name": "r.jpg", "mimeType": "image/jpeg", "buffer": photo.getvalue()}
+    )
+    page.get_by_text("зайві 10,00").wait_for(timeout=15000)
+    page.screenshot(path=OUT / f"{name}-31-receipt.png", full_page=True)
+    page.get_by_role("button", name="Зберегти").click()
+    page.get_by_role("button", name="Не сходиться. Зберегти так?").wait_for()
+    page.get_by_label("Ціна").nth(1).fill(f"{rest // 100},{rest % 100:02d}")
+    page.get_by_role("button", name="Зберегти", exact=True).click()
+    page.wait_for_selector("#toast:not([hidden]):has-text('Чек збережено')")
+    page.locator("#view:not(.busy) .list .row", has_text="Ліхтар кишеньковий").wait_for()
+    page.screenshot(path=OUT / f"{name}-32-receipt-saved.png", full_page=True)
+    page.get_by_role("button", name="Змінити чек").click()
+    page.get_by_role("button", name="➖ Знижка").click()
+    page.get_by_label("Ціна").nth(2).fill("5")
+    page.get_by_text("бракує 5,00").wait_for()
+    page.locator("#view:not(.busy) .back").click()
+    page.locator("#view:not(.busy) .back").click()
+    page.locator("#view:not(.busy) .back").click()
+    page.locator("#tabs button", has_text="Операції").click()
+    page.locator("#view:not(.busy) input[type=search]").fill("ліхтар")
+    page.locator("#view:not(.busy) input[type=search]").press("Enter")
+    page.locator("#view:not(.busy) .list .row", has_text="🧾").wait_for()
+    page.screenshot(path=OUT / f"{name}-33-receipt-found.png")
 
 
 def cash_wallet(page: Page, name: str, withdraw: Callable[[], None]) -> None:
@@ -531,6 +591,10 @@ def main() -> int:
     return max([run.wait() for run in runs])
 
 
+async def ignore(_: int) -> None:
+    """Nobody to tell that a receipt was read: the app asks by itself."""
+
+
 def check(name: str) -> int:
     servers = Servers()
     mono_port, app_port = free_port(), free_port()
@@ -539,11 +603,19 @@ def check(name: str) -> int:
     decide_some(db)
 
     from kalyta import db as kdb
+    from kalyta.receipts import receipt_loop
     from kalyta.webapp.api import WebApp, add_routes
 
     conn = servers.call(lambda: kdb.connect(db))
     app = web.Application()
-    add_routes(app, WebApp(conn, BOT_TOKEN, OWNER, start_import=lambda: None, llm=stand_in_model()))
+    wake = asyncio.Event()
+    model = stand_in_model()
+    add_routes(
+        app,
+        WebApp(conn, BOT_TOKEN, OWNER, start_import=lambda: None, llm=model, on_receipt=wake.set),
+    )
+    rest = servers.call(lambda: stand_in_reader(conn))
+    reading = asyncio.run_coroutine_threadsafe(receipt_loop(conn, wake, ignore), servers.loop)
     servers.start(app, app_port)
 
     problems: list[str] = []
@@ -587,12 +659,14 @@ def check(name: str) -> int:
                     edit_category(page, name)
                     ask_model(page, name)
                     cash_wallet(page, name, lambda: servers.call(lambda: add_withdrawal(conn)))
+                    receipt(page, name, rest)
                 except Exception as exc:
                     page.screenshot(path=OUT / f"{name}-failed.png", full_page=True)
                     problems.append(f"{name}: {type(exc).__name__}: {exc}")
                 context.close()
             browser.close()
     finally:
+        reading.cancel()
         servers.call(conn.close)
         servers.stop()
 

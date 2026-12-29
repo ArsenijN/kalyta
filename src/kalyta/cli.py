@@ -460,8 +460,10 @@ async def cmd_serve(settings: Settings, _: argparse.Namespace) -> int:
         import_finished,
         make_bot,
         notification_loop,
+        receipt_read,
         run_polling,
     )
+    from kalyta.receipts import receipt_loop
     from kalyta.suggestions import suggestion_loop
     from kalyta.webapp.api import WebApp
     from kalyta.webapp.api import add_routes as add_webapp_routes
@@ -470,8 +472,13 @@ async def cmd_serve(settings: Settings, _: argparse.Namespace) -> int:
     conn = _open_db(settings)
     import_wake = asyncio.Event()
     start_import = import_wake.set if settings.mono_token else None
+    receipt_wake = asyncio.Event()
     ctx = BotContext(
-        conn, settings.tg_owner_id, app_url=settings.app_url(), start_import=start_import
+        conn,
+        settings.tg_owner_id,
+        app_url=settings.app_url(),
+        start_import=start_import,
+        on_receipt=receipt_wake.set,
     )
     bot = make_bot(settings.tg_bot_token) if settings.tg_bot_token else None
     app = make_app(conn, secret, on_change=ctx.wake.set)
@@ -484,6 +491,7 @@ async def cmd_serve(settings: Settings, _: argparse.Namespace) -> int:
             on_allocated=app_listener(bot, ctx) if bot is not None else lambda _: None,
             start_import=start_import,
             llm=settings.local_model(),
+            on_receipt=receipt_wake.set,
         ),
     )
     runner = web.AppRunner(app, access_log=None)
@@ -516,6 +524,12 @@ async def cmd_serve(settings: Settings, _: argparse.Namespace) -> int:
                     history.import_loop(conn, settings.mono_client, import_wake, finished)
                 )
             )
+
+        async def receipt_ready(receipt_id: int) -> None:
+            if bot is not None:
+                await receipt_read(bot, ctx, receipt_id)
+
+        tasks.append(asyncio.create_task(receipt_loop(conn, receipt_wake, receipt_ready)))
 
         if (llm := settings.local_model()) is not None:
             tasks.append(asyncio.create_task(suggestion_loop(conn, llm)))

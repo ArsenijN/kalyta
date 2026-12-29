@@ -1,0 +1,470 @@
+"""Receipts: the text to items, finding the payment, the queue, the API and the bot.
+
+The texts are made up, with the kinds of mistakes Tesseract makes on photos.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import json
+import shutil
+import sqlite3
+from datetime import datetime
+from typing import Any
+
+import pytest
+from aiogram.types import Update
+from aiohttp.test_utils import TestClient
+from PIL import Image, ImageDraw, ImageFont
+
+from kalyta import ocr, receipts, wallet
+from kalyta.bot import logic
+from kalyta.bot.app import BotContext, build_dispatcher, receipt_read
+from kalyta.ledger import LedgerError
+from kalyta.llm import question
+from kalyta.receipt_text import LOCAL_TZ, Item, Receipt, parse_qr, read
+from tests.bot_helpers import OWNER, T0, FakeBot, op, run_updates, update
+from tests.test_webapp import AUTH, get, post, run
+
+NOW = T0 + 3600
+PRINTED = datetime.fromtimestamp(T0, LOCAL_TZ)
+STAMP = PRINTED.strftime("%d.%m.%Y %H-%M-%S")
+QR = (
+    "https://cabinet.tax.gov.ua/cashregs/check?id=1234567&date="
+    f"{PRINTED:%Y%m%d}&time= {PRINTED:%H:%M:%S}&fn=4000000001&sm=150.50&mac=abc"
+)
+
+TEXT = f"""
+    ТОВ "ВИГАДАНИЙ МАГАЗИН"
+  м. Містечко, вул. Перша, 1
+         ПН 000000000000
+АРТ № 1001 Ліхтар кишеньковий
+синій 1ШТ                           50,00 A
+Штрихкод 4820000000001
+АРТ № 1700 Батарейки сольові        100,503
+----------------------------
+ІДЕНТ. ЕКВАЙРА                 ZZ01
+ТЕРМІНАЛ                       ZZ0001
+СУМА                        150,50 грн
+До сплати                   150,50
+     {STAMP}
+"""
+
+
+def test_items_total_and_moment_are_read() -> None:
+    found = read([TEXT], now=NOW)
+    assert found.shop == "ВИГАДАНИЙ МАГАЗИН"
+    assert found.total == 15050 and found.adds_up
+    assert found.printed_at == T0 - PRINTED.second and found.exact_time
+    assert [(i.name, i.amount) for i in found.items] == [
+        ("Ліхтар кишеньковий синій 1ШТ", 5000),
+        ("Батарейки сольові", 10050),
+    ]
+
+
+def test_weighed_goods_and_the_price_of_one_piece() -> None:
+    text = """Крамниця вигадана
+1.250 х 64.00
+Яблука зелені.
+80.00
+2 шт x 12.00
+Булочка здобна             24.00 A
+Безготівкова            104.00 ГРН
+"""
+    items = read([text], now=NOW).items
+    assert [(i.name, i.amount, i.quantity) for i in items] == [
+        ("Яблука зелені", 8000, "1.250 × 64.00"),
+        ("Булочка здобна", 2400, "2 × 12.00"),
+    ]
+
+
+def test_a_repeated_price_and_a_discount() -> None:
+    text = """Крамниця вигадана
+Шоколад чорний 90 г
+30,00
+30,00 A
+Знижка 5,00
+СУМА 25,00
+"""
+    found = read([text], now=NOW)
+    assert found.adds_up
+    assert [i.amount for i in found.items] == [3000, -500]
+
+
+def test_reads_again_until_the_prices_add_up() -> None:
+    asked = []
+
+    def ways() -> Any:
+        for text in (TEXT.replace("50,00 A", "60,00 A"), TEXT, "never needed"):
+            asked.append(text)
+            yield text
+
+    assert read(ways(), now=NOW).adds_up
+    assert len(asked) == 2
+
+
+def test_does_not_pretend_that_wrong_prices_add_up() -> None:
+    found = read([TEXT.replace("50,00 A", "60,00 A")], now=NOW)
+    assert found.missing == -1000 and not found.adds_up
+    # No total in sight: the prices are not evidence for themselves.
+    assert not read(["Крамниця\nМолоко 2,5%\n44,00 A\n"], now=NOW).adds_up
+
+
+def test_a_sum_that_fits_by_chance_is_not_trusted() -> None:
+    by_chance = """Крамниця вигадана
+Ліхтар синій       21,00 A
+21,00
+21,00
+Лампа біла         95,00 A
+СУМА  158,00
+"""
+    good = """Крамниця вигадана
+Ліхтар синій       21,00 A
+Батарейки сольові  42,00 A
+4,90
+Лампа біла
+9500
+СУМА  158,00
+"""
+    found = read([by_chance, good], now=NOW)
+    assert [i.amount for i in found.items] == [2100, 4200, 9500] and found.clean
+    assert not read([by_chance], now=NOW).clean
+
+
+def test_a_misread_year_is_this_one() -> None:
+    wrong = PRINTED.strftime("%d.%m.2926 %H-%M")
+    assert read([TEXT.replace(STAMP, wrong)], now=NOW).printed_at == T0 - PRINTED.second
+
+
+@pytest.mark.parametrize("text", ["", "\n\n", "@@ ## 12 ,,"])
+def test_nothing_to_read(text: str) -> None:
+    assert read([text], now=NOW).items == ()
+
+
+def test_qr_code() -> None:
+    assert parse_qr(QR) == Receipt(15050, T0 - PRINTED.second, True)
+    for wrong in (
+        "hello",
+        QR.replace("https", "http"),
+        QR.replace("cabinet.tax.gov.ua", "cabinet.tax.gov.ua.example.com"),
+        QR.replace("150.50", "x"),
+        QR.replace(f"{PRINTED:%Y%m%d}", "20269999"),
+    ):
+        assert parse_qr(wrong) is None
+
+
+# --- the payment ---------------------------------------------------------------
+
+
+@pytest.fixture
+def reader(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Photos "say" these texts; Tesseract is not needed."""
+    said = [TEXT]
+    monkeypatch.setattr(ocr, "available", lambda: True)
+    monkeypatch.setattr(ocr, "open_photo", lambda photo: photo)
+    monkeypatch.setattr(ocr, "qr_codes", lambda _: [])
+    monkeypatch.setattr(ocr, "texts", lambda _: iter(said))
+    return said
+
+
+def read_all(conn: sqlite3.Connection) -> None:
+    # The tests live in another year than the clock; years are guessed from the latter.
+    conn.execute("UPDATE receipt SET created_at = ?", (NOW,))
+
+    async def go() -> None:
+        while await receipts.read_next(conn) is not None:
+            pass
+
+    asyncio.run(go())
+
+
+def stored(conn: sqlite3.Connection, receipt_id: int) -> receipts.StoredReceipt:
+    found = receipts.load(conn, receipt_id)
+    assert found is not None
+    return found
+
+
+def test_finds_the_payment_by_sum_and_time(
+    conn: sqlite3.Connection, w: dict[str, int], reader: list[str]
+) -> None:
+    near = op(conn, w["card"], "near", T0 + 60, -15050)
+    op(conn, w["card"], "later", T0 + 7200, -15050)
+    op(conn, w["card"], "other", T0 + 30, -15000)
+    op(conn, w["eur"], "euro", T0 + 30, -15050)
+    receipt = receipts.add_photo(conn, b"photo")
+    read_all(conn)
+    found = stored(conn, receipt)
+    assert found.status == "read" and found.missing == 0
+    assert receipts.matches(conn, found) == [near]
+    assert conn.execute("SELECT photo FROM receipt").fetchone()[0] is None
+
+    assert receipts.save(conn, receipt, found.items, txn_id=near) == near
+    assert receipts.unsaved(conn) == []
+    # It is taken now.
+    again = receipts.add_photo(conn, b"the same one")
+    read_all(conn)
+    assert near not in receipts.matches(conn, stored(conn, again))
+
+
+def test_without_a_time_payments_of_the_day_are_offered(
+    conn: sqlite3.Connection, w: dict[str, int], reader: list[str]
+) -> None:
+    reader[0] = TEXT.replace(STAMP, PRINTED.strftime("%d.%m.%Y"))
+    ids = {op(conn, w["card"], f"p{n}", T0 + n * 3600, -15050) for n in (0, 2)}
+    op(conn, w["card"], "old", T0 - 3 * 86400, -15050)
+    receipt = receipts.add_photo(conn, b"photo")
+    read_all(conn)
+    assert set(receipts.matches(conn, stored(conn, receipt))) == ids
+
+
+def test_items_must_add_up_unless_the_owner_insists(
+    conn: sqlite3.Connection, w: dict[str, int]
+) -> None:
+    paid = op(conn, w["card"], "p", T0, -15050)
+    receipt = receipts.add_photo(conn, b"photo", txn_id=paid)
+    with pytest.raises(receipts.MismatchError) as exc:
+        receipts.save(conn, receipt, [Item("Ліхтар", 5000)])
+    assert exc.value.missing == 10050
+    receipts.save(conn, receipt, [Item("Ліхтар", 5000)], anyway=True)
+    assert logic.bought(conn, paid) == ("Ліхтар",)
+
+
+def test_income_has_no_receipt(conn: sqlite3.Connection, w: dict[str, int]) -> None:
+    with pytest.raises(LedgerError):
+        receipts.add_photo(conn, b"photo", txn_id=op(conn, w["card"], "in", T0, 15050))
+
+
+def test_paid_in_cash(conn: sqlite3.Connection, w: dict[str, int], reader: list[str]) -> None:
+    wallet.open_wallet(conn, 100000, now=T0 - 86400)
+    receipt = receipts.add_photo(conn, b"photo")
+    read_all(conn)
+    paid = receipts.save(conn, receipt, stored(conn, receipt).items)
+    view = logic.load_txn(conn, paid)
+    assert view is not None
+    assert (view.amount, view.description) == (-15050, "ВИГАДАНИЙ МАГАЗИН")
+    assert view.time == T0 - PRINTED.second
+    found = wallet.wallet(conn)
+    assert found is not None and found.balance == 100000 - 15050
+
+
+def test_cash_from_before_the_wallet_leaves_nothing(
+    conn: sqlite3.Connection, w: dict[str, int], reader: list[str]
+) -> None:
+    wallet.open_wallet(conn, 100000, now=T0 + 600)
+    receipt = receipts.add_photo(conn, b"photo")
+    read_all(conn)
+    with pytest.raises(wallet.BeforeWalletError):
+        receipts.save(conn, receipt, stored(conn, receipt).items)
+    assert stored(conn, receipt).status == "read"
+
+
+def test_a_scanned_code_and_then_a_photo(
+    conn: sqlite3.Connection, w: dict[str, int], reader: list[str]
+) -> None:
+    paid = op(conn, w["card"], "p", T0, -15050)
+    receipt = receipts.add_qr(conn, QR)
+    assert receipts.add_qr(conn, QR) == receipt
+    assert receipts.matches(conn, stored(conn, receipt)) == [paid]
+    reader[0] = TEXT.replace("150,50", "159,59").replace(STAMP, "")
+    assert receipts.add_photo(conn, b"photo", receipt_id=receipt) == receipt
+    read_all(conn)
+    found = stored(conn, receipt)
+    # The code is exact, whatever the photo says.
+    assert (found.total, found.exact_time, found.missing) == (15050, True, 0)
+    assert found.printed_at == T0 - PRINTED.second
+
+
+def test_a_code_of_another_payment_is_refused(conn: sqlite3.Connection, w: dict[str, int]) -> None:
+    with pytest.raises(LedgerError):
+        receipts.add_qr(conn, QR, txn_id=op(conn, w["card"], "p", T0, -100))
+
+
+def test_a_photo_that_cannot_be_read(
+    conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    receipt = receipts.add_photo(conn, b"not a photo at all")
+    read_all(conn)
+    assert stored(conn, receipt).status == "failed"
+    monkeypatch.setattr(ocr, "open_photo", lambda _: 1 / 0)  # an unforeseen one too
+    receipts.add_photo(conn, b"x", receipt_id=receipt)
+    read_all(conn)
+    assert stored(conn, receipt).status == "failed"
+
+
+def test_deleted_while_being_read(
+    conn: sqlite3.Connection, reader: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    receipt = receipts.add_photo(conn, b"photo")
+    real = asyncio.to_thread
+
+    async def meanwhile(*args: Any, **kwargs: Any) -> Any:
+        receipts.delete(conn, receipt)
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", meanwhile)
+    read_all(conn)
+    assert conn.execute("SELECT count(*) FROM receipt_item").fetchone()[0] == 0
+
+
+def test_items_are_searched_shown_and_told_to_the_model(
+    conn: sqlite3.Connection, w: dict[str, int]
+) -> None:
+    paid = op(conn, w["card"], "p", T0, -15050, description="Магазин")
+    before = question(conn, paid).digest("m")
+    receipt = receipts.add_photo(conn, b"photo", txn_id=paid)
+    receipts.save(conn, receipt, [Item("Ліхтар <синій>", 15050)])
+    assert "Магазин" in logic.find_report(conn, "ліхтар")
+    view = logic.load_txn(conn, paid)
+    assert view is not None
+    assert "🧾 Ліхтар &lt;синій&gt;" in logic.render(view)
+    assert question(conn, paid).digest("m") != before
+
+
+# --- the API -------------------------------------------------------------------
+
+
+def test_photo_from_the_app(conn: sqlite3.Connection, w: dict[str, int], reader: list[str]) -> None:
+    paid = op(conn, w["card"], "p", T0, -15050)
+    changed: list[int] = []
+
+    async def scenario(client: TestClient) -> None:
+        big = b"x" * 200_000  # more than the webhook's bodies may be
+        sent = await client.post("/api/receipts/photo", data=big, headers=AUTH)
+        assert sent.status == 200, await sent.text()
+        receipt = (await sent.json())["receipt"]
+        assert (await get(client, f"/api/receipts/{receipt}"))["receipt"]["status"] == "queued"
+        conn.execute("UPDATE receipt SET created_at = ?", (NOW,))
+        while await receipts.read_next(conn) is not None:
+            pass
+        data = await get(client, f"/api/receipts/{receipt}")
+        assert [p["id"] for p in data["payments"]] == [paid] and data["cash"] is False
+        assert len((await get(client, "/api/receipts"))["items"]) == 1
+
+        items = [{"name": "Ліхтар", "amount": "160,50"}, {"name": "Знижка", "amount": "-20"}]
+        path = f"/api/receipts/{receipt}"
+        refused = await post(client, path, {"items": items, "txn": paid}, 400)
+        assert refused["missing"] == 1000
+        items[1]["amount"] = "−10"
+        await post(client, path, {"items": items, "txn": paid})
+        found = await get(client, f"/api/txns/{paid}")
+        assert found["receipt"]["status"] == "saved"
+        assert [i["amount"] for i in found["receipt"]["items"]] == [16050, -1000]
+        assert found["txn"]["bought"] == ["Ліхтар", "Знижка"]
+        assert (await get(client, "/api/txns?q=ліхтар"))["total"] == 1
+        await post(client, path, {"delete": True})
+        assert (await get(client, f"/api/txns/{paid}"))["receipt"] is None
+
+    run(conn, scenario, changed=changed)
+    assert changed == [paid]
+
+
+def test_app_refuses_what_makes_no_sense(
+    conn: sqlite3.Connection, w: dict[str, int], reader: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    income = op(conn, w["card"], "in", T0, 100)
+    other = op(conn, w["card"], "p", T0, -100)
+
+    async def scenario(client: TestClient) -> None:
+        async def photo(query: str = "", data: bytes = b"x", **kw: Any) -> int:
+            path = "/api/receipts/photo" + query
+            return (await client.post(path, data=data, headers=AUTH, **kw)).status
+
+        assert (await client.post("/api/receipts/photo", data=b"x")).status == 401
+        assert await photo(data=b"") == 400
+        assert await photo(f"?txn={income}") == 400
+        assert await photo("?txn=x") == 400
+        assert await photo("?receipt=99") == 400
+        monkeypatch.setattr(receipts, "MAX_PHOTO", 10)
+        assert await photo(data=b"x" * 11) == 413
+        monkeypatch.setattr(ocr, "available", lambda: False)
+        assert await photo() == 503
+        await post(client, "/api/receipts/qr", {"text": "hello"}, 400)
+        await post(client, "/api/receipts/qr", {"text": QR, "txn": other}, 400)
+        receipt = (await post(client, "/api/receipts/qr", {"text": QR}))["receipt"]
+        path = f"/api/receipts/{receipt}"
+        for body in (
+            {},
+            {"items": []},
+            {"items": [{"name": "", "amount": "1"}]},
+            {"items": [{"name": "a", "amount": "?"}]},
+            {"items": [{"name": "a", "amount": "150,50"}]},  # cash, but there is no wallet
+            {"items": [{"name": "a", "amount": "1"}], "txn": 999},
+        ):
+            await post(client, path, body, 400)
+        await get(client, "/api/receipts/99", 404)
+
+    run(conn, scenario)
+
+
+# --- the bot ---------------------------------------------------------------------
+
+
+class PhotoBot(FakeBot):
+    async def download(self, *_: Any, destination: Any = None, **__: Any) -> Any:
+        destination.write(b"photo")
+        return destination
+
+
+def photo_update(reply_to: int | None = None) -> Update:
+    message = update(1, text="x", reply_to=reply_to).model_dump(mode="json", exclude_none=True)
+    del message["message"]["text"]
+    size = {"file_id": "f", "file_unique_id": "u", "width": 900, "height": 1200}
+    message["message"]["photo"] = [size]
+    return Update.model_validate(message)
+
+
+def test_photo_sent_to_the_bot(
+    conn: sqlite3.Connection, w: dict[str, int], reader: list[str]
+) -> None:
+    paid = op(conn, w["card"], "p", T0, -15050, description="Магазин")
+    bot = PhotoBot()
+    queued: list[int] = []
+    ctx = BotContext(
+        conn, OWNER, app_url="https://k.example/app/", on_receipt=lambda: queued.append(1)
+    )
+
+    async def go() -> None:
+        await build_dispatcher(ctx).feed_update(bot, photo_update())
+        conn.execute("UPDATE receipt SET created_at = ?", (NOW,))
+        receipt = await receipts.read_next(conn)
+        assert receipt is not None
+        await receipt_read(bot, ctx, receipt)
+
+    asyncio.run(go())
+    assert queued == [1]
+    said = bot.calls[-1][1]
+    assert "Батарейки сольові — 100,50 ₴" in said and "Цей платіж?" in said
+    receipt = receipts.unsaved(conn)[0]
+    answered = run_updates(conn, OWNER, update(2, data=f"r:{receipt.id}:{paid}"))
+    assert any("Додано до платежу" in text for _, text in answered.calls)
+    assert logic.bought(conn, paid) == ("Ліхтар кишеньковий синій 1ШТ", "Батарейки сольові")
+    # The same button once more changes nothing.
+    run_updates(conn, OWNER, update(3, data=f"r:{receipt.id}:{paid}"))
+    assert stored(conn, receipt.id).status == "saved"
+
+
+def test_photo_in_reply_to_a_payment_and_from_a_stranger(
+    conn: sqlite3.Connection, w: dict[str, int], reader: list[str]
+) -> None:
+    paid = op(conn, w["card"], "p", T0, -15050)
+    logic.remember_message(conn, OWNER, 77, paid)
+    asyncio.run(build_dispatcher(BotContext(conn, 5)).feed_update(PhotoBot(), photo_update()))
+    assert receipts.unsaved(conn) == []
+    dispatcher = build_dispatcher(BotContext(conn, OWNER))
+    asyncio.run(dispatcher.feed_update(PhotoBot(), photo_update(reply_to=77)))
+    assert [r.txn_id for r in receipts.unsaved(conn)] == [paid]
+
+
+# --- the real thing ----------------------------------------------------------------
+
+
+@pytest.mark.skipif(shutil.which("tesseract") is None, reason="tesseract is not installed")
+def test_a_drawn_receipt_is_read() -> None:
+    paper = Image.new("RGB", (900, 1100), "white")
+    font = ImageFont.load_default(34)
+    ImageDraw.Draw(paper).multiline_text((60, 60), TEXT, fill="black", font=font, spacing=18)
+    photo = io.BytesIO()
+    paper.save(photo, "JPEG")
+    found, _ = receipts.read_photo(photo.getvalue(), now=NOW, total=15050)
+    assert json.dumps([i.amount for i in found.items]) == "[5000, 10050]"

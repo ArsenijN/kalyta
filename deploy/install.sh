@@ -80,6 +80,8 @@ for _ in $(seq 1 30); do
     if "$VENV/bin/python" -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:$port/healthz', timeout=2)" 2>/dev/null; then
         echo "   up on 127.0.0.1:$port"
         [ -n "${MONO_TOKEN:-}" ] || echo "NEXT: put MONO_TOKEN into $ENV_FILE, then: sudo kalyta-admin accounts"
+        command -v tesseract >/dev/null && tesseract --list-langs 2>&1 | grep -qx ukr \
+            || echo "OPTIONAL: to read receipts from photos: sudo apt install tesseract-ocr tesseract-ocr-ukr"
         [ -n "${KALYTA_PUBLIC_URL:-}" ] || echo "NEXT: route a hostname to 127.0.0.1:$port, set KALYTA_PUBLIC_URL, then: sudo kalyta-admin webhook set"
         exit 0
     fi

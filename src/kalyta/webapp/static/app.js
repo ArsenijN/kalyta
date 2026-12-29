@@ -33,6 +33,8 @@ function tg(type, data) {
 
 function onTelegramEvent(type, data) {
   if (type === 'back_button_pressed') back();
+  if (type === 'qr_text_received' && scanned && data && data.data) scanned(data.data);
+  if (type === 'scan_qr_popup_closed') scanned = null;
   if (type === 'theme_changed' && data && data.theme_params) {
     applyTheme(remember('kalyta.theme', JSON.stringify(data.theme_params)));
   }
@@ -50,6 +52,8 @@ window.addEventListener('message', (event) => {
     onTelegramEvent(message.eventType, message.eventData);
   } catch (_) { /* not ours */ }
 });
+
+let scanned = null; // what to do with the next QR code the client reads
 
 function applyTheme(raw) {
   let theme;
@@ -144,11 +148,12 @@ class ApiError extends Error {
 
 async function api(path, body) {
   const headers = { Authorization: 'tma ' + initData };
-  if (body) headers['Content-Type'] = 'application/json';
+  const file = body instanceof Blob;
+  if (body) headers['Content-Type'] = file ? body.type : 'application/json';
   const response = await fetch('/api/' + path, {
     method: body ? 'POST' : 'GET',
     headers,
-    body: body ? JSON.stringify(body) : undefined,
+    body: file ? body : body ? JSON.stringify(body) : undefined,
     cache: 'no-store',
   });
   let data = {};
@@ -314,10 +319,11 @@ function txnList(items, focus) {
 function marks(t) {
   const parts = t.allocations.length;
   const noted = t.note || t.allocations.some((a) => a.note);
-  if (parts < 2 && !noted) return null;
+  if (parts < 2 && !noted && !t.bought.length) return null;
   return h('div', { class: 'marks' },
     parts > 1 ? h('span', { title: `Частин: ${parts}`, 'aria-label': `Частин: ${parts}` }, `✂️ ${parts}`) : null,
-    noted ? h('span', { title: 'Є коментар', 'aria-label': 'Є коментар' }, '📝') : null);
+    noted ? h('span', { title: 'Є коментар', 'aria-label': 'Є коментар' }, '📝') : null,
+    t.bought.length ? h('span', { title: 'Є чек', 'aria-label': 'Є чек' }, '🧾') : null);
 }
 
 function byDay(items, list = txnList) {
@@ -346,10 +352,15 @@ function summary(t) {
   }
   if (t.status === 'unbalanced') return 'сума змінилась';
   if (t.status !== 'balanced') {
-    return [t.note && `📝 ${t.note}`, t.comment && `💬 ${t.comment}`].filter(Boolean).join(' · ');
+    return [t.note && `📝 ${t.note}`, t.comment && `💬 ${t.comment}`, bought(t)].filter(Boolean).join(' · ');
   }
-  return t.allocations
-    .map((a) => (a.settlement ? '👤 ' : '') + a.label + (a.note ? ` (${a.note})` : '')).join(', ');
+  return [t.allocations
+    .map((a) => (a.settlement ? '👤 ' : '') + a.label + (a.note ? ` (${a.note})` : '')).join(', '), bought(t)]
+    .filter(Boolean).join(' · ');
+}
+
+function bought(t) {
+  return t.bought.length ? `🧾 ${t.bought.join(', ')}` : '';
 }
 
 // --- tabs -------------------------------------------------------------------
@@ -421,6 +432,9 @@ const TAB_VIEWS = {
       h('button', { class: 'row', onclick: () => open({ kind: 'categories' }) },
         h('span', { class: 'main' }, h('div', { class: 'title' }, 'Категорії'),
           h('div', { class: 'sub' }, 'перейменувати, об\u2019єднати, видалити'))),
+      h('button', { class: 'row', onclick: () => open({ kind: 'receipts' }) },
+        h('span', { class: 'main' }, h('div', { class: 'title' }, '🧾 Чеки'),
+          h('div', { class: 'sub' }, 'сфотографувати чек і знайти його платіж'))),
       importRow(data.import)));
     return h('div', null, parts);
   },
@@ -751,6 +765,275 @@ function cashActions(data) {
     : asksTwice('Це не готівка: скасувати переказ', () => 'Точно скасувати?', send(false, '✓ Скасовано, розподіліть платіж'));
   undo.className = 'chip';
   return h('div', { class: 'card-gap' }, undo);
+}
+
+// --- receipts -----------------------------------------------------------------
+
+const PHOTO_SIDE = 2600;
+const PHOTO_BYTES = 900 * 1024; // a proxy in front of the server often takes 1 MB at most
+
+// Smaller and grey: enough to read, quick to send from a phone.
+async function shrink(file) {
+  const url = await new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(new Error('Фото не відкривається'));
+    reader.readAsDataURL(file);
+  });
+  const image = new Image();
+  image.src = url;
+  try { await image.decode(); } catch (_) { throw new Error('Фото не відкривається'); }
+  let side = Math.min(PHOTO_SIDE, Math.max(image.naturalWidth, image.naturalHeight));
+  for (;;) {
+    const scale = side / Math.max(image.naturalWidth, image.naturalHeight);
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.round(image.naturalWidth * scale);
+    canvas.height = Math.round(image.naturalHeight * scale);
+    const context = canvas.getContext('2d');
+    context.drawImage(image, 0, 0, canvas.width, canvas.height);
+    for (const quality of [0.85, 0.7, 0.55]) {
+      const blob = await new Promise((resolve) => { canvas.toBlob(resolve, 'image/jpeg', quality); });
+      if (!blob) throw new Error('Фото не відкривається');
+      if (blob.size <= PHOTO_BYTES) return blob;
+    }
+    side = Math.round(side * 0.8);
+  }
+}
+
+// Buttons to photograph a receipt (or choose a photo) and to scan its QR code.
+// "query" says what it belongs to: a payment, a receipt already here, or nothing yet.
+function receiptButtons(query, { txn, scan = true, label = '📷 Фото чека', reopen = false } = {}) {
+  const input = h('input', { type: 'file', accept: 'image/*', hidden: true });
+  const photo = h('button', { class: 'chip', onclick: () => input.click() }, label);
+  const show_ = (id) => {
+    if (reopen) show();
+    else open({ kind: 'receipt', id });
+  };
+  input.addEventListener('change', async () => {
+    const file = input.files[0];
+    input.value = '';
+    if (!file) return;
+    photo.disabled = true;
+    photo.textContent = 'Надсилаю…';
+    try {
+      const { receipt } = await api('receipts/photo' + query, await shrink(file));
+      show_(receipt);
+    } catch (e) {
+      haptic('error');
+      toast('⚠️ ' + (e instanceof TypeError ? 'Немає зв\u2019язку з сервером' : e.message));
+    }
+    photo.disabled = false;
+    photo.textContent = label;
+  });
+  const code = scan ? h('button', {
+    class: 'chip',
+    onclick: () => {
+      scanned = async (text) => {
+        scanned = null;
+        tg('web_app_close_scan_qr_popup');
+        try {
+          const { receipt } = await api('receipts/qr', { text, txn });
+          haptic('success');
+          show_(receipt);
+        } catch (e) {
+          haptic('error');
+          toast('⚠️ ' + e.message);
+        }
+      };
+      tg('web_app_open_scan_qr_popup', { text: 'QR-код унизу фіскального чека' });
+    },
+  }, '🔳 QR-код') : null;
+  return h('div', { class: 'chips card-gap' }, input, photo, code);
+}
+
+const RECEIPT_STATUS = { queued: 'читається…', read: 'чекає перевірки', failed: 'не прочитався' };
+
+// In a payment: what was bought, or the way to add it.
+function receiptCard(data) {
+  const r = data.receipt;
+  const of = data.txn.id;
+  const items = r && r.status === 'saved' ? h('div', { class: 'list' }, r.items.map((i) => h('div', { class: 'row' },
+    h('span', { class: 'main' }, h('div', { class: 'title wrap' }, i.name), i.quantity ? h('div', { class: 'sub' }, i.quantity) : null),
+    h('span', { class: 'amount' }, money(i.amount))))) : null;
+  return h('div', null, h('h2', null, 'Чек'), items,
+    r ? h('button', { class: 'chip card-gap', onclick: () => open({ kind: 'receipt', id: r.id }) },
+      items ? 'Змінити чек ›' : `Чек ${RECEIPT_STATUS[r.status]} ›`) : receiptButtons(`?txn=${of}`, { txn: of }));
+}
+
+SCREENS.receipts = async () => {
+  const { items } = await api('receipts');
+  return h('div', null,
+    h('div', { class: 'hero' }, h('div', { class: 'desc' }, '🧾 Чеки')),
+    h('p', { class: 'muted' }, 'Калита прочитає покупки з фото й знайде платіж за сумою та часом. QR-код дає точну суму й час, але без покупок.'),
+    receiptButtons(''),
+    h('p', { class: 'muted small' }, 'Щоб прочиталося краще: розправте чек, візьміть його цілим у кадр, без тіні. Фото читає ваш сервер і одразу видаляє.'),
+    items.length ? [h('h2', null, 'Незавершені'), h('div', { class: 'list' }, items.map((r) => h('button', {
+      class: 'row', onclick: () => open({ kind: 'receipt', id: r.id }),
+    },
+    h('span', { class: 'main' }, h('div', { class: 'title' }, r.shop || 'Чек'),
+      h('div', { class: 'sub' }, [r.printed_at && when(r.printed_at), RECEIPT_STATUS[r.status]].filter(Boolean).join(' · '))),
+    r.total === null ? null : h('span', { class: 'amount' }, money(r.total)))))] : null);
+};
+
+SCREENS.receipt = async (screen) => {
+  const data = await api('receipts/' + screen.id);
+  const r = data.receipt;
+  const hero = h('div', { class: 'hero' },
+    h('div', { class: 'desc' }, '🧾 ' + (r.shop || 'Чек')),
+    r.total === null ? null : h('div', { class: 'amount' }, money(r.total)),
+    r.printed_at ? h('div', { class: 'muted small' }, when(r.printed_at)) : null);
+  const drop = asksTwice(r.status === 'saved' ? 'Прибрати чек із платежу' : 'Видалити чек', () => 'Точно видалити?', async () => {
+    await api('receipts/' + r.id, { delete: true });
+    toast('✓ Чек видалено');
+    back();
+  });
+  drop.className = 'chip';
+  if (r.status === 'queued') {
+    const root = h('div', null, hero, h('p', { class: 'center' }, '⏳ Читаю чек…'),
+      h('p', { class: 'muted small center' }, 'Може тривати хвилину-дві. Чекати не обов\u2019язково: він буде в «Огляд» → «Чеки».'), drop);
+    const poll = async () => {
+      if (!root.isConnected) return;
+      try {
+        if ((await api('receipts/' + r.id)).receipt.status !== 'queued') {
+          if (root.isConnected) show();
+          return;
+        }
+      } catch (_) { /* offline for a moment */ }
+      setTimeout(poll, 2000);
+    };
+    setTimeout(poll, 2000);
+    return root;
+  }
+  return h('div', null, hero, receiptForm(data), h('div', { class: 'card-gap' }, drop));
+};
+
+const plain = (kop) => (kop < 0 ? '-' : '') + `${Math.floor(Math.abs(kop) / 100)},${String(Math.abs(kop) % 100).padStart(2, '0')}`;
+
+function kopiyky(text) {
+  const match = /^([-−]?)(\d{1,9})(?:[.,](\d{1,2}))?$/.exec(text.replace(/\s/g, ''));
+  return match ? (match[1] ? -1 : 1) * (Number(match[2]) * 100 + Number((match[3] || '').padEnd(2, '0'))) : null;
+}
+
+function receiptForm(data) {
+  const r = data.receipt;
+  const rows = h('div', { class: 'card form' });
+  const sum = h('p', { class: 'small' });
+  const error = h('div', { class: 'error', hidden: true });
+  let paid = r.txn_id || (data.payments.length === 1 ? data.payments[0].id : null);
+  let cash = false;
+
+  const listed = () => [...rows.children].map((row) => row.item());
+  const lacking = () => (r.total === null ? 0 : r.total - listed().reduce((all, i) => all + (kopiyky(i.amount) || 0), 0));
+  function refresh() {
+    const missing = lacking();
+    const all = listed().reduce((total, i) => total + (kopiyky(i.amount) || 0), 0);
+    sum.className = 'small' + (missing ? ' danger' : '');
+    sum.textContent = r.total === null ? `Разом: ${money(all)}`
+      : !missing ? `Разом: ${money(all)} ✓`
+        : `Разом: ${money(all)} із ${money(r.total)}: ${missing > 0 ? 'бракує' : 'зайві'} ${money(Math.abs(missing))}`;
+    save.calm();
+    save.disabled = !rows.children.length || !(paid || cash);
+  }
+  function add(item, focus) {
+    const name = h('input', { value: item.name, maxlength: 100, placeholder: 'Що купили', 'aria-label': 'Назва' });
+    const amount = h('input', {
+      class: 'price', value: item.amount === null ? '' : plain(item.amount),
+      inputmode: item.discount || item.amount < 0 ? 'text' : 'decimal', // the number pad of iOS has no minus
+      maxlength: 12, placeholder: '0,00', 'aria-label': 'Ціна',
+    });
+    const row = h('div', { class: 'item' }, name, amount, h('button', {
+      class: 'remove', 'aria-label': 'Прибрати', onclick: () => { row.remove(); refresh(); },
+    }, '✕'), item.quantity ? h('div', { class: 'muted small qty' }, item.quantity) : null);
+    // A discount counts as one even if typed without the minus.
+    const minus = () => (item.discount && !/^\s*[-−]/.test(amount.value) ? '-' : '');
+    row.item = () => ({ name: name.value.trim(), amount: minus() + amount.value.trim(), quantity: item.quantity || undefined });
+    amount.addEventListener('input', refresh);
+    rows.append(row);
+    if (focus) (item.discount ? amount : name).focus();
+  }
+
+  async function send(anyway) {
+    error.hidden = true;
+    const wrong = listed().find((i) => !i.name || kopiyky(i.amount) === null);
+    if (wrong) throw new Error(wrong.name ? `Яка ціна: «${wrong.name}»?` : 'Кожній позиції потрібна назва');
+    const { txn } = await api('receipts/' + r.id, { items: listed(), txn: cash ? null : paid, anyway });
+    haptic('success');
+    toast('✓ Чек збережено');
+    // Back to the payment it was opened from, or on to the one it was found for.
+    const under = state.stack[state.stack.length - 2];
+    state.stack.pop();
+    if (under && under.kind === 'txn' && under.id === txn) show(under.scroll);
+    else open({ kind: 'txn', id: txn });
+  }
+  const save = h('button', { class: 'primary' }, 'Зберегти');
+  save.calm = () => { save.classList.remove('armed'); save.textContent = 'Зберегти'; };
+  save.addEventListener('click', async () => {
+    const missing = lacking();
+    if (missing && !save.classList.contains('armed')) {
+      save.classList.add('armed');
+      save.textContent = 'Не сходиться. Зберегти так?';
+      return;
+    }
+    save.disabled = true;
+    try {
+      await send(Boolean(missing) || undefined);
+    } catch (e) {
+      haptic('error');
+      error.textContent = '⚠️ ' + e.message;
+      error.hidden = false;
+      save.calm();
+      save.disabled = false;
+    }
+  });
+
+  const choices = [];
+  const choose = (button, id) => {
+    paid = id;
+    cash = id === null;
+    for (const b of choices) {
+      b.classList.toggle('picked', b === button);
+      b.setAttribute('aria-pressed', String(b === button));
+    }
+    refresh();
+  };
+  const choice = (id, title, sub) => {
+    const button = h('button', {
+      class: 'row' + (id !== null && id === paid ? ' picked' : ''),
+      'aria-pressed': String(id !== null && id === paid),
+      onclick: () => choose(button, id),
+    }, h('span', { class: 'main' }, h('div', { class: 'title' }, title), h('div', { class: 'sub' }, sub)));
+    choices.push(button);
+    return button;
+  };
+  const where = r.txn_id ? null : [
+    h('h2', null, data.payments.length > 1 ? 'Який це платіж' : 'Платіж'),
+    data.payments.length || data.cash ? h('div', { class: 'list' },
+      data.payments.map((t) => choice(t.id, t.description, `${when(t.time)} · ${t.account}`)),
+      data.cash ? choice(null, '💵 Платили готівкою', 'записати покупку в гаманець') : null) : null,
+    data.payments.length ? null : h('p', { class: 'muted small' }, r.total === null
+      ? 'Сума не прочиталася, тому платіж не знайти. Відкрийте його в «Операціях» і додайте чек там.'
+      : `Платежу на ${money(r.total)} біля цього часу немає. Якщо він є, відкрийте його в «Операціях» і додайте чек там.`)];
+
+  for (const item of r.items) add(item);
+  if (r.items.some((i) => !i.name)) {
+    error.textContent = '⚠️ Позиція без назви: можливо, це зайва ціна, прибрати її?';
+    error.hidden = false;
+  }
+  if (!r.items.length) add({ name: '', amount: r.total });
+  const site = r.qr ? h('button', {
+    class: 'chip', onclick: () => tg('web_app_open_link', { url: r.qr }),
+  }, 'Чек на сайті ДПС ›') : null;
+  const form = h('div', null,
+    r.error ? h('div', { class: 'card danger' }, '⚠️ ' + r.error) : null,
+    where,
+    h('h2', null, 'Покупки'), rows, sum,
+    h('div', { class: 'chips' },
+      h('button', { class: 'chip', onclick: () => { add({ name: '', amount: null }, true); refresh(); } }, '➕ Позиція'),
+      h('button', { class: 'chip', onclick: () => { add({ name: 'Знижка', amount: null, discount: true }, true); refresh(); } }, '➖ Знижка'), site),
+    save, error,
+    receiptButtons(`?receipt=${r.id}`, { scan: false, label: r.items.length ? '📷 Сфотографувати ще раз' : '📷 Додати фото', reopen: true }));
+  refresh();
+  return form;
 }
 
 // --- importing old history ---------------------------------------------------
@@ -1136,6 +1419,7 @@ function txnScreen(data, screen) {
   const cashFirst = data.cash.role === 'can_link' && data.cash.sure;
   if (cashFirst) parts.push(cash);
   if (t.status !== 'cancelled') parts.push(allocationForm(data, part, screen, noteSaved));
+  if (t.status !== 'cancelled' && t.amount < 0 && !t.partner) parts.push(receiptCard(data));
   if (data.top_ups.length) {
     parts.push(h('h2', null, 'На банки з цього платежу'), h('div', { class: 'list' }, data.top_ups.map((c) => h('button', {
       class: 'row',
@@ -1410,5 +1694,8 @@ if (!initData) {
   document.getElementById('view').replaceChildren(
     h('div', { class: 'empty' }, h('p', null, 'Відкрийте Калиту з чату з ботом: кнопка меню або /app')));
 } else {
+  // The bot's button about a receipt opens right on it.
+  const receipt = Number(new URLSearchParams(location.search).get('receipt'));
+  if (receipt) state.stack = [{ kind: 'receipt', id: receipt }];
   show();
 }

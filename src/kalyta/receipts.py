@@ -1,0 +1,320 @@
+"""Receipts of payments: queued photos, what was read, the payment each belongs to.
+
+Reading only proposes. The owner checks the items, says which payment it was
+(or that it was paid in cash) and saves. A photo is deleted as soon as it is read.
+The items describe a payment; they do not touch its allocation.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import sqlite3
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
+
+from kalyta import ocr, receipt_text
+from kalyta.db import transaction
+from kalyta.ledger import FUND_CURRENCY, LedgerError
+from kalyta.receipt_text import Item, Receipt
+from kalyta.wallet import add_entry, wallet
+
+log = logging.getLogger(__name__)
+
+MAX_PHOTO = 8 * 1024 * 1024
+MAX_ITEMS = 200
+MOMENT = 15 * 60  # the till's clock and the bank's differ by this at most
+DAY = 86400
+LATELY = 14 * DAY  # where to look when the receipt's date could not be read
+UNREADABLE = "Не вдалося прочитати. Сфотографуйте рівніше, при доброму світлі, або впишіть самі."
+
+
+@dataclass(frozen=True, slots=True)
+class StoredReceipt:
+    id: int
+    txn_id: int | None
+    status: str  # "queued", "read", "failed" or "saved"
+    total: int | None
+    printed_at: int | None
+    exact_time: bool
+    shop: str | None
+    qr: str | None
+    error: str | None
+    message_id: int | None
+    created_at: int
+    items: tuple[Item, ...]
+
+    @property
+    def ready(self) -> bool:
+        """Can be saved just as it was read."""
+        named = bool(self.items) and all(i.name for i in self.items)
+        return self.status == "read" and self.missing == 0 and named
+
+    @property
+    def missing(self) -> int | None:
+        """What the items lack to the total; None when that is not known."""
+        return None if self.total is None else self.total - sum(i.amount for i in self.items)
+
+
+class MismatchError(LedgerError):
+    """The items do not add up to the payment."""
+
+    def __init__(self, missing: int) -> None:
+        super().__init__("the items do not add up to the payment")
+        self.missing = missing
+
+
+def load(conn: sqlite3.Connection, receipt_id: int) -> StoredReceipt | None:
+    r = conn.execute(
+        "SELECT r.id, r.txn_id, r.status, coalesce(-t.amount, r.total) AS total, r.printed_at,"
+        " r.exact_time, r.shop, r.qr, r.error, r.message_id, r.created_at"
+        " FROM receipt r LEFT JOIN txn t ON t.id = r.txn_id WHERE r.id = ?",
+        (receipt_id,),
+    ).fetchone()
+    if r is None:
+        return None
+    items = tuple(
+        Item(i["name"], i["amount"], i["quantity"])
+        for i in conn.execute(
+            "SELECT name, amount, quantity FROM receipt_item WHERE receipt_id = ? ORDER BY id",
+            (receipt_id,),
+        )
+    )
+    return StoredReceipt(**{**dict(r), "exact_time": bool(r["exact_time"])}, items=items)
+
+
+def of_payment(conn: sqlite3.Connection, txn_id: int) -> StoredReceipt | None:
+    row = conn.execute("SELECT id FROM receipt WHERE txn_id = ?", (txn_id,)).fetchone()
+    return None if row is None else load(conn, row[0])
+
+
+def unsaved(conn: sqlite3.Connection) -> list[StoredReceipt]:
+    """Waiting to be read or checked, latest first."""
+    ids = conn.execute("SELECT id FROM receipt WHERE status <> 'saved' ORDER BY id DESC").fetchall()
+    return [r for (i,) in ids if (r := load(conn, i)) is not None]
+
+
+def _expense(conn: sqlite3.Connection, txn_id: int) -> sqlite3.Row:
+    row: sqlite3.Row | None = conn.execute(
+        "SELECT amount, time FROM txn WHERE id = ? AND amount < 0 AND cancelled_at IS NULL",
+        (txn_id,),
+    ).fetchone()
+    if row is None:
+        raise LedgerError(f"transaction {txn_id} is not a payment")
+    return row
+
+
+def add_photo(
+    conn: sqlite3.Connection,
+    photo: bytes,
+    *,
+    txn_id: int | None = None,
+    receipt_id: int | None = None,
+    message_id: int | None = None,
+) -> int:
+    """Queue a photo: of a payment's receipt, another one of the same receipt, or of any."""
+    with transaction(conn):
+        if txn_id is not None:
+            _expense(conn, txn_id)
+            row = conn.execute("SELECT id FROM receipt WHERE txn_id = ?", (txn_id,)).fetchone()
+            receipt_id = None if row is None else row[0]
+        if receipt_id is None:
+            added = conn.execute(
+                "INSERT INTO receipt (txn_id, status, photo, message_id)"
+                " VALUES (?, 'queued', ?, ?)",
+                (txn_id, photo, message_id),
+            )
+            assert added.lastrowid is not None
+            return added.lastrowid
+        # Items checked already are kept until there are new ones to put in their place.
+        changed = conn.execute(
+            "UPDATE receipt SET status = 'queued', photo = ?, error = NULL, message_id = ?"
+            " WHERE id = ?",
+            (photo, message_id, receipt_id),
+        )
+        if not changed.rowcount:
+            raise LedgerError(f"receipt {receipt_id} does not exist")
+        return receipt_id
+
+
+def add_qr(conn: sqlite3.Connection, text: str, *, txn_id: int | None = None) -> int:
+    """A scanned code: the exact sum and moment, but no items."""
+    found = receipt_text.parse_qr(text)
+    if found is None:
+        raise LedgerError("not a fiscal receipt's QR code")
+    with transaction(conn):
+        if txn_id is not None and -_expense(conn, txn_id)["amount"] != found.total:
+            raise LedgerError("the receipt is of another sum")
+        same = "SELECT id FROM receipt WHERE qr = ? OR txn_id = ? ORDER BY txn_id IS NULL"
+        row = conn.execute(same, (text, txn_id)).fetchone()
+        if row is None:
+            row = conn.execute(
+                "INSERT INTO receipt (txn_id, status) VALUES (?, 'read') RETURNING id", (txn_id,)
+            ).fetchone()
+        conn.execute(
+            "UPDATE receipt SET qr = ?, total = ?, printed_at = ?, exact_time = 1 WHERE id = ?",
+            (text, found.total, found.printed_at, row[0]),
+        )
+        return int(row[0])
+
+
+def matches(conn: sqlite3.Connection, receipt: StoredReceipt) -> list[int]:
+    """Payments of exactly this sum near the printed moment, the nearest first.
+
+    When one was made within minutes of it, those of other days are left out.
+    """
+    if receipt.total is None:
+        return []
+    at = receipt.printed_at
+    since, until = (at - DAY, at + DAY) if at else (receipt.created_at - LATELY, receipt.created_at)
+    near = receipt.created_at if at is None else at
+    rows = conn.execute(
+        "SELECT t.id, abs(t.time - ?) AS away FROM txn t JOIN account a ON a.id = t.account_id"
+        " WHERE t.amount = ? AND t.time BETWEEN ? AND ? AND t.cancelled_at IS NULL"
+        "   AND a.is_jar = 0 AND a.currency_code = ?"
+        "   AND NOT EXISTS (SELECT 1 FROM receipt r WHERE r.txn_id = t.id AND r.id <> ?)"
+        "   AND NOT EXISTS (SELECT 1 FROM txn_link l"
+        "     WHERE l.out_txn_id = t.id OR l.in_txn_id = t.id)"
+        " ORDER BY away, t.id",
+        (near, -receipt.total, since, until, FUND_CURRENCY, receipt.id),
+    ).fetchall()
+    if receipt.exact_time and (close := [r for r in rows if r["away"] <= MOMENT]):
+        rows = close
+    return [int(r["id"]) for r in rows]
+
+
+def save(
+    conn: sqlite3.Connection,
+    receipt_id: int,
+    items: Sequence[Item],
+    *,
+    txn_id: int | None = None,
+    anyway: bool = False,
+) -> int:
+    """The owner checked it. Without a payment it was paid in cash, out of the wallet.
+
+    Returns the payment. Items that do not add up to it are refused unless ``anyway``.
+    """
+    if not items or len(items) > MAX_ITEMS or any(not i.name.strip() for i in items):
+        raise LedgerError("a receipt needs items, each with a name")
+    with transaction(conn):
+        receipt = load(conn, receipt_id)
+        if receipt is None:
+            raise LedgerError(f"receipt {receipt_id} does not exist")
+        txn_id = txn_id or receipt.txn_id
+        come_to = sum(i.amount for i in items)
+        if txn_id is None:
+            found = wallet(conn)
+            if found is None:
+                raise LedgerError("the cash wallet is off")
+            if come_to <= 0:
+                raise LedgerError("nothing was paid")
+            if receipt.missing is not None and come_to != receipt.total and not anyway:
+                raise MismatchError((receipt.total or 0) - come_to)
+            # Printed before the wallet was opened: not its cash; add_entry refuses it.
+            at = receipt.printed_at or receipt.created_at
+            txn_id = add_entry(conn, -come_to, receipt.shop or "Готівка", time=at)
+        missing = -_expense(conn, txn_id)["amount"] - come_to
+        if missing and not anyway:
+            raise MismatchError(missing)
+        if conn.execute(
+            "SELECT 1 FROM receipt WHERE txn_id = ? AND id <> ?", (txn_id, receipt_id)
+        ).fetchone():
+            raise LedgerError("the payment has another receipt")
+        conn.execute(
+            "UPDATE receipt SET txn_id = ?, status = 'saved', photo = NULL, error = NULL"
+            " WHERE id = ?",
+            (txn_id, receipt_id),
+        )
+        _put_items(conn, receipt_id, items)
+    return txn_id
+
+
+def delete(conn: sqlite3.Connection, receipt_id: int) -> None:
+    conn.execute("DELETE FROM receipt WHERE id = ?", (receipt_id,))
+
+
+def _put_items(conn: sqlite3.Connection, receipt_id: int, items: Sequence[Item]) -> None:
+    conn.execute("DELETE FROM receipt_item WHERE receipt_id = ?", (receipt_id,))
+    conn.executemany(
+        "INSERT INTO receipt_item (receipt_id, name, amount, quantity) VALUES (?, ?, ?, ?)",
+        [(receipt_id, " ".join(i.name.split()), i.amount, i.quantity) for i in items],
+    )
+
+
+# --- reading in the background -------------------------------------------------
+
+
+def read_photo(photo: bytes, *, now: int, total: int | None) -> tuple[Receipt, str | None]:
+    """What the photo says and its QR code's text; blocking and slow."""
+    image = ocr.open_photo(photo)
+    code = next((c for c in ocr.qr_codes(image) if receipt_text.parse_qr(c)), None)
+    exact = receipt_text.parse_qr(code) if code else None
+    if exact is not None:
+        total = total or exact.total
+    found = receipt_text.read(ocr.texts(image), now=now, total=total)
+    if exact is not None:
+        found = Receipt(total, exact.printed_at, True, found.shop, found.items)
+    return found, code
+
+
+async def read_next(conn: sqlite3.Connection) -> int | None:
+    """Read one queued photo; None when there is none."""
+    row = conn.execute(
+        "SELECT id, photo, created_at FROM receipt WHERE status = 'queued' ORDER BY id LIMIT 1"
+    ).fetchone()
+    if row is None:
+        return None
+    receipt_id, photo = int(row["id"]), row["photo"]
+    before = load(conn, receipt_id)
+    assert before is not None
+    found, code, error = Receipt(), None, None
+    try:
+        # Known: the payment it was attached to, or the code scanned before.
+        found, code = await asyncio.to_thread(
+            read_photo, photo, now=row["created_at"], total=before.total
+        )
+    except ocr.OcrError as exc:
+        log.warning("receipt %d could not be read: %s", receipt_id, exc)
+        error = UNREADABLE
+    except Exception:  # whatever a strange photo does, the queue must go on
+        log.exception("receipt %d could not be read", receipt_id)
+        error = UNREADABLE
+    if error is None and not found.items and found.total is None:
+        error = UNREADABLE
+    with transaction(conn):
+        # The owner may have deleted it or sent a better photo meanwhile.
+        changed = conn.execute(
+            "UPDATE receipt SET status = ?, photo = NULL, error = ?, total = coalesce(total, ?),"
+            " printed_at = CASE WHEN qr IS NULL THEN coalesce(?, printed_at) ELSE printed_at END,"
+            " exact_time = CASE WHEN qr IS NULL THEN ? ELSE 1 END,"
+            " qr = coalesce(qr, ?), shop = coalesce(?, shop)"
+            " WHERE id = ? AND status = 'queued' AND photo = ?",
+            (
+                "failed" if error else "read",
+                error,
+                found.total,
+                found.printed_at,
+                int(found.exact_time),
+                code,
+                found.shop,
+                receipt_id,
+                photo,
+            ),
+        )
+        if changed.rowcount and found.items:
+            _put_items(conn, receipt_id, found.items)
+    return receipt_id
+
+
+async def receipt_loop(
+    conn: sqlite3.Connection,
+    wake: asyncio.Event,
+    on_read: Callable[[int], Awaitable[None]],
+) -> None:
+    """Read queued photos one after another, those left from before a restart too."""
+    while True:
+        wake.clear()
+        while (receipt_id := await read_next(conn)) is not None:
+            await on_read(receipt_id)
+        await wake.wait()
