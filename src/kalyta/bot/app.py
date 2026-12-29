@@ -16,7 +16,7 @@ import itertools
 import logging
 import sqlite3
 import time
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -993,9 +993,12 @@ def _receipt_keyboard(
     return InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
 
 
-async def receipt_read(bot: Bot, ctx: BotContext, receipt_id: int) -> None:
-    """A photo sent to the bot is read: its message says what came out of it."""
-    receipt = receipts.load(ctx.conn, receipt_id)
+async def receipt_read(bot: Bot, ctx: BotContext, ids: Sequence[int]) -> None:
+    """A photo sent to the bot is read: its message says what came out of it.
+
+    Other receipts found on the same scan get messages of their own below.
+    """
+    receipt = receipts.load(ctx.conn, ids[0])
     if receipt is None or receipt.message_id is None or ctx.owner_id is None:
         return
     try:
@@ -1007,6 +1010,20 @@ async def receipt_read(bot: Bot, ctx: BotContext, receipt_id: int) -> None:
         )
     except TelegramAPIError as exc:
         log.warning("could not tell about a receipt: %s", exc)
+    for receipt_id in ids[1:]:
+        another = receipts.load(ctx.conn, receipt_id)
+        if another is None:
+            continue
+        try:
+            sent = await bot.send_message(
+                ctx.owner_id,
+                logic.render_receipt(ctx.conn, another),
+                reply_markup=_receipt_keyboard(ctx, another),
+            )
+        except TelegramAPIError as exc:
+            log.warning("could not tell about a receipt: %s", exc)
+            continue
+        receipts.told(ctx.conn, receipt_id, sent.message_id)
 
 
 async def notification_loop(bot: Bot, ctx: BotContext) -> None:

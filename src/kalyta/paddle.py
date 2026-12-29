@@ -2,7 +2,7 @@
 
 Optional: the ``ocr`` extra and two models, 13 MB together, which the installation
 fetches (``python -m kalyta.paddle fetch``). It is run as a program of its own
-(``python -m kalyta.paddle < picture``): its memory is given back after each receipt,
+(``python -m kalyta.paddle read < picture``): its memory is given back after each receipt,
 and neither a crash nor the lack of memory takes the service down.
 """
 
@@ -12,14 +12,15 @@ import contextlib
 import hashlib
 import importlib.util
 import io
+import json
 import os
 import re
 import sys
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import astuple, dataclass
 from pathlib import Path
 
-from PIL import Image
+from PIL import Image, ImageOps
 
 MODELS = Path(sys.prefix) / "share" / "kalyta-ocr"
 _SOURCE = "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv5"
@@ -49,6 +50,19 @@ class Box:
     right_y: float
     height: float
     text: str
+    score: float = 1.0
+
+    @property
+    def top(self) -> float:
+        return min(self.left_y, self.right_y)
+
+    @property
+    def bottom(self) -> float:
+        return max(self.left_y, self.right_y) + self.height
+
+    @property
+    def tall(self) -> bool:
+        return self.height > 1.5 * (self.right - self.left)
 
 
 def available() -> bool:
@@ -116,7 +130,22 @@ def fetch() -> None:
         part.replace(path)
 
 
-def _read(picture: bytes) -> str:
+def shrink(photo: bytes, side: int) -> bytes:
+    """A huge scan as a grey picture of a useful size; takes over a gigabyte for some."""
+    Image.MAX_IMAGE_PIXELS = None  # the caller has checked
+    image = Image.open(io.BytesIO(photo))
+    turned = image.getexif().get(0x0112, 1)
+    grey = image.convert("L")
+    del image
+    grey = grey.reduce(max(1, max(grey.size) // side))
+    grey.thumbnail((side, side), Image.Resampling.LANCZOS)
+    grey.getexif()[0x0112] = turned
+    out = io.BytesIO()
+    ImageOps.exif_transpose(grey).save(out, "PPM")
+    return out.getvalue()
+
+
+def _read(picture: bytes) -> list[Box]:
     from rapidocr import RapidOCR  # heavy; only in the process that reads
 
     threads = max(1, (os.cpu_count() or 2) // 2)
@@ -135,12 +164,14 @@ def _read(picture: bytes) -> str:
     )
     said = engine(Image.open(io.BytesIO(picture)).convert("RGB"))
     if said.boxes is None:
-        return ""
+        return []
     boxes = []
     for (a, b, _, d), text, score in zip(said.boxes, said.txts, said.scores, strict=True):
         if score >= SURE:
-            boxes.append(Box(*map(float, (a[0], b[0], a[1], b[1], d[1] - a[1])), text.strip()))
-    return lines(boxes)
+            boxes.append(
+                Box(*map(float, (a[0], b[0], a[1], b[1], d[1] - a[1])), text.strip(), float(score))
+            )
+    return boxes
 
 
 def main() -> None:
@@ -152,7 +183,11 @@ def main() -> None:
     with contextlib.suppress(OSError):
         Path("/proc/self/oom_score_adj").write_text("1000")
     sys.stdout.reconfigure(encoding="utf-8")  # type: ignore[union-attr]
-    print(_read(sys.stdin.buffer.read()))
+    given = sys.stdin.buffer.read()
+    if sys.argv[1] == "shrink":
+        sys.stdout.buffer.write(shrink(given, int(sys.argv[2])))
+        return
+    print(json.dumps([astuple(box) for box in _read(given)]))
 
 
 if __name__ == "__main__":

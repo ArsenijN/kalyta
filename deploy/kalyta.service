@@ -29,9 +29,10 @@ ProtectControlGroups=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 LockPersonality=yes
 UMask=0027
-# Reading a photo takes up to half a gigabyte for some seconds, in a process of its own;
+# Reading a photo takes up to half a gigabyte for some seconds, and opening an A4 scan of
+# 1200 dpi takes 1.3, in a process of its own;
 # if there is not enough, that one is stopped and not the service.
-MemoryMax=1G
+MemoryMax=1600M
 OOMPolicy=continue
 
 [Install]

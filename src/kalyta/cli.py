@@ -531,9 +531,9 @@ async def cmd_serve(settings: Settings, _: argparse.Namespace) -> int:
                 )
             )
 
-        async def receipt_ready(receipt_id: int) -> None:
+        async def receipt_ready(ids: list[int]) -> None:
             if bot is not None:
-                await receipt_read(bot, ctx, receipt_id)
+                await receipt_read(bot, ctx, ids)
 
         tasks.append(asyncio.create_task(receipt_loop(conn, receipt_wake, receipt_ready)))
 

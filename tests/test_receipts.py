@@ -11,6 +11,7 @@ import json
 import shutil
 import sqlite3
 from datetime import datetime
+from itertools import chain
 from typing import Any
 
 import pytest
@@ -19,7 +20,7 @@ from aiogram.types import Update
 from aiohttp.test_utils import TestClient
 from PIL import Image, ImageDraw, ImageFont
 
-from kalyta import ocr, paddle, pdf, receipt_xml, receipts, wallet
+from kalyta import ocr, paddle, pdf, pile, receipt_xml, receipts, wallet
 from kalyta.bot import logic
 from kalyta.bot.app import BotContext, build_dispatcher, receipt_read
 from kalyta.ledger import LedgerError
@@ -261,6 +262,7 @@ def reader(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     said = [TEXT]
     monkeypatch.setattr(ocr, "available", lambda: True)
     monkeypatch.setattr(ocr, "open_photo", lambda photo: photo)
+    monkeypatch.setattr(ocr, "look", lambda image: (image, []))
     monkeypatch.setattr(ocr, "qr_codes", lambda _: [])
     monkeypatch.setattr(ocr, "texts", lambda _: iter(said))
     return said
@@ -672,7 +674,7 @@ def test_a_drawn_receipt_is_read(engine: str, monkeypatch: pytest.MonkeyPatch) -
     ImageDraw.Draw(paper).multiline_text((60, 60), TEXT, fill="black", font=font, spacing=18)
     photo = io.BytesIO()
     paper.save(photo, "JPEG")
-    found, _ = receipts.read_photo(photo.getvalue(), now=NOW, total=15050)
+    ((found, _),) = receipts.read_photo(photo.getvalue(), now=NOW, total=15050)
     assert json.dumps([i.amount for i in found.items]) == "[5000, 10050]"
 
 
@@ -774,13 +776,15 @@ def test_pdf_of_pictures_is_read_as_a_photo(monkeypatch: pytest.MonkeyPatch) -> 
     drawn = Image.fromarray(zxingcpp.write_barcode_to_image(code, scale=6))
     last = Image.new("L", (900, 900), "white")
     last.paste(drawn, (100, 100))
-    file = scan_pdf(Image.new("L", (900, 1200), "white"), last)
-    monkeypatch.setattr(ocr, "available", lambda: True)
+    file = scan_pdf(last)
+    monkeypatch.setattr(ocr, "look", lambda image: (image, []))
     monkeypatch.setattr(ocr, "texts", lambda _: iter([TEXT]))
-    found, read_code = receipts.read_photo(file, now=NOW, total=None)
+    ((found, read_code),) = receipts.read_photo(file, now=NOW, total=None)
     assert read_code == QR and found.adds_up and len(found.items) == 2
-    monkeypatch.setattr(ocr, "available", lambda: False)  # the code alone, then
-    found, _ = receipts.read_photo(file, now=NOW, total=None)
+    assert len(receipts.read_photo(scan_pdf(last, last), now=NOW, total=None)) == 2
+    monkeypatch.setattr(ocr, "texts", lambda _: iter(()))  # the code alone, then
+    blank = Image.new("L", (900, 1200), "white")
+    ((found, _),) = receipts.read_photo(scan_pdf(blank, last), now=NOW, total=None)
     assert found.total == 15050 and found.items == ()
 
 
@@ -861,18 +865,119 @@ def test_a_name_that_begins_in_the_middle_goes_on_above() -> None:
 
 
 def test_tesseract_when_paddle_fails(monkeypatch: pytest.MonkeyPatch) -> None:
-    def fail(_: Any) -> str:
+    def fail(*_: Any) -> bytes:
         raise ocr.OcrError("no memory")
 
-    picture = Image.new("L", (100, 100), "white")
+    photo = io.BytesIO()
+    Image.new("L", (100, 100), "white").save(photo, "PNG")
     monkeypatch.setattr(paddle, "available", lambda: True)
-    monkeypatch.setattr(ocr, "_paddle", fail)
-    monkeypatch.setattr(ocr, "_tesseract", lambda *_: "text")
+    monkeypatch.setattr(ocr, "_program", fail)
+    monkeypatch.setattr(ocr, "_tesseract", lambda *_: TEXT)
     monkeypatch.setattr(ocr, "_look", lambda: True)
-    assert next(ocr.texts(picture)) == "text"
-    monkeypatch.setattr(ocr, "_look", lambda: False)
-    with pytest.raises(ocr.OcrError):
-        next(ocr.texts(picture))
+    ((found, _),) = receipts.read_photo(photo.getvalue(), now=NOW, total=None)
+    assert found.adds_up
+
+
+# --- several receipts on a scan -----------------------------------------------------------
+
+
+def paper(left: int, top: int, total: str, *, shift: int = 40) -> list[paddle.Box]:
+    """A receipt some 500 wide: names on the left, prices on the right, a line across."""
+    rows = ["Крамниця вигадана на вулиці Першій, 10", "Штрихкод 482000", "Лампа біла", "СУМА"]
+    rows += ["Безготівкова", "ТЕРМІНАЛ", "Дякуємо"]
+    boxes = [box(left, top + i * shift, text) for i, text in enumerate(rows)]
+    return [*boxes, box(left + 380, top + 80, total), box(left + 380, top + 120, total)]
+
+
+def side(boxes: list[paddle.Box]) -> list[paddle.Box]:
+    """The same lines on a paper turned by a quarter."""
+    return [
+        paddle.Box(b.top + 900, b.bottom + 900, b.left, b.left, b.right - b.left, b.text)
+        for b in boxes
+    ]
+
+
+def has_total(boxes: Any) -> bool:
+    return "СУМА    " in paddle.lines(boxes)
+
+
+def test_receipts_on_a_scan_are_told_apart() -> None:
+    first, second = paper(50, 60, "10,00 А"), paper(620, 20, "20,00 А")
+    below = paper(80, 700, "30,00 А")
+    far = [box(640, 440, "Дякуємо за покупку")]  # under a gap, but there is no total in it
+    found = pile.parts([*below, *far, *second, *first], has_total)
+    assert [set(p.boxes) for p in found] == [{*second, *far}, set(first), set(below)]
+    turned = pile.parts([*first, *side(paper(50, 60, "40,00 А"))], has_total)
+    assert sorted(p.sideways for p in turned) == [False, True]
+    assert pile.parts([], has_total) == []
+    assert len(pile.parts(first, has_total)) == 1
+
+
+@pytest.fixture
+def scan(monkeypatch: pytest.MonkeyPatch) -> list[list[paddle.Box]]:
+    """A scan of the receipts in the list, each seen whole once it is cut out."""
+    papers = [paper(50, 60, "10,00 А"), paper(620, 60, "20,00 А")]
+    monkeypatch.setattr(ocr, "available", lambda: True)
+    monkeypatch.setattr(ocr, "open_photo", lambda _: "scan")
+    monkeypatch.setattr(ocr, "cut_out", lambda _, part: list(part.boxes))
+    monkeypatch.setattr(ocr, "qr_codes", lambda _: [])
+    monkeypatch.setattr(ocr, "texts", lambda _: iter(()))
+    monkeypatch.setattr(ocr, "look", lambda i: (i, list(chain(*papers)) if i == "scan" else i))
+    return papers
+
+
+def test_each_receipt_of_a_scan_is_on_its_own(
+    conn: sqlite3.Connection, w: dict[str, int], scan: list[list[paddle.Box]]
+) -> None:
+    bot = PhotoBot()
+    ctx = BotContext(conn, OWNER, app_url="https://k.example/app/")
+
+    async def go() -> None:
+        await build_dispatcher(ctx).feed_update(bot, photo_update())
+        ids = await receipts.read_next(conn)
+        assert ids is not None and len(ids) == 2
+        await receipt_read(bot, ctx, ids)
+
+    asyncio.run(go())
+    assert ["10,00 ₴" in said for _, said in bot.calls[-2:]] == [True, False]
+    assert "20,00 ₴" in bot.calls[-1][1]
+    found = receipts.unsaved(conn)
+    assert sorted(r.total or 0 for r in found) == [1000, 2000]
+    assert all(r.ready and r.message_id is not None for r in found)
+
+
+def test_a_scan_added_to_a_payment(
+    conn: sqlite3.Connection, w: dict[str, int], scan: list[list[paddle.Box]]
+) -> None:
+    paid = op(conn, w["card"], "p", T0, -2000)
+    mine = receipts.add_photo(conn, b"scan", txn_id=paid)
+    read_all(conn)
+    assert [i.amount for i in stored(conn, mine).items] == [2000]
+    (other,) = (r for r in receipts.unsaved(conn) if r.id != mine)
+    assert other.total == 1000 and other.txn_id is None
+    none = receipts.add_photo(conn, b"scan", txn_id=op(conn, w["card"], "q", T0, -7777))
+    read_all(conn)
+    found = stored(conn, none)
+    assert found.status == "failed" and found.error == receipts.NOT_AMONG
+    assert len(receipts.unsaved(conn)) == 5
+
+
+def test_the_slip_of_a_receipt_is_left_out() -> None:
+    bought = (Receipt(1000, T0, True, "Крамниця", (Item("Лампа", 1000),)), None)
+    slip = (Receipt(1000, T0 + 60, True, "Банк"), None)
+    other = (Receipt(4000, T0 + 60, True, "Банк"), None)
+    assert receipts._without_slips([slip, bought, other]) == [bought, other]
+
+
+def test_a_huge_scan_is_opened_smaller(monkeypatch: pytest.MonkeyPatch) -> None:
+    file = io.BytesIO()
+    Image.new("L", (900, 1200), "white").save(file, "PNG")
+    monkeypatch.setattr(ocr, "MAX_PIXELS", 1_000_000)
+    monkeypatch.setattr(ocr, "SCAN_SIDE", 400)
+    assert ocr.open_photo(file.getvalue()).size == (300, 400)
+    monkeypatch.setattr(ocr, "HUGE_PIXELS", 1_000_000)
+    with pytest.raises(ocr.TooLargeError):
+        ocr.open_photo(file.getvalue())
 
 
 @pytest.mark.parametrize("kind", ["JPEG", "PNG", "WEBP", "AVIF"])

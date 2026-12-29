@@ -12,8 +12,11 @@ import logging
 import sqlite3
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
+from itertools import chain
 
-from kalyta import ocr, pdf, receipt_text
+from PIL import Image
+
+from kalyta import ocr, paddle, pdf, pile, receipt_text
 from kalyta.db import transaction
 from kalyta.ledger import FUND_CURRENCY, LedgerError, rename_transaction
 from kalyta.receipt_text import Item, Receipt
@@ -21,12 +24,14 @@ from kalyta.wallet import add_entry, wallet
 
 log = logging.getLogger(__name__)
 
-MAX_PHOTO = 8 * 1024 * 1024
+MAX_PHOTO = 20 * 1024 * 1024  # a bot cannot download more
 MAX_ITEMS = 200
 MOMENT = 15 * 60  # the till's clock and the bank's differ by this at most
 DAY = 86400
 LATELY = 14 * DAY  # where to look when the receipt's date could not be read
 UNREADABLE = "Не вдалося прочитати. Сфотографуйте рівніше, при доброму світлі, або впишіть самі."
+TOO_LARGE = "Завелике зображення для сервера. Додайте його в застосунку або скануйте на 300 dpi."
+NOT_AMONG = "На зображенні кілька чеків, але жодного на цю суму. Вони серед незавершених."
 UNREADABLE_PDF = "Не вдалося прочитати цей PDF. Надішліть XML чи знімок чека або впишіть самі."
 
 
@@ -297,6 +302,11 @@ def delete(conn: sqlite3.Connection, receipt_id: int) -> None:
     conn.execute("DELETE FROM receipt WHERE id = ?", (receipt_id,))
 
 
+def told(conn: sqlite3.Connection, receipt_id: int, message_id: int) -> None:
+    """The bot's message about it."""
+    conn.execute("UPDATE receipt SET message_id = ? WHERE id = ?", (message_id, receipt_id))
+
+
 def _put_items(conn: sqlite3.Connection, receipt_id: int, items: Sequence[Item]) -> None:
     conn.execute("DELETE FROM receipt_item WHERE receipt_id = ?", (receipt_id,))
     conn.executemany(
@@ -308,29 +318,81 @@ def _put_items(conn: sqlite3.Connection, receipt_id: int, items: Sequence[Item])
 # --- reading in the background -------------------------------------------------
 
 
-def read_photo(photo: bytes, *, now: int, total: int | None) -> tuple[Receipt, str | None]:
-    """What the photo or the PDF says and its QR code's text; blocking and slow."""
-    printed = ""
-    drawn = [photo]
+Found = tuple[Receipt, str | None]  # and the QR code's text
+
+
+def read_photo(photo: bytes, *, now: int, total: int | None) -> list[Found]:
+    """What the photo or the PDF says, for each receipt on it; blocking and slow.
+
+    ``total`` is what the receipt must come to, when it is known to be the only one.
+    """
     if pdf.is_pdf(photo):
-        printed, drawn = pdf.text(photo), pdf.pages(photo)
-    images = [ocr.open_photo(page) for page in drawn]
+        images = [ocr.open_photo(page) for page in pdf.pages(photo)]
+        text = pdf.text(photo)
+        if receipt_text.read([text], now=now, total=total).items:
+            return [_read_one(images, text, now, total)]
+        # Only pictures: a scanner's file, each page with receipts of its own.
+        known = total if len(images) == 1 else None
+        on_pages = [_read_picture(image, now, known) for image in images]
+        # An empty page is not a receipt; one of several that could not be read is.
+        told = [f for f in on_pages if len(f) > 1 or f[0][0].total is not None]
+        return list(chain(*told)) or on_pages[0]
+    return _read_picture(ocr.open_photo(photo), now, total)
+
+
+def _read_picture(picture: Image.Image, now: int, total: int | None) -> list[Found]:
+    image, boxes = ocr.look(picture)
+    pieces = pile.parts(boxes, lambda some: receipt_text.has_total(paddle.lines(some)))
+    if len(pieces) > 1:
+        found = []
+        for piece in pieces:
+            cut, lines = ocr.look(ocr.cut_out(image, piece))
+            found.append(_read_one([cut], paddle.lines(lines), now, None))
+        found = _without_slips(found)
+        if sum(receipt.total is not None for receipt, _ in found) > 1:
+            return found
+    return [_read_one([image], paddle.lines(boxes), now, total)]
+
+
+def _read_one(images: Sequence[Image.Image], text: str, now: int, total: int | None) -> Found:
+    """One receipt; ``text`` is what is known to be written on it, if anything."""
     codes = (c for image in images for c in ocr.qr_codes(image))
     code = next((c for c in codes if receipt_text.parse_qr(c)), None)
     exact = receipt_text.parse_qr(code) if code else None
     if exact is not None:
         total = total or exact.total
-    found = receipt_text.read([printed] if printed.strip() else [], now=now, total=total)
-    # A PDF's own text has no misread letters; one without it is a scan, that is, a photo.
-    if not found.items and (not pdf.is_pdf(photo) or ocr.available()):
-        found = receipt_text.read(ocr.texts(images[0]), now=now, total=total)
+    seen = [text] if text.strip() else []
+    found = receipt_text.read(seen, now=now, total=total)
+    # Without goods but with a total it is a card terminal's slip: nothing more to look for.
+    slip = exact is None and not found.items and receipt_text.has_total(text)
+    if not found.clean and not slip:
+        found = receipt_text.read(chain(seen, ocr.texts(images[0])), now=now, total=total)
     if exact is not None:
         found = Receipt(total, exact.printed_at, True, found.shop, found.items)
     return found, code
 
 
-async def read_next(conn: sqlite3.Connection) -> int | None:
-    """Read one queued photo; None when there is none."""
+def _without_slips(found: Sequence[Found]) -> list[Found]:
+    """A terminal's slip says nothing new when the receipt of the same payment is here."""
+
+    def told(slip: Receipt) -> bool:
+        return not slip.items and any(
+            r.items
+            and r.total == slip.total
+            and r.printed_at is not None
+            and slip.printed_at is not None
+            and abs(r.printed_at - slip.printed_at) <= MOMENT
+            for r, _ in found
+        )
+
+    return [f for f in found if not told(f[0])]
+
+
+async def read_next(conn: sqlite3.Connection) -> list[int] | None:
+    """Read one queued photo; None when there is none.
+
+    The first id is the one queued; the others are of more receipts found on the scan.
+    """
     row = conn.execute(
         "SELECT id, photo, created_at FROM receipt WHERE status = 'queued' ORDER BY id LIMIT 1"
     ).fetchone()
@@ -339,21 +401,29 @@ async def read_next(conn: sqlite3.Connection) -> int | None:
     receipt_id, photo = int(row["id"]), row["photo"]
     before = load(conn, receipt_id)
     assert before is not None
-    found, code, error = Receipt(), None, None
-    unreadable = UNREADABLE_PDF if pdf.is_pdf(photo) else UNREADABLE
+    found: list[Found] = []
+    error = UNREADABLE_PDF if pdf.is_pdf(photo) else UNREADABLE
     try:
         # Known: the payment it was attached to, or the code scanned before.
-        found, code = await asyncio.to_thread(
+        found = await asyncio.to_thread(
             read_photo, photo, now=row["created_at"], total=before.total
         )
+    except ocr.TooLargeError as exc:
+        log.warning("receipt %d could not be read: %s", receipt_id, exc)
+        error = TOO_LARGE
     except ocr.OcrError as exc:
         log.warning("receipt %d could not be read: %s", receipt_id, exc)
-        error = unreadable
     except Exception:  # whatever a strange photo does, the queue must go on
         log.exception("receipt %d could not be read", receipt_id)
-        error = unreadable
-    if error is None and not found.items and found.total is None:
-        error = unreadable
+    if len(found) > 1 and before.total is not None:
+        mine = next((f for f in found if f[0].total == before.total), None)
+        others = [f for f in found if f is not mine]
+        if mine is None:
+            error = NOT_AMONG
+        found = [mine or (Receipt(), None), *others]
+    first, code = found[0] if found else (Receipt(), None)
+    read = bool(first.items) or first.total is not None
+    ids = [receipt_id]
     with transaction(conn):
         # The owner may have deleted it or sent a better photo meanwhile.
         changed = conn.execute(
@@ -363,30 +433,52 @@ async def read_next(conn: sqlite3.Connection) -> int | None:
             " qr = coalesce(qr, ?), shop = coalesce(?, shop)"
             " WHERE id = ? AND status = 'queued' AND photo = ?",
             (
-                "failed" if error else "read",
-                error,
-                found.total,
-                found.printed_at,
-                int(found.exact_time),
+                "read" if read else "failed",
+                None if read else error,
+                first.total,
+                first.printed_at,
+                int(first.exact_time),
                 code,
-                found.shop,
+                first.shop,
                 receipt_id,
                 photo,
             ),
         )
-        if changed.rowcount and found.items:
-            _put_items(conn, receipt_id, found.items)
-    return receipt_id
+        if changed.rowcount:
+            if first.items:
+                _put_items(conn, receipt_id, first.items)
+            ids += [_add_read(conn, *another) for another in found[1:]]
+    return ids
+
+
+def _add_read(conn: sqlite3.Connection, found: Receipt, code: str | None) -> int:
+    """One more receipt off the same scan."""
+    read = bool(found.items) or found.total is not None
+    row = conn.execute(
+        "INSERT INTO receipt (status, error, total, printed_at, exact_time, qr, shop)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id",
+        (
+            "read" if read else "failed",
+            None if read else UNREADABLE,
+            found.total,
+            found.printed_at,
+            int(found.exact_time),
+            code,
+            found.shop,
+        ),
+    ).fetchone()
+    _put_items(conn, int(row[0]), found.items)
+    return int(row[0])
 
 
 async def receipt_loop(
     conn: sqlite3.Connection,
     wake: asyncio.Event,
-    on_read: Callable[[int], Awaitable[None]],
+    on_read: Callable[[list[int]], Awaitable[None]],
 ) -> None:
     """Read queued photos one after another, those left from before a restart too."""
     while True:
         wake.clear()
-        while (receipt_id := await read_next(conn)) is not None:
-            await on_read(receipt_id)
+        while (ids := await read_next(conn)) is not None:
+            await on_read(ids)
         await wake.wait()

@@ -118,6 +118,10 @@ def _spaced(line: str) -> str:
     return "  ".join(" ".join(part.split()) for part in re.split(r"\s{3,}", line.strip()))
 
 
+def has_total(text: str) -> bool:
+    return _total(text.splitlines()) is not None
+
+
 def _parse(lines: list[str], now: int, total: int | None) -> Receipt:
     after = (i for i, line in enumerate(lines) if i > 2 and _AFTER.search(line))
     goods = lines[: next(after, None)]
