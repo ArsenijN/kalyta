@@ -88,6 +88,8 @@ for _ in $(seq 1 30); do
         [ -n "${MONO_TOKEN:-}" ] || echo "NEXT: put MONO_TOKEN into $ENV_FILE, then: sudo kalyta-admin accounts"
         command -v tesseract >/dev/null && tesseract --list-langs 2>&1 | grep -qx ukr \
             || echo "OPTIONAL: to read receipts from photos: sudo apt install tesseract-ocr tesseract-ocr-ukr"
+        command -v pdftotext >/dev/null && command -v pdftoppm >/dev/null \
+            || echo "OPTIONAL: to read receipts sent as PDF: sudo apt install poppler-utils"
         [ -n "${KALYTA_PUBLIC_URL:-}" ] || echo "NEXT: route a hostname to 127.0.0.1:$port, set KALYTA_PUBLIC_URL, then: sudo kalyta-admin webhook set"
         exit 0
     fi

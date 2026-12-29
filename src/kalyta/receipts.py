@@ -1,4 +1,4 @@
-"""Receipts of payments: queued photos, what was read, the payment each belongs to.
+"""Receipts of payments: queued photos and PDFs, what was read, the payment each belongs to.
 
 Reading only proposes. The owner checks the items, says which payment it was
 (or that it was paid in cash) and saves. A photo is deleted as soon as it is read.
@@ -13,7 +13,7 @@ import sqlite3
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 
-from kalyta import ocr, receipt_text
+from kalyta import ocr, pdf, receipt_text
 from kalyta.db import transaction
 from kalyta.ledger import FUND_CURRENCY, LedgerError, rename_transaction
 from kalyta.receipt_text import Item, Receipt
@@ -27,6 +27,7 @@ MOMENT = 15 * 60  # the till's clock and the bank's differ by this at most
 DAY = 86400
 LATELY = 14 * DAY  # where to look when the receipt's date could not be read
 UNREADABLE = "Не вдалося прочитати. Сфотографуйте рівніше, при доброму світлі, або впишіть самі."
+UNREADABLE_PDF = "Не вдалося прочитати цей PDF. Надішліть XML чи знімок чека або впишіть самі."
 
 
 @dataclass(frozen=True, slots=True)
@@ -308,13 +309,21 @@ def _put_items(conn: sqlite3.Connection, receipt_id: int, items: Sequence[Item])
 
 
 def read_photo(photo: bytes, *, now: int, total: int | None) -> tuple[Receipt, str | None]:
-    """What the photo says and its QR code's text; blocking and slow."""
-    image = ocr.open_photo(photo)
-    code = next((c for c in ocr.qr_codes(image) if receipt_text.parse_qr(c)), None)
+    """What the photo or the PDF says and its QR code's text; blocking and slow."""
+    printed = ""
+    drawn = [photo]
+    if pdf.is_pdf(photo):
+        printed, drawn = pdf.text(photo), pdf.pages(photo)
+    images = [ocr.open_photo(page) for page in drawn]
+    codes = (c for image in images for c in ocr.qr_codes(image))
+    code = next((c for c in codes if receipt_text.parse_qr(c)), None)
     exact = receipt_text.parse_qr(code) if code else None
     if exact is not None:
         total = total or exact.total
-    found = receipt_text.read(ocr.texts(image), now=now, total=total)
+    found = receipt_text.read([printed] if printed.strip() else [], now=now, total=total)
+    # A PDF's own text has no misread letters; one without it is a scan, that is, a photo.
+    if not found.items and (not pdf.is_pdf(photo) or ocr.available()):
+        found = receipt_text.read(ocr.texts(images[0]), now=now, total=total)
     if exact is not None:
         found = Receipt(total, exact.printed_at, True, found.shop, found.items)
     return found, code
@@ -331,6 +340,7 @@ async def read_next(conn: sqlite3.Connection) -> int | None:
     before = load(conn, receipt_id)
     assert before is not None
     found, code, error = Receipt(), None, None
+    unreadable = UNREADABLE_PDF if pdf.is_pdf(photo) else UNREADABLE
     try:
         # Known: the payment it was attached to, or the code scanned before.
         found, code = await asyncio.to_thread(
@@ -338,12 +348,12 @@ async def read_next(conn: sqlite3.Connection) -> int | None:
         )
     except ocr.OcrError as exc:
         log.warning("receipt %d could not be read: %s", receipt_id, exc)
-        error = UNREADABLE
+        error = unreadable
     except Exception:  # whatever a strange photo does, the queue must go on
         log.exception("receipt %d could not be read", receipt_id)
-        error = UNREADABLE
+        error = unreadable
     if error is None and not found.items and found.total is None:
-        error = UNREADABLE
+        error = unreadable
     with transaction(conn):
         # The owner may have deleted it or sent a better photo meanwhile.
         changed = conn.execute(

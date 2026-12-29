@@ -45,7 +45,17 @@ from aiogram.types import (
     WebAppInfo,
 )
 
-from kalyta import assistant, deduction, history, ocr, receipt_xml, receipts, settlements, wallet
+from kalyta import (
+    assistant,
+    deduction,
+    history,
+    ocr,
+    pdf,
+    receipt_xml,
+    receipts,
+    settlements,
+    wallet,
+)
 from kalyta.bot import logic
 from kalyta.bot.parse import ParseError, parse_allocation
 from kalyta.ledger import (
@@ -807,8 +817,15 @@ def build_dispatcher(ctx: BotContext) -> Dispatcher:
         await run()
 
     @owner.message(F.photo | F.document.mime_type.startswith("image/"))
+    @owner.message(_has_pdf)
     async def on_receipt_photo(message: Message, bot: Bot) -> None:
-        if not await asyncio.to_thread(ocr.available):
+        if _has_pdf(message):
+            if not pdf.available():
+                await message.answer(
+                    "Читати PDF нічим: на сервері потрібен <code>apt install poppler-utils</code>"
+                )
+                return
+        elif not await asyncio.to_thread(ocr.available):
             await message.answer(
                 "Читати чеки нічим: на сервері потрібен <code>apt install tesseract-ocr-ukr</code>"
             )
@@ -816,7 +833,7 @@ def build_dispatcher(ctx: BotContext) -> Dispatcher:
         picture = message.photo[-1] if message.photo else message.document
         assert picture is not None
         if (picture.file_size or 0) > receipts.MAX_PHOTO:
-            await message.answer("Завелике фото, спробуйте менше.")
+            await message.answer("Завеликий файл, спробуйте менший.")
             return
         target = None
         if message.reply_to_message is not None:
@@ -930,6 +947,13 @@ def build_dispatcher(ctx: BotContext) -> Dispatcher:
     dp.include_router(owner)
     dp.include_router(strangers)
     return dp
+
+
+def _has_pdf(message: Message) -> bool:
+    file = message.document
+    if file is None:
+        return False
+    return (file.file_name or "").lower().endswith(".pdf") or file.mime_type == "application/pdf"
 
 
 def _has_xml(message: Message) -> bool:

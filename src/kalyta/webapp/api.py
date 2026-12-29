@@ -24,7 +24,7 @@ from typing import Any
 
 from aiohttp import web
 
-from kalyta import assistant, deduction, history, ocr, receipt_text, receipts, wallet
+from kalyta import assistant, deduction, history, ocr, pdf, receipt_text, receipts, wallet
 from kalyta.bot import logic
 from kalyta.bot.parse import MissingPartError, ParseError, parse_allocation
 from kalyta.categories import (
@@ -686,17 +686,20 @@ async def _receipt(request: web.Request, conn: sqlite3.Connection) -> dict[str, 
 
 
 async def _receipt_photo(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:
-    """The body is the photo; ?txn= of this payment, or ?receipt= another photo of it."""
-    if not await asyncio.to_thread(ocr.available):
-        raise ApiError(503, "На сервері немає tesseract: apt install tesseract-ocr-ukr")
+    """The body is the photo or PDF; ?txn= of this payment, or ?receipt= another one of it."""
     txn_id, receipt_id = _query_id(request, "txn"), _query_id(request, "receipt")
     photo = bytearray()
     async for chunk in request.content.iter_chunked(64 * 1024):
         photo += chunk
         if len(photo) > receipts.MAX_PHOTO:
-            raise ApiError(413, "Завелике фото")
+            raise ApiError(413, "Завеликий файл")
     if not photo:
-        raise ApiError(400, "Фото порожнє")
+        raise ApiError(400, "Файл порожній")
+    if pdf.is_pdf(photo):
+        if not pdf.available():
+            raise ApiError(503, "На сервері немає poppler: apt install poppler-utils")
+    elif not await asyncio.to_thread(ocr.available):
+        raise ApiError(503, "На сервері немає tesseract: apt install tesseract-ocr-ukr")
     try:
         added = receipts.add_photo(conn, bytes(photo), txn_id=txn_id, receipt_id=receipt_id)
     except LedgerError:

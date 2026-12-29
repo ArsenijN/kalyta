@@ -889,6 +889,10 @@ const PHOTO_BYTES = 900 * 1024; // a proxy in front of the server often takes 1 
 
 // Smaller and grey: enough to read, quick to send from a phone.
 async function shrink(file) {
+  if (file.type === 'application/pdf' || /\.pdf$/i.test(file.name)) {
+    if (file.size > PHOTO_BYTES) throw new Error('Завеликий PDF: надішліть його боту');
+    return file;
+  }
   const url = await new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(reader.result);
@@ -955,10 +959,10 @@ function renamable({ name, original, path, icon = '', fallback }) {
   return box;
 }
 
-// Buttons to photograph a receipt (or choose a photo) and to scan its QR code.
+// Buttons to photograph a receipt (or choose a photo or a PDF) and to scan its QR code.
 // "query" says what it belongs to: a payment, a receipt already here, or nothing yet.
-function receiptButtons(query, { txn, scan = true, label = '📷 Фото чека', reopen = false } = {}) {
-  const input = h('input', { type: 'file', accept: 'image/*', hidden: true });
+function receiptButtons(query, { txn, scan = true, label = '📷 Фото чи PDF', reopen = false } = {}) {
+  const input = h('input', { type: 'file', accept: 'image/*,application/pdf', hidden: true });
   const photo = h('button', { class: 'chip', onclick: () => input.click() }, label);
   const show_ = (id) => {
     if (reopen) show();
@@ -1019,7 +1023,7 @@ SCREENS.receipts = async () => {
   const { items } = await api('receipts');
   return h('div', null,
     h('div', { class: 'hero' }, h('div', { class: 'desc' }, '🧾 Чеки')),
-    h('p', { class: 'muted' }, 'Калита прочитає покупки з фото й знайде платіж за сумою та часом. QR-код дає точну суму й час, але без покупок.'),
+    h('p', { class: 'muted' }, 'Калита прочитає покупки з фото чи PDF і знайде платіж за сумою та часом. QR-код дає точну суму й час, але без покупок.'),
     receiptButtons(''),
     h('p', { class: 'muted small' }, 'Щоб прочиталося краще: розправте чек, візьміть його цілим у кадр, без тіні. Фото читає ваш сервер і одразу видаляє.'),
     items.length ? [h('h2', null, 'Незавершені'), h('div', { class: 'list' }, items.map((r) => h('button', {
@@ -1190,7 +1194,7 @@ function receiptForm(data) {
       h('button', { class: 'chip', onclick: () => { add({ name: 'Знижка', amount: null, discount: true }, true); refresh(); } }, '➖ Знижка'), site),
     site ? h('p', { class: 'muted small' }, 'Унизу сторінки ДПС є кнопка «XML». Надішліть цей файл боту, і назви стануть точними.') : null,
     save, error,
-    receiptButtons(`?receipt=${r.id}`, { scan: false, label: r.items.length ? '📷 Сфотографувати ще раз' : '📷 Додати фото', reopen: true }));
+    receiptButtons(`?receipt=${r.id}`, { scan: false, label: r.items.length ? '📷 Інше фото чи PDF' : '📷 Додати фото чи PDF', reopen: true }));
   refresh();
   return form;
 }

@@ -20,7 +20,7 @@ LOCAL_TZ = ZoneInfo("Europe/Kyiv")
 MAX_CHOICE = 14  # prices to try all the combinations of
 MAX_NAME = 100
 
-_DATE = re.compile(r"(\d{2})\s?[.,/]\s?(\d{2})[.,/ ]\s?(2\d{3})(?:\D{1,6}(\d{2})[-:. ](\d{2}))?")
+_DATE = re.compile(r"(\d{2})\s?[.,/-]\s?(\d{2})[.,/ -]\s?(2\d{3})(?:\D{1,6}(\d{2})[-:. ](\d{2}))?")
 _AMOUNT = re.compile(r"(?<![\d.,])(\d{1,6}|\d{1,3} \d{3})[.,] ?(\d{2})(?!\d*[.,:]?\d*%)")
 # At the end of a line; the tax letter after it is often read as a digit or a sign.
 _PRICE = re.compile(

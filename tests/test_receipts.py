@@ -14,11 +14,12 @@ from datetime import datetime
 from typing import Any
 
 import pytest
+import zxingcpp
 from aiogram.types import Update
 from aiohttp.test_utils import TestClient
 from PIL import Image, ImageDraw, ImageFont
 
-from kalyta import ocr, receipt_xml, receipts, wallet
+from kalyta import ocr, pdf, receipt_xml, receipts, wallet
 from kalyta.bot import logic
 from kalyta.bot.app import BotContext, build_dispatcher, receipt_read
 from kalyta.ledger import LedgerError
@@ -634,3 +635,151 @@ def test_a_drawn_receipt_is_read() -> None:
     paper.save(photo, "JPEG")
     found, _ = receipts.read_photo(photo.getvalue(), now=NOW, total=15050)
     assert json.dumps([i.amount for i in found.items]) == "[5000, 10050]"
+
+
+# --- PDF -----------------------------------------------------------------------------
+
+PDF_TEXT = f"""
+             ТОВ "ПРИКЛАД-МАРКЕТ"
+                 м. Вигадане
+               ЄДРПОУ: 00000000
+Касир: каса 1
+----------------------------------------
+4800000000017
+Ліхтар кишеньковий синій
+1.000 X 50.00               50.00 А
+4800000000024
+Батарейки сольові
+2.000 X 50.25              100.50 А
+----------------------------------------
+С У М А                   150.50 грн
+ПДВ А=20.00%                   25.08
+БЕЗГОТІВКОВА              150.50 грн
+         {PRINTED.strftime("%d-%m-%Y %H:%M:%S")}
+"""
+GOODS = [
+    ("Ліхтар кишеньковий синій", 5000, "1.000 × 50.00"),
+    ("Батарейки сольові", 10050, "2.000 × 50.25"),
+]
+needs_poppler = pytest.mark.skipif(not pdf.available(), reason="poppler-utils is not installed")
+
+
+def text_pdf(text: str) -> bytes:
+    """A page with this text: a one-byte font and what its codes mean."""
+    codes = "".join(
+        f"<{code:02x}> <{ord(char):04x}>\n"
+        for code in range(32, 256)
+        if (char := bytes([code]).decode("cp1251", "ignore"))
+    )
+    ranges = [codes.splitlines()[i : i + 100] for i in range(0, 300, 100)]
+    cmap = "/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n"
+    cmap += "/CMapName /X def 1 begincodespacerange <00> <ff> endcodespacerange\n"
+    for part in filter(None, ranges):
+        cmap += f"{len(part)} beginbfchar\n" + "\n".join(part) + "\nendbfchar\n"
+    cmap += "endcmap end end"
+    shown = " ".join(f"<{line.encode('cp1251').hex()}> Tj T*" for line in text.splitlines())
+    page = f"BT /F 10 Tf 12 TL 20 480 Td {shown} ET"
+    objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 500] /Contents 4 0 R"
+        " /Resources << /Font << /F 5 0 R >> >> >>",
+        f"<< /Length {len(page)} >>\nstream\n{page}\nendstream",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Courier /ToUnicode 6 0 R >>",
+        f"<< /Length {len(cmap)} >>\nstream\n{cmap}\nendstream",
+    ]
+    out = "%PDF-1.4\n"
+    offsets = []
+    for number, body in enumerate(objects, 1):
+        offsets.append(len(out))
+        out += f"{number} 0 obj\n{body}\nendobj\n"
+    table = "".join(f"{offset:010} 00000 n \n" for offset in offsets)
+    size = len(objects) + 1
+    return (
+        f"{out}xref\n0 {size}\n0000000000 65535 f \n{table}"
+        f"trailer << /Size {size} /Root 1 0 R >>\nstartxref\n{len(out)}\n%%EOF"
+    ).encode("ascii")
+
+
+def scan_pdf(*pages: Image.Image) -> bytes:
+    file = io.BytesIO()
+    pages[0].save(file, "PDF", save_all=True, append_images=pages[1:])
+    return file.getvalue()
+
+
+def test_a_date_with_dashes_and_a_spaced_total() -> None:
+    found = read([PDF_TEXT], now=NOW)
+    assert (found.total, found.shop) == (15050, "ПРИКЛАД-МАРКЕТ")
+    assert (found.printed_at, found.exact_time) == (T0 // 60 * 60, True)
+    assert [(i.name, i.amount, i.quantity) for i in found.items] == GOODS
+
+
+@needs_poppler
+def test_pdf_is_read_without_tesseract(
+    conn: sqlite3.Connection, w: dict[str, int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(ocr, "available", lambda: False)
+    paid = op(conn, w["card"], "p", T0, -15050)
+    receipt = receipts.add_photo(conn, text_pdf(PDF_TEXT))
+    read_all(conn)
+    found = stored(conn, receipt)
+    assert found.status == "read" and found.ready and found.exact_time
+    assert [(i.name, i.amount, i.quantity) for i in found.items] == GOODS
+    assert receipts.matches(conn, found) == [paid]
+    assert conn.execute("SELECT photo FROM receipt").fetchone()[0] is None
+
+
+@needs_poppler
+def test_pdf_of_pictures_is_read_as_a_photo(monkeypatch: pytest.MonkeyPatch) -> None:
+    code = zxingcpp.create_barcode(QR, zxingcpp.BarcodeFormat.QRCode)
+    drawn = Image.fromarray(zxingcpp.write_barcode_to_image(code, scale=6))
+    last = Image.new("L", (900, 900), "white")
+    last.paste(drawn, (100, 100))
+    file = scan_pdf(Image.new("L", (900, 1200), "white"), last)
+    monkeypatch.setattr(ocr, "available", lambda: True)
+    monkeypatch.setattr(ocr, "texts", lambda _: iter([TEXT]))
+    found, read_code = receipts.read_photo(file, now=NOW, total=None)
+    assert read_code == QR and found.adds_up and len(found.items) == 2
+    monkeypatch.setattr(ocr, "available", lambda: False)  # the code alone, then
+    found, _ = receipts.read_photo(file, now=NOW, total=None)
+    assert found.total == 15050 and found.items == ()
+
+
+@needs_poppler
+def test_a_broken_pdf(conn: sqlite3.Connection) -> None:
+    receipt = receipts.add_photo(conn, b"%PDF-1.4 and nothing more")
+    read_all(conn)
+    found = stored(conn, receipt)
+    assert found.status == "failed" and found.error == receipts.UNREADABLE_PDF
+
+
+def test_pdf_sent_to_the_bot_and_from_the_app(
+    conn: sqlite3.Connection, w: dict[str, int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paid = op(conn, w["card"], "p", T0, -15050)
+    logic.remember_message(conn, OWNER, 77, paid)
+    monkeypatch.setattr(ocr, "available", lambda: False)
+    message = file_update(reply_to=77).model_dump(mode="json", exclude_none=True)
+    message["message"]["document"]["file_name"] = "check.PDF"
+
+    def send() -> str:
+        bot = PhotoBot()
+        dispatcher = build_dispatcher(BotContext(conn, OWNER))
+        asyncio.run(dispatcher.feed_update(bot, Update.model_validate(message)))
+        return str(bot.calls[-1][1])
+
+    async def scenario(client: TestClient) -> None:
+        async def photo() -> int:
+            sent = await client.post("/api/receipts/photo", data=b"%PDF-1.7", headers=AUTH)
+            return sent.status
+
+        assert await photo() == 200
+        monkeypatch.setattr(pdf, "available", lambda: False)
+        assert await photo() == 503
+
+    monkeypatch.setattr(pdf, "available", lambda: False)
+    assert "poppler-utils" in send() and receipts.unsaved(conn) == []
+    monkeypatch.setattr(pdf, "available", lambda: True)
+    assert "Читаю чек" in send()
+    assert [r.txn_id for r in receipts.unsaved(conn)] == [paid]
+    run(conn, scenario)
