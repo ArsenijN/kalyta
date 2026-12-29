@@ -19,16 +19,41 @@
 
 ## Перше встановлення
 
-На локальній машині (потрібні `uv`, `rsync`, `ssh`):
+На сервері в обох випадках потрібні Python і `rsync`:
 
 ```sh
-cp deploy/deploy.env.sample deploy/deploy.env   # SSH-доступ до сервера; файл не комітиться
+sudo apt install python3-venv rsync
+```
+
+Далі виберіть один зі способів. Результат однаковий, і згодом можна перейти з одного на інший.
+
+### Спосіб А: з іншого комп'ютера через SSH
+
+Зручно, якщо ви змінюєте код або сервер слабкий: тести й збірка йдуть на вашому комп'ютері, а сервер отримує готовий wheel та список залежностей із хешами з `uv.lock`.
+
+На комп'ютері потрібні `git`, `rsync`, `ssh` і [uv](https://docs.astral.sh/uv/getting-started/installation/); на сервері — вхід за SSH-ключем і користувач із `sudo`.
+
+```sh
+git clone https://github.com/ArsenijN/kalyta.git && cd kalyta
+cp deploy/deploy.env.sample deploy/deploy.env   # адреса, користувач і ключ SSH; файл не комітиться
+nano deploy/deploy.env
 ./deploy/deploy.sh                              # тести → збірка → копіювання → sudo install.sh
 ```
 
-Сервер нічого не збирає і не підбирає версій: він отримує wheel та список залежностей із хешами з `uv.lock`.
+### Спосіб Б: на самому сервері через git
 
-Далі на сервері:
+Другий комп'ютер і `deploy.env` не потрібні. На сервері мають бути `git` і [uv](https://docs.astral.sh/uv/getting-started/installation/). Запускайте від звичайного користувача, не через `sudo`: пароль скрипт спитає сам, коли дійде до встановлення.
+
+```sh
+git clone https://github.com/ArsenijN/kalyta.git ~/kalyta && cd ~/kalyta
+./deploy/deploy.sh --local                      # тести → збірка → sudo install.sh
+```
+
+На слабкому сервері тести можна пропустити: `./deploy/deploy.sh --local --skip-tests`. Тека `~/kalyta` — лише джерело; сам сервіс працює з `/srv/kalyta`.
+
+### Після встановлення
+
+На сервері:
 
 1. Вписати `MONO_TOKEN` у `/etc/kalyta.env` (`sudo -e /etc/kalyta.env`). Секрет вебхука `install.sh` згенерував сам.
 2. Зв'язати рахунки та імпортувати історію:
@@ -38,7 +63,7 @@ cp deploy/deploy.env.sample deploy/deploy.env   # SSH-доступ до серв
    ```
 3. Налаштувати reverse proxy: піддомен (наприклад, `kalyta.example.com`) → `http://127.0.0.1:8480`. Для nginx:
    ```nginx
-   location / { proxy_pass http://127.0.0.1:8480; client_max_body_size 64k; }
+   location / { proxy_pass http://127.0.0.1:8480; client_max_body_size 2m; }
    ```
    Для сервера з таблицею host-proxy у JSON — запис на кшталт:
    ```json
@@ -148,9 +173,22 @@ sudo systemctl restart kalyta                    # щоб /tithe з'явилас
 
 ## Оновлення
 
+Спосіб А, на вашому комп'ютері:
+
 ```sh
+git pull                      # якщо ви не змінюєте код самі
 ./deploy/deploy.sh
 ```
+
+Спосіб Б, на сервері:
+
+```sh
+cd ~/kalyta
+git pull --ff-only
+./deploy/deploy.sh --local
+```
+
+Самого `git pull` мало: працює версія в `/srv/kalyta`, і оновлює її лише `deploy.sh`.
 
 `install.sh` ідемпотентний: оновлює код і залежності, застосовує міграції БД, перезапускає сервіс. `/etc/kalyta.env` не змінює.
 
@@ -165,7 +203,7 @@ sudo rm -f /srv/kalyta/data/kalyta.db-wal /srv/kalyta/data/kalyta.db-shm
 sudo install -o kalyta -g kalyta -m 640 /srv/kalyta/data/backups/deploy-….db /srv/kalyta/data/kalyta.db
 ```
 
-Далі на локальній машині перейти на попередній коміт і знову запустити `./deploy/deploy.sh`: стара версія не відкриє базу, оновлену новою, а нова оновить знімок ще раз. Сервіс і таймери запустяться самі.
+Далі там, звідки ви розгортаєте, перейти на попередній коміт (`git checkout <коміт>`) і знову запустити `deploy.sh` тим самим способом: стара версія не відкриє базу, оновлену новою, а нова оновить знімок ще раз. Сервіс і таймери запустяться самі.
 
 ## Діагностика
 

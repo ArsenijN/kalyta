@@ -5,44 +5,50 @@
 #   cp deploy/deploy.env.sample deploy/deploy.env    # once; fill in your values (gitignored)
 #   ./deploy/deploy.sh                                # tests -> build -> sync -> sudo install.sh
 #   ./deploy/deploy.sh --skip-tests
+#   ./deploy/deploy.sh --local                        # on the server itself, from a git clone:
+#                                                     # no SSH, no deploy.env
 #
-# The server never resolves or builds anything: it gets a wheel plus requirements pinned with
-# hashes from uv.lock. You are asked for the SSH key passphrase once and for sudo once.
+# What is installed is a wheel plus requirements pinned with hashes from uv.lock, wherever it
+# was built. You are asked for the SSH key passphrase once and for sudo once.
 set -euo pipefail
+
+SKIP_TESTS=0
+LOCAL=0
+for arg in "$@"; do
+    case "$arg" in
+        --skip-tests) SKIP_TESTS=1 ;;
+        --local) LOCAL=1 ;;
+        -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
+        *) echo "unknown option: $arg"; exit 1 ;;
+    esac
+done
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(dirname "$HERE")"
 ENV_FILE="$HERE/deploy.env"
 
-if [ ! -f "$ENV_FILE" ]; then
-    echo "ERROR: $ENV_FILE not found. Copy deploy/deploy.env.sample to deploy/deploy.env and fill it in."
-    exit 1
+if [ "$LOCAL" -eq 0 ]; then
+    if [ ! -f "$ENV_FILE" ]; then
+        echo "ERROR: $ENV_FILE not found. Copy deploy/deploy.env.sample to deploy/deploy.env and fill it in."
+        exit 1
+    fi
+    while IFS='=' read -r key val; do
+        [[ "$key" =~ ^[[:space:]]*# ]] && continue
+        [[ -z "${key// }" ]] && continue
+        val="${val%%#*}"
+        key="${key//[[:space:]]/}"
+        val="${val#"${val%%[![:space:]]*}"}"
+        val="${val%"${val##*[![:space:]]}"}"
+        val="${val/\$\{HOME\}/$HOME}"
+        [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] && export "$key=$val"
+    done < "$ENV_FILE"
+
+    : "${REMOTE_USER:?set REMOTE_USER in deploy.env}"
+    : "${REMOTE_HOST:?set REMOTE_HOST in deploy.env}"
+    REMOTE_PORT="${REMOTE_PORT:-22}"
+    SSH_KEY="${SSH_KEY:-$HOME/.ssh/id_ed25519}"
+    REMOTE_SRC="${REMOTE_SRC:-kalyta-src}"           # relative to the remote user's home
 fi
-while IFS='=' read -r key val; do
-    [[ "$key" =~ ^[[:space:]]*# ]] && continue
-    [[ -z "${key// }" ]] && continue
-    val="${val%%#*}"
-    key="${key//[[:space:]]/}"
-    val="${val#"${val%%[![:space:]]*}"}"
-    val="${val%"${val##*[![:space:]]}"}"
-    val="${val/\$\{HOME\}/$HOME}"
-    [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] && export "$key=$val"
-done < "$ENV_FILE"
-
-: "${REMOTE_USER:?set REMOTE_USER in deploy.env}"
-: "${REMOTE_HOST:?set REMOTE_HOST in deploy.env}"
-REMOTE_PORT="${REMOTE_PORT:-22}"
-SSH_KEY="${SSH_KEY:-$HOME/.ssh/id_ed25519}"
-REMOTE_SRC="${REMOTE_SRC:-kalyta-src}"           # relative to the remote user's home
-
-SKIP_TESTS=0
-for arg in "$@"; do
-    case "$arg" in
-        --skip-tests) SKIP_TESTS=1 ;;
-        -h|--help) sed -n '2,11p' "$0"; exit 0 ;;
-        *) echo "unknown option: $arg"; exit 1 ;;
-    esac
-done
 
 cd "$ROOT"
 if [ -n "$(git status --porcelain --untracked-files=no 2>/dev/null)" ]; then
@@ -63,6 +69,13 @@ uv export --quiet --frozen --no-dev --no-emit-project --format requirements-txt 
 cp -r deploy "$RELEASE/deploy"
 rm -f "$RELEASE/deploy/deploy.env"
 cp LICENSE README.md "$RELEASE/"
+
+if [ "$LOCAL" -eq 1 ]; then
+    echo "== install (sudo)"
+    sudo bash "$RELEASE/deploy/install.sh"
+    echo "deploy complete"
+    exit 0
+fi
 
 SSH_OPTS=(-p "$REMOTE_PORT" -i "$SSH_KEY"
           -o ControlMaster=auto -o "ControlPath=/tmp/ssh_mux_kalyta_%r@%h:%p" -o ControlPersist=120)
