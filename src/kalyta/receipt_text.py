@@ -99,7 +99,8 @@ def read(texts: Iterable[str], *, now: int, total: int | None = None) -> Receipt
     seen: list[list[str]] = []
     readings: list[Receipt] = []
     for text in texts:
-        seen.append([line for raw in text.splitlines() if (line := " ".join(raw.split()))])
+        # A wide gap is kept as two spaces: "lamp 1   146.00" is not 1 146.00.
+        seen.append([line for raw in text.splitlines() if (line := _spaced(raw))])
         agreed = total or _total(line for lines in seen for line in lines)
         readings = [_parse(lines, now, agreed) for lines in seen]
         if any(r.clean and (r.printed_at or total) for r in readings):
@@ -111,6 +112,10 @@ def read(texts: Iterable[str], *, now: int, total: int | None = None) -> Receipt
     dated = max(readings, key=lambda r: (r.exact_time, r.printed_at is not None))
     shop = next((r.shop for r in (chosen, *readings) if r.shop), None)
     return replace(chosen, printed_at=dated.printed_at, exact_time=dated.exact_time, shop=shop)
+
+
+def _spaced(line: str) -> str:
+    return "  ".join(" ".join(part.split()) for part in re.split(r"\s{3,}", line.strip()))
 
 
 def _parse(lines: list[str], now: int, total: int | None) -> Receipt:
@@ -199,7 +204,8 @@ def _named(goods: list[str], prices: list[tuple[int, int]]) -> tuple[Item, ...]:
             if (m := _QUANTITY.search(line)) and quantity is None:
                 quantity = m
                 continue
-            if sum(map(str.isalpha, "".join(parts))) >= 12:
+            # Enough of a name, unless it begins in the middle of one.
+            if sum(map(str.isalpha, "".join(parts))) >= 12 and not parts[0][0].islower():
                 break
             words = _words(line)
             if not words:
@@ -218,7 +224,7 @@ def _words(line: str) -> str:
     """The line if it can be a part of a name; codes and service lines are not."""
     if _SERVICE.search(line) or _PRICE.search(line):
         return ""
-    text = _CODES.sub("", line).strip(" -—.,:;|/\\_=~*'`")
+    text = _CODES.sub("", " ".join(line.split())).strip(" -—.,:;|/\\_=~*'`")
     letters, digits = sum(map(str.isalpha, text)), sum(map(str.isdigit, text))
     return text if letters >= 4 and letters > digits else ""
 

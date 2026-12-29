@@ -19,7 +19,7 @@ from aiogram.types import Update
 from aiohttp.test_utils import TestClient
 from PIL import Image, ImageDraw, ImageFont
 
-from kalyta import ocr, pdf, receipt_xml, receipts, wallet
+from kalyta import ocr, paddle, pdf, receipt_xml, receipts, wallet
 from kalyta.bot import logic
 from kalyta.bot.app import BotContext, build_dispatcher, receipt_read
 from kalyta.ledger import LedgerError
@@ -91,6 +91,21 @@ def test_a_repeated_price_and_a_discount() -> None:
     found = read([text], now=NOW)
     assert found.adds_up
     assert [i.amount for i in found.items] == [3000, -500]
+
+
+def test_a_number_at_the_end_of_a_name_is_not_thousands() -> None:
+    text = """Крамниця вигадана
+Штрихкод 4820000000001
+Лампа біла 1    146.00А
+Шафа вигадана    1 200.00 А
+СУМА    1 346.00
+"""
+    found = read([text], now=NOW)
+    assert found.total == 134600
+    assert [(i.name, i.amount) for i in found.items] == [
+        ("Лампа біла 1", 14600),
+        ("Шафа вигадана", 120000),
+    ]
 
 
 def test_reads_again_until_the_prices_add_up() -> None:
@@ -626,8 +641,13 @@ def test_a_name_given_to_a_cash_purchase(
 # --- the real thing ----------------------------------------------------------------
 
 
-@pytest.mark.skipif(shutil.which("tesseract") is None, reason="tesseract is not installed")
-def test_a_drawn_receipt_is_read() -> None:
+@pytest.mark.parametrize("engine", ["paddle", "tesseract"])
+def test_a_drawn_receipt_is_read(engine: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    here = {"paddle": paddle.available(), "tesseract": shutil.which("tesseract") is not None}
+    if not here[engine]:
+        pytest.skip(f"{engine} is not installed")
+    monkeypatch.setattr(paddle, "available", lambda: engine == "paddle")
+    monkeypatch.setattr(ocr, "_look", lambda: engine == "tesseract")
     paper = Image.new("RGB", (900, 1100), "white")
     font = ImageFont.load_default(34)
     ImageDraw.Draw(paper).multiline_text((60, 60), TEXT, fill="black", font=font, spacing=18)
@@ -783,3 +803,54 @@ def test_pdf_sent_to_the_bot_and_from_the_app(
     assert "Читаю чек" in send()
     assert [r.txn_id for r in receipts.unsaved(conn)] == [paid]
     run(conn, scenario)
+
+
+# --- PaddleOCR -------------------------------------------------------------------------
+
+
+def box(left: int, y: int, text: str, *, tilt: float = 0.0) -> paddle.Box:
+    right = left + 12 * len(text)
+    return paddle.Box(left, right, y, y + tilt * (right - left), 30, text)
+
+
+def test_prices_go_to_their_lines_on_tilted_paper() -> None:
+    boxes = [
+        box(900, 122, "50.00 A", tilt=0.03),  # a line of 40 goes down by 24 on the way there
+        box(100, 98, "Ліхтар кишеньковий", tilt=0.03),
+        box(100, 138, "з ручкою", tilt=0.03),
+        box(900, 202, "-5.40 A", tilt=0.03),
+        box(100, 178, "Знижка: вигадана", tilt=0.03),
+        box(100, 300, "88.55"),
+    ]
+    assert paddle.lines(boxes).splitlines() == [
+        "Ліхтар кишеньковий    50.00 А",
+        "з ручкою",
+        "Знижка: вигадана    -5.40 А",
+        "88.55",
+    ]
+
+
+def test_look_alike_letters_and_stray_capitals() -> None:
+    mixed = "C\u0423MA \u041aapTk\u043e\u044e B\u0430kel \u043eПЛ\u0430Т\u0430 eSIM PLUS"
+    assert paddle.lines([box(0, 0, mixed)]) == "СУМА Карткою Bakel оплата eSIM PLUS"
+
+
+def test_a_name_that_begins_in_the_middle_goes_on_above() -> None:
+    text = TEXT.replace("Батарейки", "Набір «Приклад»\nкоробка велика, Батарейки")
+    names = [i.name for i in read([text], now=NOW).items]
+    assert any("Приклад" in n and "Батарейки" in n for n in names)
+
+
+def test_tesseract_when_paddle_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail(_: Any) -> str:
+        raise ocr.OcrError("no memory")
+
+    picture = Image.new("L", (100, 100), "white")
+    monkeypatch.setattr(paddle, "available", lambda: True)
+    monkeypatch.setattr(ocr, "_paddle", fail)
+    monkeypatch.setattr(ocr, "_tesseract", lambda *_: "text")
+    monkeypatch.setattr(ocr, "_look", lambda: True)
+    assert next(ocr.texts(picture)) == "text"
+    monkeypatch.setattr(ocr, "_look", lambda: False)
+    with pytest.raises(ocr.OcrError):
+        next(ocr.texts(picture))

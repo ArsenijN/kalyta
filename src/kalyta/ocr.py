@@ -1,6 +1,7 @@
-"""A photo of a receipt to text: the QR code, if it can be read, and Tesseract.
+"""A photo of a receipt to text: the QR code, if it can be read, PaddleOCR and Tesseract.
 
 Everything runs on this machine. Blocking; the service calls it in a thread.
+Either recognizer is enough; with both, Tesseract is for what the first got wrong.
 Tesseract is the system's program (``apt install tesseract-ocr tesseract-ocr-ukr``):
 a crash or a hang of it on a strange picture does not touch the service.
 """
@@ -8,13 +9,19 @@ a crash or a hang of it on a strange picture does not touch the service.
 from __future__ import annotations
 
 import io
+import logging
 import os
 import shutil
 import subprocess
+import sys
 from collections.abc import Iterator
 
 import zxingcpp
 from PIL import Image, ImageChops, ImageFilter, ImageOps
+
+from kalyta import paddle
+
+log = logging.getLogger(__name__)
 
 LANGUAGES = "ukr+eng"
 TIMEOUT = 180.0  # an old server takes many times what a laptop does
@@ -31,9 +38,11 @@ class OcrError(RuntimeError):
 
 
 def available() -> bool:
-    """Tesseract with the languages needed is installed."""
+    """PaddleOCR or Tesseract with the languages needed is installed."""
     global _found
-    _found = _found or _look()  # one installed later is noticed without a restart
+    _found = (
+        _found or paddle.available() or _look()
+    )  # one installed later is noticed without a restart
     return _found
 
 
@@ -76,6 +85,15 @@ def qr_codes(image: Image.Image) -> list[str]:
 
 def texts(image: Image.Image) -> Iterator[str]:
     """The receipt's text, read anew in another way each time one more is asked for."""
+    if paddle.available():
+        try:
+            yield _paddle(image)
+        except OcrError as exc:
+            if not _look():
+                raise
+            log.warning("reading with tesseract instead: %s", exc)
+    if not _look():
+        return
     receipt = image.crop(_text_area(image))
     for width, mode in WAYS:
         scale = width / receipt.width
@@ -114,6 +132,24 @@ def _text_area(image: Image.Image) -> tuple[int, int, int, int]:
         min(image.width, round((max(rights) + edge) / scale)),
         min(image.height, round((max(bottoms) + edge) / scale)),
     )
+
+
+def _paddle(image: Image.Image) -> str:
+    data = io.BytesIO()
+    image.save(data, "PPM")
+    try:
+        done = subprocess.run(
+            [sys.executable, "-I", "-m", "kalyta.paddle"],
+            input=data.getvalue(),
+            capture_output=True,
+            timeout=TIMEOUT,
+            check=True,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise OcrError("paddle took too long") from exc
+    except subprocess.CalledProcessError as exc:
+        raise OcrError(f"paddle failed with code {exc.returncode}") from exc
+    return done.stdout.decode("utf-8", "replace")
 
 
 def _tesseract(image: Image.Image, *options: str) -> str:

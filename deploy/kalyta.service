@@ -29,7 +29,10 @@ ProtectControlGroups=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 LockPersonality=yes
 UMask=0027
-MemoryMax=512M
+# Reading a photo takes up to half a gigabyte for some seconds, in a process of its own;
+# if there is not enough, that one is stopped and not the service.
+MemoryMax=1G
+OOMPolicy=continue
 
 [Install]
 WantedBy=multi-user.target

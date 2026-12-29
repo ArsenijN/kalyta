@@ -64,7 +64,7 @@ echo "== build"
 RELEASE="$(mktemp -d)"
 trap 'rm -rf "$RELEASE"' EXIT
 uv build --quiet --wheel --out-dir "$RELEASE/dist"
-uv export --quiet --frozen --no-dev --no-emit-project --format requirements-txt \
+uv export --quiet --frozen --no-dev --extra ocr --no-emit-project --format requirements-txt \
     --output-file "$RELEASE/requirements.lock"
 cp -r deploy "$RELEASE/deploy"
 rm -f "$RELEASE/deploy/deploy.env"

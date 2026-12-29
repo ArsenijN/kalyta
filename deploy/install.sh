@@ -47,6 +47,8 @@ fi
 "$VENV/bin/pip" install --quiet --require-hashes -r "$APP/requirements.lock"
 "$VENV/bin/pip" install --quiet --no-deps --force-reinstall "$APP"/dist/kalyta-*.whl
 "$VENV/bin/kalyta" --version
+"$VENV/bin/python" -m kalyta.paddle fetch \
+    || echo "WARNING: no models to read receipts from photos; the next deploy will try again"
 
 echo "== configuration"
 if [ ! -f "$ENV_FILE" ]; then
@@ -87,7 +89,7 @@ for _ in $(seq 1 30); do
         echo "   up on 127.0.0.1:$port"
         [ -n "${MONO_TOKEN:-}" ] || echo "NEXT: put MONO_TOKEN into $ENV_FILE, then: sudo kalyta-admin accounts"
         command -v tesseract >/dev/null && tesseract --list-langs 2>&1 | grep -qx ukr \
-            || echo "OPTIONAL: to read receipts from photos: sudo apt install tesseract-ocr tesseract-ocr-ukr"
+            || echo "OPTIONAL: a second try at photos of receipts: sudo apt install tesseract-ocr tesseract-ocr-ukr"
         command -v pdftotext >/dev/null && command -v pdftoppm >/dev/null \
             || echo "OPTIONAL: to read receipts sent as PDF: sudo apt install poppler-utils"
         [ -n "${KALYTA_PUBLIC_URL:-}" ] || echo "NEXT: route a hostname to 127.0.0.1:$port, set KALYTA_PUBLIC_URL, then: sudo kalyta-admin webhook set"

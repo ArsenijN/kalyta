@@ -15,6 +15,12 @@ dependencies = [
     "zxing-cpp>=3",
 ]
 
+[project.optional-dependencies]
+ocr = [
+    "onnxruntime>=1.32",
+    "rapidocr>=3.10.1",
+]
+
 [project.scripts]
 kalyta = "kalyta.cli:main"
 
