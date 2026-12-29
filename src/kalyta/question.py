@@ -46,7 +46,12 @@ _N = r"(?P<n>\d{1,4}|" + "|".join(_NUMBERS) + ")"
 # In this order: "скільки я винен" is a debt, though it also says "скільки я".
 _PAID = re.compile(r"\b(?:с|за)?плати(?:в|ла|ли)\b|\bвідда(?:в|ла|ли)\b|\bвитра\w+|\bпожертв\w+")
 _ABOUT = [
-    ("debts", re.compile(r"\bвинен\b|\bвинн[аіо]\b|\bзаборг\w*|\bборг\w*|\bпозич\w*")),
+    (
+        "debts",
+        re.compile(
+            r"\bвинен\b|\bвинн[аіо]\b|\bзаборг\w*|\bборг\w*|\bпозич\w*|\bторч(?:у|ить|ать)\b|\bквити\b"
+        ),
+    ),
     ("deduction", re.compile(r"\bдесятин\w*|\bвідрахув\w*")),
     (
         "spending",
@@ -59,6 +64,7 @@ _ABOUT = [
         "income",
         re.compile(
             r"\bзароб\w*|\bотрим\w*|\bдох[оі]д\w*|\bнад(?:ійш|ход)\w*|\bзарплат\w*|\bприйш\w*"
+            r"|\b(?:на)?кап(?:ало|нуло)\b"
         ),
     ),
     (

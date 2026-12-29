@@ -82,6 +82,8 @@ def test_years_and_ever(conn: sqlite3.Connection) -> None:
         ("яку техніку я купував за останній місяць?", {"category": "Техніка", "words": None}),
         ("які продукти я купляв?", {"category": "Продукти", "words": None}),
         ("перелічи техніку, що я купував", {"category": "Техніка", "words": None}),
+        ("скільки мені капнуло вчора?", {"about": "income", "words": None}),
+        ("ми з тіткою квити?", {"about": "debts", "person": "Тітка"}),
         ("топ покупок", {"about": "spending", "show": "largest", "words": None}),
         ("скільки я заробив?", {"about": "income"}),
         ("хто мені винен?", {"about": "debts", "person": None}),
@@ -164,19 +166,19 @@ def test_the_model_helps_only_where_the_rules_do_not(
     ride = op(conn, w["card"], "a", T0, -9_000, description="Поїздка", mcc=1)
     logic.allocate_text(conn, ride, parse_allocation("я #транспорт"))
     asked: list[str] = []
-    good = model({"about": "spending", "category": "Транспорт"}, asked)
+    good = model({"about": "витрати", "category": "Транспорт"}, asked)
     assert ask(conn, "скільки пішло на транспорт?", good).amount == 9_000 and asked == []
     found = ask(conn, "скільки пішло на таксі?", good)
     assert (found.title, found.amount, len(asked)) == ("Витрати: Транспорт", 9_000, 1)
     assert "«таксі»" in found.notes[0]
     enough = ask(
-        conn, "чи вистачить на гальма?", model({"about": "balance", "category": "Дім"}, asked)
+        conn, "чи вистачить на гальма?", model({"about": "залишок", "category": "Дім"}, asked)
     )
     assert (enough.title, enough.notes) == ("Фонд «Гальма»", ())
     # It knows no better: not a sum of something else.
     lost = ask(conn, "скільки пішло на єдинорога?", model({"about": "x", "category": "y"}, asked))
     assert (lost.amount, lost.title) == (0, "Витрати: «єдинорога»")
-    other = model({"about": "other", "category": None}, asked)
+    other = model({"about": "інше", "category": None}, asked)
     assert ask(conn, "яка погода?", other).title == "Не зрозумів запитання"
     for broken in (model([], asked), model({}, asked, status=500)):
         assert ask(conn, "скільки пішло на таксі?", broken).amount == 0
