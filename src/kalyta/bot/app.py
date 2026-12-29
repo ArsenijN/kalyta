@@ -816,7 +816,8 @@ def build_dispatcher(ctx: BotContext) -> Dispatcher:
 
         await run()
 
-    @owner.message(F.photo | F.document.mime_type.startswith("image/"))
+    @owner.message(F.photo)
+    @owner.message(_has_picture)
     @owner.message(_has_pdf)
     async def on_receipt_photo(message: Message, bot: Bot) -> None:
         if _has_pdf(message):
@@ -947,6 +948,15 @@ def build_dispatcher(ctx: BotContext) -> Dispatcher:
     dp.include_router(owner)
     dp.include_router(strangers)
     return dp
+
+
+def _has_picture(message: Message) -> bool:
+    file = message.document
+    if file is None:
+        return False
+    # Telegram does not know the type of the newer ones everywhere.
+    known = (file.file_name or "").lower().endswith((".jpg", ".jpeg", ".png", ".webp", ".avif"))
+    return known or (file.mime_type or "").startswith("image/")
 
 
 def _has_pdf(message: Message) -> bool:

@@ -61,7 +61,7 @@ def _look() -> bool:
 def open_photo(photo: bytes) -> Image.Image:
     """Upright and grey, no larger than useful."""
     try:
-        image = Image.open(io.BytesIO(photo), formats=("JPEG", "PNG", "WEBP"))
+        image = Image.open(io.BytesIO(photo), formats=("JPEG", "PNG", "WEBP", "AVIF"))
         if image.width * image.height > MAX_PIXELS:
             raise OcrError("the photo is too large")
         grey = ImageOps.grayscale(ImageOps.exif_transpose(image))

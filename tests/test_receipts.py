@@ -854,3 +854,20 @@ def test_tesseract_when_paddle_fails(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(ocr, "_look", lambda: False)
     with pytest.raises(ocr.OcrError):
         next(ocr.texts(picture))
+
+
+@pytest.mark.parametrize("kind", ["JPEG", "PNG", "WEBP", "AVIF"])
+def test_kinds_of_pictures(kind: str) -> None:
+    file = io.BytesIO()
+    Image.new("RGB", (300, 400), "white").save(file, kind)
+    assert ocr.open_photo(file.getvalue()).size == (300, 400)
+
+
+def test_avif_of_an_unknown_type_sent_to_the_bot(
+    conn: sqlite3.Connection, w: dict[str, int], reader: list[str]
+) -> None:
+    message = file_update().model_dump(mode="json", exclude_none=True)
+    message["message"]["document"]["file_name"] = "IMG_1.AVIF"
+    dispatcher = build_dispatcher(BotContext(conn, OWNER))
+    asyncio.run(dispatcher.feed_update(PhotoBot(), Update.model_validate(message)))
+    assert [r.status for r in receipts.unsaved(conn)] == ["queued"]
