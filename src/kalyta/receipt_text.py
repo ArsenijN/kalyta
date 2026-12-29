@@ -171,7 +171,9 @@ def _prices(goods: list[str]) -> list[tuple[int, int]]:
         if _DATE.search(line):
             continue
         if (m := _PRICE.search(line)) and (amount := _kopiyky(m[1], m[2])):
-            result.append((i, -amount if _DISCOUNT.search(line) else amount))
+            # The minus is printed right before the sum; the word may be misread.
+            minus = line[: m.start()].endswith(("-", "−")) or _DISCOUNT.search(line)
+            result.append((i, -amount if minus else amount))
     return result
 
 

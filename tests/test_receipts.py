@@ -93,6 +93,25 @@ def test_a_repeated_price_and_a_discount() -> None:
     assert [i.amount for i in found.items] == [3000, -500]
 
 
+def test_discounts_that_come_to_the_total_are_still_discounts() -> None:
+    text = """Крамниця вигадана
+Штрихкод 4820000000001
+Хліб вигаданий    32,00 А
+3НМЖКА    -16,00 А
+Булка вигадана    34,00 А
+3НМЖКА    -17,00 А
+СУМА    33,00 ГРН
+"""
+    found = read([text], now=NOW)
+    assert found.clean
+    assert [(i.name, i.amount) for i in found.items] == [
+        ("Хліб вигаданий", 3200),
+        ("Знижка", -1600),
+        ("Булка вигадана", 3400),
+        ("Знижка", -1700),
+    ]
+
+
 def test_a_number_at_the_end_of_a_name_is_not_thousands() -> None:
     text = """Крамниця вигадана
 Штрихкод 4820000000001
