@@ -4,7 +4,7 @@
 #   sudo bash ~/kalyta-src/deploy/install.sh        (deploy.sh does this for you)
 #
 # Idempotent: re-run it for every upgrade. It never overwrites /etc/kalyta.env or anything in
-# /srv/kalyta/data once they exist.
+# /srv/kalyta/data once they exist; the database is snapshotted before every upgrade.
 #
 # Layout:
 #   /srv/kalyta/app     release files (root-owned, read-only for the service)
@@ -23,6 +23,12 @@ ENV_FILE=/etc/kalyta.env
 [ "$(id -u)" -eq 0 ] || { echo "install.sh must run as root (sudo)"; exit 1; }
 command -v rsync >/dev/null || { echo "rsync is required: apt install rsync"; exit 1; }
 ls "$SRC"/dist/kalyta-*.whl >/dev/null 2>&1 || { echo "no wheel in $SRC/dist: run deploy.sh"; exit 1; }
+
+# Before anything changes, by the version installed now. No snapshot, no upgrade.
+if [ -f "$ENV_FILE" ] && [ -x /usr/local/sbin/kalyta-admin ] && [ -x "$VENV/bin/kalyta" ]; then
+    echo "== database snapshot"
+    bash "$SRC/deploy/backup.sh" deploy
+fi
 
 echo "== user and directories"
 id kalyta &>/dev/null || useradd --system --home-dir "$PREFIX" --shell /usr/sbin/nologin kalyta

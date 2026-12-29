@@ -201,9 +201,12 @@ def cmd_backup(settings: Settings, args: argparse.Namespace) -> int:
     dest = Path(args.dest)
     if dest.exists():
         raise SystemExit(f"{dest} вже існує")
+    if not settings.db_path.exists():
+        raise SystemExit(f"бази {settings.db_path} немає")
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_name(dest.name + ".partial")
-    src = _open_db(settings)
+    # As it is, not migrated: a snapshot before an upgrade must suit the version before it.
+    src = db.connect(settings.db_path)
     try:
         out = sqlite3.connect(tmp)
         try:

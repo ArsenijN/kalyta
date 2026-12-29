@@ -146,7 +146,20 @@ sudo systemctl restart kalyta                    # щоб /tithe з'явилас
 ./deploy/deploy.sh
 ```
 
-`install.sh` ідемпотентний: оновлює код і залежності, застосовує міграції БД, перезапускає сервіс. `/etc/kalyta.env` і `data/` не чіпає.
+`install.sh` ідемпотентний: оновлює код і залежності, застосовує міграції БД, перезапускає сервіс. `/etc/kalyta.env` не змінює.
+
+Перед будь-якими змінами він робить знімок бази `data/backups/deploy-<дата>-<час>.db`; якщо знімок не вдався, оновлення не починається. Зберігаються 10 останніх таких знімків, окремо від щонічних; на холодне сховище вони потрапляють під час нічного бекапу. Налаштовувати нічого не треба.
+
+Повернутися до стану перед оновленням (усе, що записано після нього, зникне; операції monobank підтягне звірка):
+
+```sh
+sudo systemctl stop kalyta kalyta-reconcile.timer kalyta-backup.timer
+sudo ls -t /srv/kalyta/data/backups/                       # вибрати знімок
+sudo rm -f /srv/kalyta/data/kalyta.db-wal /srv/kalyta/data/kalyta.db-shm
+sudo install -o kalyta -g kalyta -m 640 /srv/kalyta/data/backups/deploy-….db /srv/kalyta/data/kalyta.db
+```
+
+Далі на локальній машині перейти на попередній коміт і знову запустити `./deploy/deploy.sh`: стара версія не відкриє базу, оновлену новою, а нова оновить знімок ще раз. Сервіс і таймери запустяться самі.
 
 ## Діагностика
 
