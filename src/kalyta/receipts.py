@@ -15,7 +15,7 @@ from dataclasses import dataclass
 
 from kalyta import ocr, receipt_text
 from kalyta.db import transaction
-from kalyta.ledger import FUND_CURRENCY, LedgerError
+from kalyta.ledger import FUND_CURRENCY, LedgerError, rename_transaction
 from kalyta.receipt_text import Item, Receipt
 from kalyta.wallet import add_entry, wallet
 
@@ -37,7 +37,8 @@ class StoredReceipt:
     total: int | None
     printed_at: int | None
     exact_time: bool
-    shop: str | None
+    title: str | None  # the owner's name for it while the payment is not known
+    shop: str | None  # that one, or the payment's, or as printed
     qr: str | None
     error: str | None
     message_id: int | None
@@ -67,7 +68,9 @@ class MismatchError(LedgerError):
 def load(conn: sqlite3.Connection, receipt_id: int) -> StoredReceipt | None:
     r = conn.execute(
         "SELECT r.id, r.txn_id, r.status, coalesce(-t.amount, r.total) AS total, r.printed_at,"
-        " r.exact_time, r.shop, r.qr, r.error, r.message_id, r.created_at"
+        " r.exact_time, r.title,"
+        " coalesce(r.title, nullif(t.shown, ''), r.shop) AS shop, r.qr,"
+        " r.error, r.message_id, r.created_at"
         " FROM receipt r LEFT JOIN txn t ON t.id = r.txn_id WHERE r.id = ?",
         (receipt_id,),
     ).fetchone()
@@ -92,6 +95,29 @@ def unsaved(conn: sqlite3.Connection) -> list[StoredReceipt]:
     """Waiting to be read or checked, latest first."""
     ids = conn.execute("SELECT id FROM receipt WHERE status <> 'saved' ORDER BY id DESC").fetchall()
     return [r for (i,) in ids if (r := load(conn, i)) is not None]
+
+
+def name(conn: sqlite3.Connection, receipt: StoredReceipt) -> str | None:
+    """What to call it: the bank knows the shop better than the photo does."""
+    if receipt.txn_id is None and receipt.title is None:
+        found = matches(conn, receipt)
+        if len(found) == 1:
+            shown = conn.execute("SELECT shown FROM txn WHERE id = ?", found).fetchone()[0]
+            return shown or receipt.shop
+    return receipt.shop
+
+
+def rename(conn: sqlite3.Connection, receipt_id: int, title: str) -> None:
+    """The payment's name when it is known; else it is kept until then. Empty: no own name."""
+    with transaction(conn):
+        receipt = load(conn, receipt_id)
+        if receipt is None:
+            raise LedgerError(f"receipt {receipt_id} does not exist")
+        own = " ".join(title.split()) or None
+        if receipt.txn_id is not None:
+            rename_transaction(conn, receipt.txn_id, title)
+            own = None
+        conn.execute("UPDATE receipt SET title = ? WHERE id = ?", (own, receipt_id))
 
 
 def _expense(conn: sqlite3.Connection, txn_id: int) -> sqlite3.Row:
@@ -247,6 +273,8 @@ def save(
             # Printed before the wallet was opened: not its cash; add_entry refuses it.
             at = receipt.printed_at or receipt.created_at
             txn_id = add_entry(conn, -come_to, receipt.shop or "Готівка", time=at)
+        elif receipt.title is not None:
+            rename_transaction(conn, txn_id, receipt.title)
         missing = -_expense(conn, txn_id)["amount"] - come_to
         if missing and not anyway:
             raise MismatchError(missing)
@@ -255,7 +283,8 @@ def save(
         ).fetchone():
             raise LedgerError("the payment has another receipt")
         conn.execute(
-            "UPDATE receipt SET txn_id = ?, status = 'saved', photo = NULL, error = NULL"
+            "UPDATE receipt SET txn_id = ?, status = 'saved', photo = NULL, error = NULL,"
+            " title = NULL"
             " WHERE id = ?",
             (txn_id, receipt_id),
         )

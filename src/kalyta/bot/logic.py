@@ -46,6 +46,7 @@ from kalyta.ledger import (
 )
 from kalyta.money import format_money, parse_amount
 from kalyta.receipts import StoredReceipt, matches
+from kalyta.receipts import name as receipt_name
 from kalyta.settlements import (
     TRANSFER_MCC,
     Settlement,
@@ -111,6 +112,7 @@ class TxnView:
     draft_note: str | None = None  # the owner's note, written before allocating
     counterparty: str | None = None  # when the description does not name them
     balance: int | None = None  # on the account right after it, as the bank reported
+    original: str | None = None  # the bank's description when the owner gave another
     bought: tuple[str, ...] = ()  # items of its receipt, once the owner saved it
 
 
@@ -253,7 +255,8 @@ def hide_stale(conn: sqlite3.Connection, before: int | None) -> None:
 
 def load_txn(conn: sqlite3.Connection, txn_id: int) -> TxnView | None:
     row = conn.execute(
-        "SELECT t.id, a.name AS account_name, a.is_jar, t.time, t.description, t.amount, t.mcc,"
+        "SELECT t.id, a.name AS account_name, a.is_jar, t.time, t.description, t.title, t.shown,"
+        " t.amount, t.mcc,"
         " t.hold, t.comment, t.draft_note, t.counter_name, t.balance,"
         " (SELECT pa.name FROM txn_link l JOIN txn p"
         "    ON p.id = CASE WHEN l.out_txn_id = t.id THEN l.in_txn_id ELSE l.out_txn_id END"
@@ -294,7 +297,8 @@ def load_txn(conn: sqlite3.Connection, txn_id: int) -> TxnView | None:
         account_name=row["account_name"],
         is_jar=bool(row["is_jar"]),
         time=row["time"],
-        description=row["description"],
+        description=row["shown"],
+        original=None if row["title"] is None else row["description"],
         amount=row["amount"],
         hold=bool(row["hold"]),
         comment=row["comment"],
@@ -304,7 +308,7 @@ def load_txn(conn: sqlite3.Connection, txn_id: int) -> TxnView | None:
         partner_description=row["partner_description"],
         draft_note=row["draft_note"],
         balance=row["balance"],
-        counterparty=_counterparty(row["counter_name"], row["description"]),
+        counterparty=_counterparty(row["counter_name"], row["shown"]),
         allocations=allocations,
         settlements=tuple(settlements(conn, fund_ids=settlement_funds)) if settlement_funds else (),
         suggested_category=_suggested_name(conn, txn_id)
@@ -466,8 +470,8 @@ def render_receipt(conn: sqlite3.Connection, receipt: StoredReceipt) -> str:
     if receipt.status == "failed":
         return f"⚠️ {receipt.error} Якщо надсилали стисненим — надішліть файлом."
     head = ["🧾"]
-    if receipt.shop:
-        head.append(f"<b>{html.escape(receipt.shop)}</b>")
+    if shop := receipt_name(conn, receipt):
+        head.append(f"<b>{html.escape(shop)}</b>")
     if receipt.printed_at:
         head.append(moment(receipt.printed_at))
     lines = [" ".join(head)]
@@ -1185,7 +1189,7 @@ def month_category(
 ) -> list[CategoryEntry]:
     """The parts behind one line of ``month_totals``, latest first."""
     rows = conn.execute(
-        "SELECT t.id AS txn_id, al.id AS part, t.time, t.description, al.note, al.amount"
+        "SELECT t.id AS txn_id, al.id AS part, t.time, t.shown AS description, al.note, al.amount"
         + MINE
         + f" AND al.amount {'>' if income else '<'} 0 AND al.category_id IS ?"
         " ORDER BY t.time DESC, al.id DESC",
@@ -1218,6 +1222,7 @@ def find_report(conn: sqlite3.Connection, query: str, *, limit: int = 15) -> str
         "SELECT t.id, t.time, t.amount, t.description, coalesce(t.comment, '') AS comment,"
         " coalesce((SELECT group_concat(coalesce(al.note, ''), ' ') FROM allocation al"
         "           WHERE al.txn_id = t.id), '') || ' ' || coalesce(t.draft_note, '')"
+        " || ' ' || coalesce(t.title, '')"
         " || ' ' || coalesce((SELECT group_concat(i.name, ' ') FROM receipt_item i"
         "   JOIN receipt r ON r.id = i.receipt_id WHERE r.txn_id = t.id), '') AS notes"
         " FROM txn t ORDER BY t.time DESC, t.id DESC"
@@ -1263,7 +1268,7 @@ def settlement_events(
     fund_id = settlement_fund(conn, person_id)
     (state,) = settlements(conn, fund_ids={fund_id})
     rows = conn.execute(
-        "SELECT t.time AS time, al.amount AS amount, t.description AS what, al.note AS note,"
+        "SELECT t.time AS time, al.amount AS amount, t.shown AS what, al.note AS note,"
         "       t.id AS txn_id"
         " FROM allocation al JOIN txn t ON t.id = al.txn_id WHERE al.fund_id = ?"
         " UNION ALL"
@@ -1326,7 +1331,7 @@ def fund_events(conn: sqlite3.Connection, fund_id: int, *, now: int) -> tuple[in
     ).fetchone()[0]
     days = todo_days(conn)
     rows = conn.execute(
-        "SELECT t.id AS txn_id, t.time, al.amount, t.description AS what, al.note,"
+        "SELECT t.id AS txn_id, t.time, al.amount, t.shown AS what, al.note,"
         "       c.name AS category, 0 AS undecided, al.id AS seq"
         " FROM allocation al JOIN txn t ON t.id = al.txn_id"
         " LEFT JOIN category c ON c.id = al.category_id WHERE al.fund_id = :fund"
@@ -1335,7 +1340,7 @@ def fund_events(conn: sqlite3.Connection, fund_id: int, *, now: int) -> tuple[in
         "        'Між фондами', note, NULL, 0, id"
         " FROM fund_transfer WHERE :fund IN (from_fund_id, to_fund_id)"
         " UNION ALL"
-        " SELECT t.id, t.time, t.amount, t.description, t.draft_note, NULL, 1, t.id"
+        " SELECT t.id, t.time, t.amount, t.shown, t.draft_note, NULL, 1, t.id"
         " FROM txn t JOIN account a ON a.id = t.account_id"
         " WHERE a.fund_id = :fund AND t.cancelled_at IS NULL AND t.time < :stale"
         "   AND NOT EXISTS (SELECT 1 FROM allocation al WHERE al.txn_id = t.id)"
@@ -1354,7 +1359,7 @@ def fund_events(conn: sqlite3.Connection, fund_id: int, *, now: int) -> tuple[in
         FundEvent(p["id"], p["time"], folded.pop(p["id"]), p["what"], "на банки", None, False)
         for p in (
             conn.execute(
-                "SELECT id, time, description AS what FROM txn WHERE id = ?", (parent,)
+                "SELECT id, time, shown AS what FROM txn WHERE id = ?", (parent,)
             ).fetchone()
             for parent in set(folded) - here
         )

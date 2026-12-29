@@ -420,6 +420,34 @@ def test_comment_and_category_go_with_the_fund(conn: sqlite3.Connection, w: dict
     run(conn, scenario)
 
 
+def test_a_payment_is_renamed(conn: sqlite3.Connection, w: dict[str, int]) -> None:
+    paid = op(conn, w["card"], "a1", T0, -5_000, description="VYHADANYI 12")
+    logic.allocate_whole(conn, paid, w["personal"])
+    url = f"/api/txns/{paid}/name"
+    told: list[int] = []
+
+    async def scenario(client: TestClient) -> None:
+        renamed = {"name": "Моя крамниця", "original": "VYHADANYI 12"}
+        assert await post(client, url, {"name": " Моя  крамниця "}) == renamed
+        # The bank sends the operation again (a hold settles): the name stays.
+        op(conn, w["card"], "a1", T0, -5_000, description="VYHADANYI 12", hold=False, mcc=5411)
+        shown = (await get(client, f"/api/txns/{paid}"))["txn"]
+        assert (shown["description"], shown["original"]) == ("Моя крамниця", "VYHADANYI 12")
+        for q in ("крамниця", "vyhadanyi"):  # found by both
+            assert (await get(client, f"/api/txns?q={q}"))["total"] == 1
+            assert "Моя крамниця" in logic.find_report(conn, q)
+        raw = conn.execute("SELECT description FROM txn WHERE id = ?", (paid,)).fetchone()[0]
+        assert raw == "VYHADANYI 12"  # what categories are learnt from
+        await post(client, url, {"name": "я" * 101}, status=400)
+        await post(client, url, {}, status=400)
+        await post(client, "/api/txns/99999/name", {"name": "x"}, status=404)
+        await post(client, "/api/receipts/99999/name", {"name": "x"}, status=404)
+        assert await post(client, url, {"name": ""}) == {"name": "VYHADANYI 12", "original": None}
+
+    run(conn, scenario, changed=told)
+    assert told == [paid, paid]
+
+
 def test_note_is_kept_before_allocating(conn: sqlite3.Connection, w: dict[str, int]) -> None:
     whole = op(conn, w["card"], "a1", T0, -63_500)
     split = op(conn, w["card"], "a2", T0 + 60, -10_000)

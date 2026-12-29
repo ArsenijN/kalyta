@@ -841,6 +841,46 @@ async function shrink(file) {
   }
 }
 
+// The heading of a payment or a receipt, with a button to call it otherwise.
+// "original" is the name before that: null when it was not changed, '' when unknown.
+function renamable({ name, original, path, icon = '', fallback }) {
+  const box = h('div', { class: 'renamable' });
+  const heading = h('span', { class: 'desc' }); // always the same one: titleOnScroll watches it
+  const draw = () => {
+    heading.textContent = icon + (name || fallback);
+    box.replaceChildren(
+      h('div', { class: 'title' }, heading,
+        h('button', { class: 'rename', 'aria-label': 'Змінити назву', onclick: edit }, '✏️')),
+      original ? h('div', { class: 'muted small' }, `Початкова назва: ${original}`) : '');
+    const bar = document.querySelector('.navbar .title');
+    if (bar && box.isConnected) bar.textContent = heading.textContent;
+  };
+  function edit() {
+    const input = h('input', { value: name || '', maxlength: 100, enterkeyhint: 'done', 'aria-label': 'Нова назва' });
+    const send = async (value) => {
+      for (const b of box.querySelectorAll('button')) b.disabled = true;
+      try {
+        ({ name, original } = await api(path, { name: value }));
+        haptic('success');
+        toast('✓ Назву змінено');
+        draw();
+      } catch (e) {
+        haptic('error');
+        toast('⚠️ ' + e.message);
+        for (const b of box.querySelectorAll('button')) b.disabled = false;
+      }
+    };
+    input.addEventListener('keydown', (e) => { if (e.key === 'Enter') send(input.value); });
+    box.replaceChildren(input, h('div', { class: 'chips' },
+      h('button', { class: 'chip on', onclick: () => send(input.value) }, 'Зберегти назву'),
+      original === null ? '' : h('button', { class: 'chip', onclick: () => send('') }, original ? `Повернути «${original}»` : 'Повернути як було'),
+      h('button', { class: 'chip', onclick: draw }, 'Скасувати')));
+    input.focus();
+  }
+  draw();
+  return box;
+}
+
 // Buttons to photograph a receipt (or choose a photo) and to scan its QR code.
 // "query" says what it belongs to: a payment, a receipt already here, or nothing yet.
 function receiptButtons(query, { txn, scan = true, label = '📷 Фото чека', reopen = false } = {}) {
@@ -920,7 +960,10 @@ SCREENS.receipt = async (screen) => {
   const data = await api('receipts/' + screen.id);
   const r = data.receipt;
   const hero = h('div', { class: 'hero' },
-    h('div', { class: 'desc' }, '🧾 ' + (r.shop || 'Чек')),
+    renamable({
+      name: r.shop, icon: '🧾 ', fallback: 'Чек', path: `receipts/${r.id}/name`,
+      original: r.txn_id && data.payments.length ? data.payments[0].original : r.title && '',
+    }),
     r.total === null ? null : h('div', { class: 'amount' }, money(r.total)),
     r.printed_at ? h('div', { class: 'muted small' }, when(r.printed_at)) : null);
   const drop = asksTwice(r.status === 'saved' ? 'Прибрати чек із платежу' : 'Видалити чек', () => 'Точно видалити?', async () => {
@@ -1413,7 +1456,9 @@ function txnScreen(data, screen) {
   const fromStatement = under && under.kind === 'statement';
   const parts = [
     h('div', { class: 'hero' },
-      h('div', { class: 'desc' }, t.description || t.counterparty || 'Без назви'),
+      renamable({
+        name: t.description, original: t.original, fallback: t.counterparty || 'Без назви', path: `txns/${t.id}/name`,
+      }),
       t.description && t.counterparty
         ? h('div', { class: 'muted small' }, `${t.amount > 0 ? 'Від' : 'Кому'}: ${t.counterparty}`)
         : null,

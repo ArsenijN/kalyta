@@ -570,7 +570,7 @@ def test_xml_replaces_what_was_read_from_the_photo(
     send_file(conn)
     after = stored(conn, receipt_id)
     assert (after.status, after.txn_id, after.items) == ("read", paid, BOUGHT)
-    assert after.shop == "ВИГАДАНИЙ МАГАЗИН"
+    assert after.shop == "Магазин Колосок"  # as the bank calls it
     assert conn.execute("SELECT count(*) FROM receipt").fetchone()[0] == 1
 
 
@@ -585,6 +585,41 @@ def test_xml_in_reply_to_a_payment(conn: sqlite3.Connection, w: dict[str, int]) 
     assert receipts.unsaved(conn) == []
     send_file(conn, reply_to=77)
     assert [r.txn_id for r in receipts.unsaved(conn)] == [paid]
+
+
+# --- names -------------------------------------------------------------------------
+
+
+def test_a_receipt_is_called_as_its_payment(
+    conn: sqlite3.Connection, w: dict[str, int], reader: list[str]
+) -> None:
+    receipt_id = receipts.add_photo(conn, b"photo")
+    read_all(conn)
+    assert receipts.name(conn, stored(conn, receipt_id)) == "ВИГАДАНИЙ МАГАЗИН"
+    paid = op(conn, w["card"], "p", T0, -15050, description="VYHADANYI 12")
+    receipt = stored(conn, receipt_id)
+    assert receipts.name(conn, receipt) == "VYHADANYI 12"
+    assert "VYHADANYI 12" in logic.render_receipt(conn, receipt)
+    receipts.rename(conn, receipt_id, " Мій  магазин ")  # before the payment is confirmed
+    assert receipts.name(conn, stored(conn, receipt_id)) == "Мій магазин"
+    receipts.save(conn, receipt_id, receipt.items, txn_id=paid)
+    view = logic.load_txn(conn, paid)
+    assert view is not None and (view.description, view.original) == ("Мій магазин", "VYHADANYI 12")
+    assert stored(conn, receipt_id).shop == "Мій магазин"
+    receipts.rename(conn, receipt_id, "")  # now the payment is renamed
+    assert stored(conn, receipt_id).shop == "VYHADANYI 12"
+
+
+def test_a_name_given_to_a_cash_purchase(
+    conn: sqlite3.Connection, w: dict[str, int], reader: list[str]
+) -> None:
+    wallet.open_wallet(conn, 100_000, now=T0 - 86400)
+    receipt_id = receipts.add_photo(conn, b"photo")
+    read_all(conn)
+    receipts.rename(conn, receipt_id, "Ринок")
+    paid = receipts.save(conn, receipt_id, stored(conn, receipt_id).items)
+    view = logic.load_txn(conn, paid)
+    assert view is not None and view.description == "Ринок"
 
 
 # --- the real thing ----------------------------------------------------------------

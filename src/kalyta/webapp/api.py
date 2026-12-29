@@ -44,6 +44,7 @@ from kalyta.ledger import (
     CategoryKind,
     LedgerError,
     get_or_create_person,
+    rename_transaction,
     save_draft_note,
 )
 from kalyta.local_model import LocalModel, ModelError, ModelRefusedError
@@ -106,6 +107,7 @@ def add_routes(app: web.Application, webapp: WebApp) -> None:
     r.add_get("/api/txns/{id:\\d+}", _api(_txn))
     r.add_get("/api/txns/{id:\\d+}/around", _api(_around))
     r.add_post("/api/txns/{id:\\d+}/allocate", _api(_allocate))
+    r.add_post("/api/txns/{id:\\d+}/name", _api(_rename))
     r.add_post("/api/txns/{id:\\d+}/suggest", _api(_suggest))
     r.add_post("/api/txns/{id:\\d+}/cash", _api(_cash))
     r.add_get("/api/wallet", _api(_wallet))
@@ -116,6 +118,7 @@ def add_routes(app: web.Application, webapp: WebApp) -> None:
     r.add_post("/api/receipts/qr", _api(_receipt_qr))
     r.add_get("/api/receipts/{id:\\d+}", _api(_receipt))
     r.add_post("/api/receipts/{id:\\d+}", _api(_save_receipt))
+    r.add_post("/api/receipts/{id:\\d+}/name", _api(_rename_receipt))
     r.add_get("/api/categories", _api(_categories))
     r.add_post("/api/categories/{id:\\d+}", _api(_change_category))
     r.add_post("/api/stale", _api(_hide_stale))
@@ -278,7 +281,8 @@ _LISTED = (
 )
 # Everything a search looks in.
 _TEXTS = (
-    "t.description || ' ' || coalesce(t.comment, '') || ' ' || coalesce(t.draft_note, '')"
+    "t.description || ' ' || coalesce(t.title, '') || ' ' || coalesce(t.comment, '')"
+    " || ' ' || coalesce(t.draft_note, '')"
     " || ' ' || coalesce((SELECT group_concat(al.note, ' ') FROM allocation al"
     "                     WHERE al.txn_id = t.id), '')"
     " || ' ' || coalesce((SELECT p.description FROM txn_link l JOIN txn p ON p.id ="
@@ -401,7 +405,7 @@ async def _txn(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any]
         "errand": None if sent is None else asdict(sent),
         "receipt": None
         if (receipt := receipts.of_payment(conn, view.id)) is None
-        else _receipt_json(receipt),
+        else _receipt_json(conn, receipt),
     }
 
 
@@ -477,6 +481,40 @@ async def _allocate(request: web.Request, conn: sqlite3.Connection) -> dict[str,
     updated = logic.load_txn(conn, view.id)
     assert updated is not None
     return {"txn": _txn_json(updated), "text": logic.allocation_text(conn, view.id)}
+
+
+async def _rename(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:
+    """Body {"name": "..."}; an empty one brings back what the bank said."""
+    view = _load(conn, request)
+    rename_transaction(conn, view.id, _new_name(await _json(request)))
+    request.app[WEBAPP_KEY].on_allocated(view.id)
+    view = _load(conn, request)
+    return {"name": view.description, "original": view.original}
+
+
+async def _rename_receipt(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:
+    """The same for a receipt; one of a known payment shares its name."""
+    receipt_id = int(request.match_info["id"])
+    name = _new_name(await _json(request))
+    try:
+        receipts.rename(conn, receipt_id, name)
+    except LedgerError:
+        raise ApiError(404, "Цього чека вже немає") from None
+    receipt = receipts.load(conn, receipt_id)
+    assert receipt is not None
+    if receipt.txn_id is None:
+        return {"name": receipts.name(conn, receipt), "original": receipt.title and ""}
+    request.app[WEBAPP_KEY].on_allocated(receipt.txn_id)
+    view = logic.load_txn(conn, receipt.txn_id)
+    assert view is not None
+    return {"name": view.description, "original": view.original}
+
+
+def _new_name(body: dict[str, Any]) -> str:
+    name = _short(body, "name")
+    if name is None or len(name) > receipt_text.MAX_NAME:
+        raise ApiError(400, f"Потрібна назва, до {receipt_text.MAX_NAME} символів")
+    return name
 
 
 async def _cash(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:
@@ -587,17 +625,18 @@ async def _ask(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any]
     return asdict(found)
 
 
-def _receipt_json(receipt: receipts.StoredReceipt) -> dict[str, Any]:
-    keys = ("id", "txn_id", "status", "total", "printed_at", "exact_time", "shop", "qr", "error")
+def _receipt_json(conn: sqlite3.Connection, receipt: receipts.StoredReceipt) -> dict[str, Any]:
+    keys = ("id", "txn_id", "status", "total", "printed_at", "exact_time", "title", "qr", "error")
     return {
         **{key: getattr(receipt, key) for key in keys},
+        "shop": receipts.name(conn, receipt),
         "items": [asdict(i) for i in receipt.items],
     }
 
 
 async def _receipts(_: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:
     """Receipts still to be read or checked."""
-    return {"items": [_receipt_json(r) for r in receipts.unsaved(conn)]}
+    return {"items": [_receipt_json(conn, r) for r in receipts.unsaved(conn)]}
 
 
 async def _receipt(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:
@@ -611,7 +650,7 @@ async def _receipt(request: web.Request, conn: sqlite3.Connection) -> dict[str, 
     cash = wallet.wallet(conn)
     at = receipt.printed_at
     return {
-        "receipt": _receipt_json(receipt),
+        "receipt": _receipt_json(conn, receipt),
         "payments": [_txn_json(v) for v in views if v is not None],
         # Not on a card: it can be written down as paid out of the wallet.
         "cash": not fixed and cash is not None and (at is None or at >= cash.since),
@@ -1072,6 +1111,7 @@ def _txn_json(view: logic.TxnView) -> dict[str, Any]:
         "time": view.time,
         "amount": view.amount,
         "description": view.description,
+        "original": view.original,
         "account": view.account_name,
         "balance": view.balance,
         "jar": view.is_jar,

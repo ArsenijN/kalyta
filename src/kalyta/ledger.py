@@ -389,3 +389,13 @@ def set_account_fund(conn: sqlite3.Connection, account_id: int, fund_id: int) ->
             )
         _require_open_fund(conn, fund_id)
         conn.execute("UPDATE account SET fund_id = ? WHERE id = ?", (fund_id, account_id))
+
+
+def rename_transaction(conn: sqlite3.Connection, txn_id: int, name: str) -> None:
+    """Show an operation under the owner's name; an empty one brings the bank's back."""
+    changed = conn.execute(
+        "UPDATE txn SET title = nullif(nullif(?, ''), description) WHERE id = ?",
+        (" ".join(name.split()), txn_id),
+    )
+    if not changed.rowcount:
+        raise LedgerError(f"transaction {txn_id} does not exist")

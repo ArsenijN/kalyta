@@ -241,7 +241,8 @@ def skipped(
 ) -> list[Skipped]:
     """Every income in [since, until) that ``incomes`` leaves out; latest first."""
     rows = conn.execute(
-        "SELECT t.id AS txn_id, t.time, t.description, coalesce(al.amount, t.amount) AS amount,"
+        "SELECT t.id AS txn_id, t.time, t.shown AS description,"
+        " coalesce(al.amount, t.amount) AS amount,"
         " CASE WHEN al.id IS NULL THEN 'undecided'"
         "      WHEN f.is_settlement = 1 OR f.owner_id <> :me THEN 'held'"
         "      WHEN c.id IS NULL THEN 'no category'"
@@ -274,7 +275,7 @@ def share(cfg: DeductionConfig, income: int) -> int:
 
 def _entries(conn: sqlite3.Connection, query: str, args: tuple[int, ...]) -> list[Entry]:
     rows = conn.execute(
-        "SELECT t.id, t.time, t.description, al.note, abs(al.amount) AS amount"
+        "SELECT t.id, t.time, t.shown AS description, al.note, abs(al.amount) AS amount"
         + query
         + " ORDER BY t.time DESC, al.id DESC",
         args,

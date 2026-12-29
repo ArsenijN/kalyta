@@ -274,8 +274,10 @@ def _decided(
 ) -> list[_Part]:
     """Parts of the owner's own money, as in the monthly report."""
     rows = conn.execute(
-        "SELECT t.id, t.time, al.amount, t.description, coalesce(c.name, 'Без категорії') AS name,"
-        " t.description || ' ' || coalesce(t.comment, '') || ' ' || coalesce(al.note, '') AS texts,"
+        "SELECT t.id, t.time, al.amount, t.shown AS description,"
+        " coalesce(c.name, 'Без категорії') AS name,"
+        " t.description || ' ' || coalesce(t.title, '') || ' ' || coalesce(t.comment, '')"
+        " || ' ' || coalesce(al.note, '') AS texts,"
         + _BOUGHT
         + logic.MINE
         + f" AND al.amount {'>' if income else '<'} 0 AND (? IS NULL OR c.name = ?)",
@@ -292,10 +294,9 @@ def _undecided(
     conn: sqlite3.Connection, start: int, end: int, *, income: bool, words: str | None
 ) -> list[_Part]:
     rows = conn.execute(
-        "SELECT t.id, t.time, t.amount, t.description, t.description || ' '"
-        " || coalesce(t.comment, '') || ' ' || coalesce(t.draft_note, '') AS texts,"
-        + _BOUGHT
-        + " FROM txn t"
+        "SELECT t.id, t.time, t.amount, t.shown AS description, t.description || ' '"
+        " || coalesce(t.title, '') || ' ' || coalesce(t.comment, '')"
+        " || ' ' || coalesce(t.draft_note, '') AS texts," + _BOUGHT + " FROM txn t"
         " JOIN account a ON a.id = t.account_id"
         " WHERE t.time >= ? AND t.time < ? AND t.cancelled_at IS NULL AND a.currency_code = ?"
         f"  AND t.amount {'>' if income else '<'} 0"

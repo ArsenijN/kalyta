@@ -177,7 +177,8 @@ _BOUGHT = (
 
 def question(conn: sqlite3.Connection, txn_id: int) -> Question:
     row = conn.execute(
-        "SELECT time, description, comment, draft_note, counter_name, amount FROM txn WHERE id = ?",
+        "SELECT time, description, title, comment, draft_note, counter_name, amount"
+        " FROM txn WHERE id = ?",
         (txn_id,),
     ).fetchone()
     income = row["amount"] > 0
@@ -186,6 +187,7 @@ def question(conn: sqlite3.Connection, txn_id: int) -> Question:
     own = personal_fund(conn)
     operation = {
         "опис": _cut(row["description"]),
+        "назва від власника": _cut(row["title"]),
         "коментар": _cut(row["comment"]),
         "примітка власника": _cut(row["draft_note"]),
         "контрагент": _cut(row["counter_name"]),
