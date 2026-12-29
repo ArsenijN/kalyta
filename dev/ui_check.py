@@ -33,7 +33,7 @@ from fake_mono import TOKEN, FakeMono
 from PIL import Image
 from playwright.sync_api import Page, sync_playwright
 
-from kalyta.llm import LocalModel
+from kalyta.local_model import LocalModel
 
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "dev" / "out"

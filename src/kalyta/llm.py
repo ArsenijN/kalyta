@@ -2,8 +2,7 @@
 
 The model only suggests a fund and a category out of the existing ones; the
 answer is checked against them, and nothing is allocated until the owner says
-so. It sees descriptions, comments and the owner's earlier decisions, so the
-address must be a machine the owner trusts. Off unless LMSTUDIO_URL is set.
+so. It sees descriptions, comments and the owner's earlier decisions.
 """
 
 from __future__ import annotations
@@ -14,10 +13,9 @@ import sqlite3
 from dataclasses import dataclass
 from typing import Any
 
-import httpx
-
 from kalyta.categories import categories, get_category, suggest_category
 from kalyta.ledger import CategoryKind, personal_fund
+from kalyta.local_model import LocalModel, ModelAnswerError, complete, completion
 from kalyta.settlements import TRANSFER_MCC, errand
 
 EXAMPLES = 60  # earlier decisions shown to the model: a small context is enough
@@ -25,32 +23,6 @@ MAX_FIELD = 120  # characters of a description or comment
 VERSION = 1  # of the question: a new one makes the kept answers out of date
 NEIGHBOURS = 3  # payments shown on each side
 NEAR = 24 * 3600
-TIMEOUT = 120.0  # the model may have to be loaded first
-
-
-class ModelError(RuntimeError):
-    """The model did not give a usable answer."""
-
-
-class ModelAnswerError(ModelError):
-    """It answered, but not what was asked for; asking again gives the same."""
-
-
-class ModelRefusedError(ModelError):
-    """The server is there but would not do it, e.g. no model is loaded or named."""
-
-    def __init__(self, status: int, reason: str) -> None:
-        super().__init__(f"the model server answered {status}: {reason}")
-        self.status = status
-        self.reason = reason
-
-
-@dataclass(frozen=True, slots=True)
-class LocalModel:
-    url: str
-    model: str = ""
-    api_key: str = ""
-    transport: httpx.AsyncBaseTransport | None = None  # for tests
 
 
 @dataclass(frozen=True, slots=True)
@@ -261,46 +233,6 @@ def request_body(conn: sqlite3.Connection, txn_id: int, model: str = "") -> dict
         "additionalProperties": False,
     }
     return completion("suggestion", prompt, schema, model)
-
-
-def completion(
-    name: str, content: str | list[dict[str, Any]], schema: dict[str, Any], model: str
-) -> dict[str, Any]:
-    body: dict[str, Any] = {
-        "messages": [{"role": "user", "content": content}],
-        "temperature": 0,
-        "max_tokens": 1000,  # some models think before they answer
-        "response_format": {
-            "type": "json_schema",
-            "json_schema": {"name": name, "strict": True, "schema": schema},
-        },
-    }
-    return {**body, "model": model} if model else body
-
-
-def _reason(response: httpx.Response) -> str:
-    try:
-        message = response.json()["error"]["message"]
-    except (ValueError, KeyError, TypeError):
-        return "no details"
-    return _cut(message) if isinstance(message, str) else "no details"
-
-
-async def complete(llm: LocalModel, body: dict[str, Any], *, timeout: float = TIMEOUT) -> Any:
-    """The model's answer, parsed; whether it fits the schema is for the caller to check."""
-    headers = {"Authorization": f"Bearer {llm.api_key}"} if llm.api_key else {}
-    limits = httpx.Timeout(timeout, connect=5.0)
-    try:
-        async with httpx.AsyncClient(timeout=limits, transport=llm.transport) as http:
-            response = await http.post(f"{llm.url}/v1/chat/completions", json=body, headers=headers)
-    except httpx.HTTPError as exc:
-        raise ModelError(f"the model is unreachable: {type(exc).__name__}") from exc
-    if response.status_code != 200:
-        raise ModelRefusedError(response.status_code, _reason(response))
-    try:
-        return json.loads(response.json()["choices"][0]["message"]["content"])
-    except (ValueError, KeyError, IndexError, TypeError) as exc:
-        raise ModelAnswerError("the model's answer is not what was asked for") from exc
 
 
 async def suggest(conn: sqlite3.Connection, llm: LocalModel, txn_id: int) -> Suggestion:

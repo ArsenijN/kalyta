@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from kalyta.llm import LocalModel
+from kalyta.local_model import CONTEXT, LocalModel
 from kalyta.mono import MonoClient
 from kalyta.mono.client import BASE_URL, SharedRateLimiter
 
@@ -34,6 +34,7 @@ class Settings:
     lmstudio_url: str = ""
     lmstudio_model: str = ""
     lmstudio_api_key: str = ""
+    lmstudio_context: int = CONTEXT  # 0: LM Studio loads the model its own way
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -54,6 +55,10 @@ class Settings:
         if owner_text and not owner_text.lstrip("-").isdigit():
             raise ConfigError(f"TG_OWNER_ID must be a Telegram user id, got {owner_text!r}")
 
+        context = get("LMSTUDIO_CONTEXT", str(CONTEXT))
+        if not context.isdecimal() or 0 < int(context) < 2048:
+            raise ConfigError(f"LMSTUDIO_CONTEXT must be 0 or at least 2048, got {context!r}")
+
         return cls(
             tg_bot_token=get("TG_BOT_TOKEN"),
             tg_owner_id=int(owner_text) if owner_text else None,
@@ -67,12 +72,15 @@ class Settings:
             lmstudio_url=get("LMSTUDIO_URL").rstrip("/"),
             lmstudio_model=get("LMSTUDIO_MODEL"),
             lmstudio_api_key=get("LMSTUDIO_API_KEY"),
+            lmstudio_context=int(context),
         )
 
     def local_model(self) -> LocalModel | None:
         if not self.lmstudio_url:
             return None
-        return LocalModel(self.lmstudio_url, self.lmstudio_model, self.lmstudio_api_key)
+        return LocalModel(
+            self.lmstudio_url, self.lmstudio_model, self.lmstudio_api_key, self.lmstudio_context
+        )
 
     def mono_client(self) -> MonoClient:
         # The limit is monobank's; a stand-in for development does not need it.

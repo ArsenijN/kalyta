@@ -463,6 +463,7 @@ async def cmd_serve(settings: Settings, _: argparse.Namespace) -> int:
         receipt_read,
         run_polling,
     )
+    from kalyta.local_model import unload_loop
     from kalyta.receipts import receipt_loop
     from kalyta.suggestions import suggestion_loop
     from kalyta.webapp.api import WebApp
@@ -473,6 +474,7 @@ async def cmd_serve(settings: Settings, _: argparse.Namespace) -> int:
     import_wake = asyncio.Event()
     start_import = import_wake.set if settings.mono_token else None
     receipt_wake = asyncio.Event()
+    llm = settings.local_model()
     ctx = BotContext(
         conn,
         settings.tg_owner_id,
@@ -490,7 +492,7 @@ async def cmd_serve(settings: Settings, _: argparse.Namespace) -> int:
             settings.tg_owner_id,
             on_allocated=app_listener(bot, ctx) if bot is not None else lambda _: None,
             start_import=start_import,
-            llm=settings.local_model(),
+            llm=llm,
             on_receipt=receipt_wake.set,
         ),
     )
@@ -531,7 +533,8 @@ async def cmd_serve(settings: Settings, _: argparse.Namespace) -> int:
 
         tasks.append(asyncio.create_task(receipt_loop(conn, receipt_wake, receipt_ready)))
 
-        if (llm := settings.local_model()) is not None:
+        if llm is not None:
+            tasks.append(asyncio.create_task(unload_loop(llm)))
             tasks.append(asyncio.create_task(suggestion_loop(conn, llm)))
 
         stop = asyncio.Event()

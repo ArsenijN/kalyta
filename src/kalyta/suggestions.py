@@ -13,14 +13,8 @@ import sqlite3
 from collections.abc import Awaitable, Callable
 
 from kalyta.bot import logic
-from kalyta.llm import (
-    LocalModel,
-    ModelAnswerError,
-    ModelError,
-    Suggestion,
-    question,
-    suggest,
-)
+from kalyta.llm import Suggestion, question, suggest
+from kalyta.local_model import LocalModel, ModelAnswerError, ModelError
 
 log = logging.getLogger(__name__)
 

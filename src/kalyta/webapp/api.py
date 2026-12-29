@@ -46,7 +46,7 @@ from kalyta.ledger import (
     get_or_create_person,
     save_draft_note,
 )
-from kalyta.llm import LocalModel, ModelError, ModelRefusedError
+from kalyta.local_model import LocalModel, ModelError, ModelRefusedError
 from kalyta.money import parse_amount
 from kalyta.mono.client import MAX_STATEMENT_WINDOW
 from kalyta.receipt_text import Item

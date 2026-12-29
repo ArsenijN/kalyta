@@ -14,7 +14,8 @@ from kalyta.bot import logic
 from kalyta.bot.app import keyboard
 from kalyta.bot.parse import parse_allocation
 from kalyta.ledger import AllocationState, allocation_status
-from kalyta.llm import LocalModel, ModelError, ModelRefusedError, question, suggest
+from kalyta.llm import question, suggest
+from kalyta.local_model import LocalModel, ModelError, ModelRefusedError
 from kalyta.settlements import errand, settlement_fund
 from kalyta.suggestions import ask_ahead, cached
 from tests.bot_helpers import T0, op
