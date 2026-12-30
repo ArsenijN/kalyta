@@ -105,20 +105,27 @@ function money(kop, sign) {
   return sign && kop > 0 ? '+' + text : text;
 }
 
-function when(seconds, withYear) {
-  return new Date(seconds * 1000).toLocaleString('uk-UA', {
+// The day alone, or the moment: with the year too, unless it is this very month.
+function when(seconds, dayOnly) {
+  const at = new Date(seconds * 1000);
+  const long = monthOf(at) === thisMonth() ? undefined : 'numeric';
+  return at.toLocaleString('uk-UA', {
     timeZone: 'Europe/Kyiv',
     day: '2-digit',
     month: '2-digit',
-    year: withYear ? '2-digit' : undefined,
-    hour: withYear ? undefined : '2-digit',
-    minute: withYear ? undefined : '2-digit',
+    year: dayOnly ? '2-digit' : long,
+    hour: dayOnly ? undefined : '2-digit',
+    minute: dayOnly ? undefined : '2-digit',
   });
 }
 
 function thisMonth() {
+  return monthOf(new Date());
+}
+
+function monthOf(date) {
   const parts = new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Kyiv', year: 'numeric', month: '2-digit' })
-    .formatToParts(new Date());
+    .formatToParts(date);
   const get = (type) => parts.find((p) => p.type === type).value;
   return `${get('year')}-${get('month')}`;
 }

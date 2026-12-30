@@ -463,6 +463,7 @@ async def cmd_serve(settings: Settings, _: argparse.Namespace) -> int:
         import_finished,
         make_bot,
         notification_loop,
+        receipt_listener,
         receipt_read,
         run_polling,
     )
@@ -495,6 +496,7 @@ async def cmd_serve(settings: Settings, _: argparse.Namespace) -> int:
             settings.tg_bot_token,
             settings.tg_owner_id,
             on_allocated=app_listener(bot, ctx) if bot is not None else lambda _: None,
+            on_receipt_changed=receipt_listener(bot, ctx) if bot is not None else lambda _: None,
             start_import=start_import,
             llm=llm,
             on_receipt=receipt_wake.set,

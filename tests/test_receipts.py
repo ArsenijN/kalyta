@@ -16,6 +16,7 @@ from typing import Any
 
 import pytest
 import zxingcpp
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import Update
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
@@ -33,12 +34,19 @@ from kalyta import (
     wallet,
 )
 from kalyta.bot import logic
-from kalyta.bot.app import BotContext, build_dispatcher, receipt_read
+from kalyta.bot.app import (
+    BotContext,
+    app_listener,
+    build_dispatcher,
+    receipt_listener,
+    receipt_read,
+)
 from kalyta.ledger import LedgerError
 from kalyta.llm import question
 from kalyta.receipt_text import LOCAL_TZ, Item, Receipt, parse_qr, read
+from kalyta.webapp.api import WebApp, add_routes
 from tests.bot_helpers import OWNER, T0, FakeBot, op, run_updates, update
-from tests.test_webapp import AUTH, get, post, run
+from tests.test_webapp import AUTH, TOKEN, get, post, run
 
 NOW = T0 + 3600
 PRINTED = datetime.fromtimestamp(T0, LOCAL_TZ)
@@ -495,7 +503,7 @@ def test_photo_from_the_app(conn: sqlite3.Connection, w: dict[str, int], reader:
         assert (await get(client, f"/api/txns/{paid}"))["receipt"] is None
 
     run(conn, scenario, changed=changed)
-    assert changed == [paid]
+    assert changed == [paid, paid]  # saved, then deleted
 
 
 def test_app_refuses_what_makes_no_sense(
@@ -1262,3 +1270,103 @@ def test_a_link_sent_to_the_bot(
         assert len(receipts.unsaved(conn)) == (path != "none")
     read_all(conn)
     assert [r.total for r in receipts.unsaved(conn)] == [113000]
+
+
+# --- the bot's messages follow the app -------------------------------------------------------
+
+
+class ChatBot(FakeBot):
+    """Remembers what each message says now; old messages cannot be deleted."""
+
+    def __init__(self, too_old: bool = False) -> None:
+        super().__init__()
+        self.says: dict[int, str] = {}
+        self.too_old = too_old
+
+    async def __call__(self, method: Any, request_timeout: int | None = None) -> Any:
+        name = type(method).__name__
+        if name == "DeleteMessage" and self.too_old:
+            raise TelegramBadRequest(method, "message can't be deleted")
+        if name == "EditMessageText":
+            self.says[method.message_id] = method.text
+        return await super().__call__(method, request_timeout)
+
+
+def told_of(conn: sqlite3.Connection, message_id: int) -> int:
+    row = conn.execute(
+        "INSERT INTO receipt (status, total, printed_at, exact_time, shop, message_id)"
+        " VALUES ('read', 15050, ?, 1, 'Крамниця', ?) RETURNING id",
+        (T0, message_id),
+    ).fetchone()
+    return int(row[0])
+
+
+def in_the_app(conn: sqlite3.Connection, bot: FakeBot, path: str, body: Any) -> None:
+    async def go() -> None:
+        ctx = BotContext(conn, OWNER)
+        app = web.Application()
+        listeners = {
+            "on_allocated": app_listener(bot, ctx),
+            "on_receipt_changed": receipt_listener(bot, ctx),
+        }
+        add_routes(app, WebApp(conn, TOKEN, OWNER, clock=lambda: NOW, **listeners))
+        async with TestClient(TestServer(app)) as client:
+            await post(client, path, body)
+            for _ in range(10):
+                await asyncio.sleep(0)
+
+    asyncio.run(go())
+
+
+def test_a_receipt_changed_in_the_app(conn: sqlite3.Connection, w: dict[str, int]) -> None:
+    paid = op(conn, w["card"], "p", T0, -15050, description="Магазин")
+    bot = ChatBot()
+    receipt = told_of(conn, 700)
+    in_the_app(conn, bot, f"/api/receipts/{receipt}/name", {"name": "Подарунки"})
+    assert "Подарунки" in bot.says[700]
+    items = [{"name": "Ліхтар", "amount": "150,50"}]
+    in_the_app(conn, bot, f"/api/receipts/{receipt}", {"items": items, "txn": paid})
+    assert "Ліхтар" in bot.says[700] and "Додано до платежу" in bot.says[700]
+    items[0]["name"] = "Лампа"
+    in_the_app(conn, bot, f"/api/receipts/{receipt}", {"items": items, "txn": paid})
+    assert "Лампа" in bot.says[700] and bot.deleted == []
+
+
+@pytest.mark.parametrize("too_old", [False, True])
+def test_a_receipt_deleted_in_the_app(
+    conn: sqlite3.Connection, w: dict[str, int], too_old: bool
+) -> None:
+    bot = ChatBot(too_old)
+    in_the_app(conn, bot, f"/api/receipts/{told_of(conn, 700)}", {"delete": True})
+    assert bot.deleted == ([] if too_old else [700])
+    assert bot.says == ({700: "🗑 Чек видалено"} if too_old else {})
+
+
+def test_a_receipt_read_anew_has_one_message(
+    conn: sqlite3.Connection, w: dict[str, int], reader: list[str]
+) -> None:
+    bot = ChatBot()
+    for message in (700, 701):
+        receipts.add_photo(conn, b"photo", message_id=message)
+        conn.execute("UPDATE receipt SET created_at = ?", (NOW,))
+        read = asyncio.run(receipts.read_next(conn))
+        assert read is not None
+        asyncio.run(receipt_read(bot, BotContext(conn, OWNER), read))
+    assert bot.deleted == [700] and [r.message_id for r in receipts.unsaved(conn)] == [701]
+
+
+def test_the_message_about_an_xml_is_remembered(
+    conn: sqlite3.Connection, w: dict[str, int]
+) -> None:
+    send_file(conn)
+    assert receipts.unsaved(conn)[0].message_id is not None
+
+
+def test_the_year_is_shown_unless_it_is_this_month(monkeypatch: pytest.MonkeyPatch) -> None:
+    def at(*when: int) -> int:
+        return int(datetime(*when, tzinfo=LOCAL_TZ).timestamp())
+
+    monkeypatch.setattr(logic.time, "time", lambda: at(2030, 1, 15, 12))
+    assert logic.moment(at(2030, 1, 2, 9, 5)) == "02.01, 09:05"
+    assert logic.moment(at(2029, 12, 31, 23, 59)) == "31.12.2029, 23:59"
+    assert logic.moment(at(2029, 1, 15, 12)) == "15.01.2029, 12:00"

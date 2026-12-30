@@ -16,7 +16,7 @@ import itertools
 import logging
 import sqlite3
 import time
-from collections.abc import Awaitable, Callable, Iterator, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -220,18 +220,41 @@ async def _publish_avatar(bot: Bot, conn: sqlite3.Connection) -> None:
 
 def app_listener(bot: Bot, ctx: BotContext) -> Callable[[int], None]:
     """What the Mini App calls after a change: the chat catches up in the background."""
-    running: set[asyncio.Task[None]] = set()
 
     async def refresh(txn_id: int) -> None:
-        if ctx.owner_id is None:
-            return
+        assert ctx.owner_id is not None
+        await _after_allocation(bot, ctx, ctx.owner_id, txn_id, None)
+        receipt = receipts.of_payment(ctx.conn, txn_id)
+        if receipt is not None and receipt.message_id is not None:
+            await _refresh_receipt(bot, ctx, receipt.message_id)
+
+    return _in_background(ctx, refresh)
+
+
+def receipt_listener(bot: Bot, ctx: BotContext) -> Callable[[int], None]:
+    """The same for a receipt changed or deleted, by the bot's message about it."""
+
+    async def refresh(message_id: int) -> None:
+        await _refresh_receipt(bot, ctx, message_id)
+
+    return _in_background(ctx, refresh)
+
+
+def _in_background(
+    ctx: BotContext, refresh: Callable[[int], Coroutine[None, None, None]]
+) -> Callable[[int], None]:
+    running: set[asyncio.Task[None]] = set()
+
+    async def attempt(what: int) -> None:
         try:
-            await _after_allocation(bot, ctx, ctx.owner_id, txn_id, None)
+            await refresh(what)
         except TelegramAPIError as exc:
             log.warning("could not update the chat after a change in the app: %s", exc)
 
-    def changed(txn_id: int) -> None:
-        task = asyncio.get_running_loop().create_task(refresh(txn_id))
+    def changed(what: int) -> None:
+        if ctx.owner_id is None:
+            return
+        task = asyncio.get_running_loop().create_task(attempt(what))
         running.add(task)
         task.add_done_callback(running.discard)
 
@@ -898,10 +921,13 @@ def build_dispatcher(ctx: BotContext) -> Dispatcher:
             return
         receipt = receipts.load(ctx.conn, receipt_id)
         assert receipt is not None
-        await message.reply(
+        sent = await message.reply(
             logic.render_receipt(ctx.conn, receipt),
             reply_markup=None if receipt.status == "saved" else _receipt_keyboard(ctx, receipt),
         )
+        receipts.set_message(ctx.conn, receipt_id, sent.message_id)
+        if receipt.message_id is not None:  # the one about the photo has had its day
+            await _refresh_receipt(bot, ctx, receipt.message_id)
 
     @owner.callback_query(F.data.startswith("r:"))
     async def on_receipt_saved(query: CallbackQuery, bot: Bot) -> None:
@@ -1018,12 +1044,43 @@ def _receipt_keyboard(
     return InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
 
 
+async def _refresh_receipt(bot: Bot, ctx: BotContext, message_id: int) -> None:
+    """The message says what the receipt is now; that of a deleted one goes away."""
+    assert ctx.owner_id is not None
+    receipt = receipts.of_message(ctx.conn, message_id)
+    if receipt is None:
+        try:
+            await bot.delete_message(ctx.owner_id, message_id)
+        except TelegramBadRequest:  # too old (48 h) to delete, or already gone
+            with contextlib.suppress(TelegramBadRequest):
+                await bot.edit_message_text(
+                    text="🗑 Чек видалено", chat_id=ctx.owner_id, message_id=message_id
+                )
+        return
+    if receipt.status == "queued":
+        return  # there will be news once it is read
+    with contextlib.suppress(TelegramBadRequest):  # nothing changed, or the message is gone
+        await bot.edit_message_text(
+            text=logic.render_receipt(ctx.conn, receipt),
+            chat_id=ctx.owner_id,
+            message_id=message_id,
+            reply_markup=None if receipt.status == "saved" else _receipt_keyboard(ctx, receipt),
+        )
+
+
 async def receipt_read(bot: Bot, ctx: BotContext, read: Sequence[receipts.Told]) -> None:
     """A photo sent to the bot is read: its message says what came out of it.
 
     Other receipts found on the same scan get messages of their own below.
     """
-    if read[0].message_id is None or ctx.owner_id is None:
+    if ctx.owner_id is None:
+        return
+    for message_id in [one.instead for one in read if one.instead is not None]:
+        try:
+            await _refresh_receipt(bot, ctx, message_id)
+        except TelegramAPIError as exc:
+            log.warning("could not remove the message about a receipt: %s", exc)
+    if read[0].message_id is None:
         return
     for one in read:
         receipt = receipts.load(ctx.conn, one.id)

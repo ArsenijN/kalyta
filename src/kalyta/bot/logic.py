@@ -461,8 +461,15 @@ def settlement_line(s: Settlement) -> str:
     return f"👤 {name}: розрахувалися ✓"
 
 
-def moment(time: int) -> str:
-    return datetime.fromtimestamp(time, LOCAL_TZ).strftime("%d.%m, %H:%M")
+def day(at: int) -> str:
+    """With the year, unless it is this very month."""
+    then, today = (datetime.fromtimestamp(t, LOCAL_TZ) for t in (at, time.time()))
+    this_month = (then.year, then.month) == (today.year, today.month)
+    return then.strftime("%d.%m" if this_month else "%d.%m.%Y")
+
+
+def moment(at: int) -> str:
+    return f"{day(at)}, {datetime.fromtimestamp(at, LOCAL_TZ):%H:%M}"
 
 
 def render_receipt(conn: sqlite3.Connection, receipt: StoredReceipt) -> str:
@@ -509,10 +516,9 @@ def render(view: TxnView) -> str:
     icon = "💰" if view.amount > 0 else "💸"
     if view.partner_account:
         icon = "🏦"
-    when = datetime.fromtimestamp(view.time, LOCAL_TZ).strftime("%d.%m, %H:%M")
     lines = [
         f"{icon} <b>{format_money(view.amount, sign=True)}</b> · {html.escape(view.description)}",
-        f"<i>{when} · {html.escape(view.account_name)}</i>",
+        f"<i>{moment(view.time)} · {html.escape(view.account_name)}</i>",
     ]
     if view.partner_account:
         lines.append(f"Переказ між своїми рахунками: {html.escape(view.partner_account)}")
@@ -1427,7 +1433,7 @@ def deduction_report(conn: sqlite3.Connection) -> str:
     lines.append("")
     paid = deduction.payments(conn, st.config)
     if paid and st.config.period != "payment":  # else it is the current period below
-        last = datetime.fromtimestamp(paid[0].time, LOCAL_TZ).strftime("%d.%m")
+        last = day(paid[0].time)
         lines.append(_period_line(conn, st.config, f"Після сплати {last}", paid[0].time + 1))
     for back, title in enumerate(deduction.PERIODS[st.config.period]):
         bounds = deduction.span(conn, st.config, int(time.time()), back=back)

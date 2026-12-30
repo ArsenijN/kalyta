@@ -11,7 +11,7 @@ import asyncio
 import logging
 import sqlite3
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import chain
 
 from PIL import Image
@@ -161,8 +161,8 @@ def add_photo(
             return added.lastrowid
         # Items checked already are kept until there are new ones to put in their place.
         changed = conn.execute(
-            "UPDATE receipt SET status = 'queued', photo = ?, error = NULL, message_id = ?"
-            " WHERE id = ?",
+            "UPDATE receipt SET status = 'queued', photo = ?, error = NULL,"
+            " message_id = coalesce(?, message_id) WHERE id = ?",
             (photo, message_id, receipt_id),
         )
         if not changed.rowcount:
@@ -303,6 +303,12 @@ def delete(conn: sqlite3.Connection, receipt_id: int) -> None:
     conn.execute("DELETE FROM receipt WHERE id = ?", (receipt_id,))
 
 
+def of_message(conn: sqlite3.Connection, message_id: int) -> StoredReceipt | None:
+    """What the bot's message is about."""
+    row = conn.execute("SELECT id FROM receipt WHERE message_id = ?", (message_id,)).fetchone()
+    return None if row is None else load(conn, row[0])
+
+
 def set_message(conn: sqlite3.Connection, receipt_id: int, message_id: int) -> None:
     """The bot's message about it."""
     conn.execute("UPDATE receipt SET message_id = ? WHERE id = ?", (message_id, receipt_id))
@@ -329,6 +335,7 @@ class Told:
     id: int
     message_id: int | None = None  # the bot's message waiting for it
     again: bool = False  # it was saved before; nothing was added
+    instead: int | None = None  # the bot's message about the same one read before, now gone
 
 
 def read_photo(photo: bytes, *, now: int, total: int | None) -> list[Found]:
@@ -464,6 +471,7 @@ async def read_next(conn: sqlite3.Connection) -> list[Told] | None:
             if before.txn_id is None and (same := _same(conn, first, code, receipt_id)):
                 if same.status != "saved":
                     delete(conn, same.id)  # read anew
+                    told[0] = replace(told[0], instead=same.message_id)
                 elif before.message_id is not None:
                     delete(conn, receipt_id)
                     told[0] = Told(same.id, before.message_id, again=True)
@@ -497,7 +505,8 @@ def _same(
 
 def _add_read(conn: sqlite3.Connection, found: Receipt, code: str | None) -> Told:
     """One more receipt off the same scan."""
-    if same := _same(conn, found, code):
+    same = _same(conn, found, code)
+    if same is not None:
         if same.status == "saved":
             return Told(same.id, again=True)
         delete(conn, same.id)
@@ -516,7 +525,7 @@ def _add_read(conn: sqlite3.Connection, found: Receipt, code: str | None) -> Tol
         ),
     ).fetchone()
     _put_items(conn, int(row[0]), found.items)
-    return Told(int(row[0]))
+    return Told(int(row[0]), instead=None if same is None else same.message_id)
 
 
 async def receipt_loop(

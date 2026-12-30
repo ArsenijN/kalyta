@@ -81,6 +81,8 @@ class WebApp:
     owner_id: int | None
     # Called with the transaction id after every change made in the app.
     on_allocated: Callable[[int], None] = field(default=lambda _: None)
+    # Called with the bot's message about a receipt that was changed or deleted here.
+    on_receipt_changed: Callable[[int], None] = field(default=lambda _: None)
     # Called after queueing a history import; None when there is no monobank token.
     start_import: Callable[[], None] | None = None
     llm: LocalModel | None = None  # suggestions, if the owner runs a model
@@ -513,6 +515,7 @@ async def _rename_receipt(request: web.Request, conn: sqlite3.Connection) -> dic
     receipt = receipts.load(conn, receipt_id)
     assert receipt is not None
     if receipt.txn_id is None:
+        _tell_of_receipt(request, receipt)
         return {"name": receipts.name(conn, receipt), "original": receipt.title and ""}
     request.app[WEBAPP_KEY].on_allocated(receipt.txn_id)
     view = logic.load_txn(conn, receipt.txn_id)
@@ -685,6 +688,11 @@ async def _receipt(request: web.Request, conn: sqlite3.Connection) -> dict[str, 
     }
 
 
+def _tell_of_receipt(request: web.Request, receipt: receipts.StoredReceipt | None) -> None:
+    if receipt is not None and receipt.message_id is not None:
+        request.app[WEBAPP_KEY].on_receipt_changed(receipt.message_id)
+
+
 async def _receipt_photo(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:
     """The body is the photo or PDF; ?txn= of this payment, or ?receipt= another one of it."""
     txn_id, receipt_id = _query_id(request, "txn"), _query_id(request, "receipt")
@@ -718,9 +726,11 @@ async def _receipt_qr(request: web.Request, conn: sqlite3.Connection) -> dict[st
     if receipt_text.parse_qr(text) is None:
         raise ApiError(400, "Це не QR-код фіскального чека")
     try:
-        return {"receipt": receipts.add_qr(conn, text, txn_id=txn_id)}
+        receipt_id = receipts.add_qr(conn, text, txn_id=txn_id)
     except LedgerError:
         raise ApiError(400, "Чек на іншу суму, ніж цей платіж") from None
+    _tell_of_receipt(request, receipts.load(conn, receipt_id))
+    return {"receipt": receipt_id}
 
 
 async def _save_receipt(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:
@@ -730,7 +740,11 @@ async def _save_receipt(request: web.Request, conn: sqlite3.Connection) -> dict[
     receipt_id = int(request.match_info["id"])
     body = await _json(request)
     if body.get("delete") is True:
+        deleted = receipts.load(conn, receipt_id)
         receipts.delete(conn, receipt_id)
+        _tell_of_receipt(request, deleted)
+        if deleted is not None and deleted.txn_id is not None:
+            request.app[WEBAPP_KEY].on_allocated(deleted.txn_id)  # it named what was bought
         return {"txn": None}
     listed, txn_id = body.get("items"), body.get("txn")
     if not isinstance(listed, list) or not all(isinstance(i, dict) for i in listed):
