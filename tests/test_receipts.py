@@ -1121,6 +1121,23 @@ def test_operations_of_one_charge_are_one_receipt() -> None:
     assert [r.total for r in apart] == [113000, 5000]
 
 
+def test_an_older_statement() -> None:
+    first = f"""Дата та час здійснення операції (дата валютування): {PRINTED:%d.%m.%Y, %H:%M}
+Ідентифікатор платіжного пристрою: Базар.example           Отримувач:
+Код авторизації: 100001
+Всього сплачено:                                           70,00 грн (словами)
+Призначення платіжної операції: переказ коштів
+
+"""
+    fee = 'Переказ коштів за послугу "Комісія Базару", ідентифікатор угоди 1234567'
+    (found,) = payment_slip.parse(first + operation(fee, "5,00"), now=NOW)
+    assert (found.total, found.shop) == (7500, "Базар.example")
+    assert [(i.name, i.amount) for i in found.items] == [
+        ("Переказ коштів", 7000),
+        ("Комісія Базару", 500),
+    ]
+
+
 def test_other_texts_are_not_statements() -> None:
     assert payment_slip.parse(TEXT, now=NOW) == []
     assert payment_slip.parse(SLIP.replace("Всього сплачено", "?", 1), now=NOW) == []

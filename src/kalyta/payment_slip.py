@@ -13,12 +13,15 @@ import re
 from kalyta.receipt_text import MAX_NAME, Item, Receipt, moment
 
 _START = re.compile(r"^.*Дата та час здійснення операції", re.M)
-_PURPOSE = re.compile(r"Призначення платіжної операції:\s*(.+?)\s*Сума та валюта", re.S)
+# Older statements have it after the sums, and call the terminal a device.
+_PURPOSE = re.compile(
+    r"Призначення платіжної операції:\s*(\S.*?)\s*(?:Сума та валюта|\n\s*\n|\Z)", re.S
+)
 _PAID = re.compile(r"Всього сплачено:\s*(\d[\d ]*),(\d{2})\s*грн")
 _CODE = re.compile(r"Код авторизації:\s*(\w+)")
-_TERMINAL = re.compile(r"Ідентифікатор платіжного термінала:[ ]*(\S+(?: \S+)*)")
+_TERMINAL = re.compile(r"Ідентифікатор платіжного (?:термінала|пристрою):[ ]*(\S+(?: \S+)*)")
 _DEAL = re.compile(r",?\s*(?:за угодою|ідентифікатор угоди:?)\s*№?\s*\w+.*$", re.S)
-_SERVICE = re.compile(r"^За послугу [\"«“](.+)[\"»”]$")
+_SERVICE = re.compile(r"^(?:Переказ коштів )?за послугу [\"«“](.+)[\"»”]$", re.I)
 
 # NovaPay's, for what was paid for at Nova Poshta. A fiscal receipt of the same payment follows.
 _NOVAPAY = re.compile(r"Загальна сплачена сума:\s*(\d[\d ]*),(\d{2})\s*грн")
@@ -82,4 +85,5 @@ def _sum(match: re.Match[str]) -> int:
 def _name(purpose: str) -> str:
     text = _DEAL.sub("", " ".join(purpose.split()))
     service = _SERVICE.match(text)
-    return (service[1] if service else text)[:MAX_NAME].strip() or "Платіж"
+    name = (service[1] if service else text)[:MAX_NAME].strip() or "Платіж"
+    return name[0].upper() + name[1:]
