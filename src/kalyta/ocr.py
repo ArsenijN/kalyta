@@ -18,12 +18,14 @@ import sys
 import warnings
 from collections.abc import Iterator, Sequence
 
+import pillow_heif
 import zxingcpp
 from PIL import Image, ImageChops, ImageFilter, ImageOps
 
 from kalyta import paddle, pile
 
 log = logging.getLogger(__name__)
+pillow_heif.register_heif_opener()  # what iPhones take photos in
 
 LANGUAGES = "ukr+eng"
 TIMEOUT = 180.0  # an old server takes many times what a laptop does
@@ -70,7 +72,7 @@ def open_photo(photo: bytes) -> Image.Image:
     try:
         # The size is checked below, before anything is decoded.
         warnings.simplefilter("ignore", Image.DecompressionBombWarning)
-        image = Image.open(io.BytesIO(photo), formats=("JPEG", "PNG", "WEBP", "AVIF"))
+        image = Image.open(io.BytesIO(photo), formats=("JPEG", "PNG", "WEBP", "AVIF", "HEIF"))
         image.draft("L", (SCAN_SIDE, SCAN_SIDE))  # a JPEG can be opened smaller at once
         pixels = image.width * image.height
         if pixels > HUGE_PIXELS:

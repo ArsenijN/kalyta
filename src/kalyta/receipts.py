@@ -16,7 +16,7 @@ from itertools import chain
 
 from PIL import Image
 
-from kalyta import ocr, paddle, pdf, pile, receipt_text
+from kalyta import ocr, paddle, payment_slip, pdf, pile, receipt_text
 from kalyta.db import transaction
 from kalyta.ledger import FUND_CURRENCY, LedgerError, rename_transaction
 from kalyta.receipt_text import Item, Receipt
@@ -337,8 +337,10 @@ def read_photo(photo: bytes, *, now: int, total: int | None) -> list[Found]:
     ``total`` is what the receipt must come to, when it is known to be the only one.
     """
     if pdf.is_pdf(photo):
-        images = [ocr.open_photo(page) for page in pdf.pages(photo)]
         text = paddle.unmixed(pdf.text(photo))
+        if charges := payment_slip.parse(text, now=now):
+            return [(charge, None) for charge in charges]
+        images = [ocr.open_photo(page) for page in pdf.pages(photo)]
         if receipt_text.read([text], now=now, total=total).items:
             return [_read_one(images, text, now, total)]
         # Only pictures: a scanner's file, each page with receipts of its own.

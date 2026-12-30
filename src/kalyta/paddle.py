@@ -143,6 +143,9 @@ def fetch() -> None:
 
 def shrink(photo: bytes, side: int) -> bytes:
     """A huge scan as a grey picture of a useful size; takes over a gigabyte for some."""
+    import pillow_heif
+
+    pillow_heif.register_heif_opener()
     Image.MAX_IMAGE_PIXELS = None  # the caller has checked
     image = Image.open(io.BytesIO(photo))
     turned = image.getexif().get(0x0112, 1)

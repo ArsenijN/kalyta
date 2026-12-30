@@ -480,7 +480,9 @@ def render_receipt(conn: sqlite3.Connection, receipt: StoredReceipt) -> str:
         lines.append(f"Разом: <b>{format_money(receipt.total)}</b>")
     if receipt.status == "saved":
         return "\n".join([*lines, "✓ Додано до платежу"])
-    if receipt.missing:
+    if not receipt.items:
+        lines.append("Покупок на ньому не видно, впишіть їх у застосунку.")
+    elif receipt.missing:
         lines.append(
             f"⚠️ Позиції не сходяться з підсумком на {format_money(abs(receipt.missing))}:"
             " щось прочитано неправильно, виправте в застосунку."

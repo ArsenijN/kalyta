@@ -51,6 +51,7 @@ from kalyta import (
     history,
     ocr,
     pdf,
+    receipt_link,
     receipt_xml,
     receipts,
     settlements,
@@ -683,6 +684,23 @@ def build_dispatcher(ctx: BotContext) -> Dispatcher:
                 await bot.delete_message(message.chat.id, message_id)
         await _after_allocation(bot, ctx, message.chat.id, target.txn_id, target.origin)
 
+    @owner.message(F.text.func(receipt_link.is_link))
+    async def on_receipt_link(message: Message) -> None:
+        sent = await message.reply("🧾 Відкриваю посилання…")
+        try:
+            data = await receipt_link.fetch(message.text or "", limit=receipts.MAX_PHOTO)
+        except receipt_link.LinkError:
+            await sent.edit_text(
+                "⚠️ За цим посиланням немає PDF чи зображення чека. Відкрийте його "
+                "самі й надішліть сюди файл або знімок екрана."
+            )
+            return
+        if refusal := await _cannot_read(is_pdf=pdf.is_pdf(data)):
+            await sent.edit_text(refusal)
+            return
+        await sent.edit_text("🧾 Читаю чек…")
+        await queue_receipt(message, sent, data)
+
     @owner.message(F.reply_to_message & F.text)
     async def on_reply(message: Message, bot: Bot) -> None:
         assert message.reply_to_message is not None and message.text is not None
@@ -820,33 +838,29 @@ def build_dispatcher(ctx: BotContext) -> Dispatcher:
     @owner.message(_has_picture)
     @owner.message(_has_pdf)
     async def on_receipt_photo(message: Message, bot: Bot) -> None:
-        if _has_pdf(message):
-            if not pdf.available():
-                await message.answer(
-                    "Читати PDF нічим: на сервері потрібен <code>apt install poppler-utils</code>"
-                )
-                return
-        elif not await asyncio.to_thread(ocr.available):
-            await message.answer(
-                "Читати чеки нічим: на сервері потрібен <code>apt install tesseract-ocr-ukr</code>"
-            )
+        if refusal := await _cannot_read(is_pdf=_has_pdf(message)):
+            await message.answer(refusal)
             return
         picture = message.photo[-1] if message.photo else message.document
         assert picture is not None
         if (picture.file_size or 0) > receipts.MAX_PHOTO:
             await message.answer("Завеликий файл, спробуйте менший.")
             return
+        photo = io.BytesIO()
+        await bot.download(picture, destination=photo)
+        sent = await message.reply("🧾 Читаю чек…")
+        await queue_receipt(message, sent, photo.getvalue())
+
+    async def queue_receipt(message: Message, sent: Message, data: bytes) -> None:
+        """To be read; ``sent`` will then say what was on it."""
         target = None
         if message.reply_to_message is not None:
             replied = message.reply_to_message.message_id
             target = logic.message_target(ctx.conn, message.chat.id, replied)
-        photo = io.BytesIO()
-        await bot.download(picture, destination=photo)
-        sent = await message.reply("🧾 Читаю чек…")
         try:
             receipts.add_photo(
                 ctx.conn,
-                photo.getvalue(),
+                data,
                 txn_id=None if target is None else target.txn_id,
                 message_id=sent.message_id,
             )
@@ -950,12 +964,23 @@ def build_dispatcher(ctx: BotContext) -> Dispatcher:
     return dp
 
 
+async def _cannot_read(*, is_pdf: bool) -> str | None:
+    """What the server lacks to read this kind of receipt."""
+    if is_pdf:
+        if not pdf.available():
+            return "Читати PDF нічим: на сервері потрібен <code>apt install poppler-utils</code>"
+    elif not await asyncio.to_thread(ocr.available):
+        return "Читати чеки нічим: на сервері потрібен <code>apt install tesseract-ocr-ukr</code>"
+    return None
+
+
 def _has_picture(message: Message) -> bool:
     file = message.document
     if file is None:
         return False
     # Telegram does not know the type of the newer ones everywhere.
-    known = (file.file_name or "").lower().endswith((".jpg", ".jpeg", ".png", ".webp", ".avif"))
+    kinds = (".jpg", ".jpeg", ".png", ".webp", ".avif", ".heic", ".heif")
+    known = (file.file_name or "").lower().endswith(kinds)
     return known or (file.mime_type or "").startswith("image/")
 
 

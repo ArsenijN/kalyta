@@ -17,10 +17,21 @@ from typing import Any
 import pytest
 import zxingcpp
 from aiogram.types import Update
-from aiohttp.test_utils import TestClient
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
 from PIL import Image, ImageDraw, ImageFont
 
-from kalyta import ocr, paddle, pdf, pile, receipt_xml, receipts, wallet
+from kalyta import (
+    ocr,
+    paddle,
+    payment_slip,
+    pdf,
+    pile,
+    receipt_link,
+    receipt_xml,
+    receipts,
+    wallet,
+)
 from kalyta.bot import logic
 from kalyta.bot.app import BotContext, build_dispatcher, receipt_read
 from kalyta.ledger import LedgerError
@@ -751,10 +762,12 @@ def text_pdf(text: str) -> bytes:
     objects = [
         "<< /Type /Catalog /Pages 2 0 R >>",
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 500] /Contents 4 0 R"
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 700 500] /Contents 4 0 R"
         " /Resources << /Font << /F 5 0 R >> >> >>",
         f"<< /Length {len(page)} >>\nstream\n{page}\nendstream",
-        "<< /Type /Font /Subtype /Type1 /BaseFont /Courier /ToUnicode 6 0 R >>",
+        # Without widths poppler takes a doubled letter for one printed twice in place.
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Courier /ToUnicode 6 0 R"
+        f" /FirstChar 32 /LastChar 255 /Widths [{'600 ' * 224}] >>",
         f"<< /Length {len(cmap)} >>\nstream\n{cmap}\nendstream",
     ]
     out = "%PDF-1.4\n"
@@ -1052,7 +1065,7 @@ def test_a_huge_scan_is_opened_smaller(monkeypatch: pytest.MonkeyPatch) -> None:
         ocr.open_photo(file.getvalue())
 
 
-@pytest.mark.parametrize("kind", ["JPEG", "PNG", "WEBP", "AVIF"])
+@pytest.mark.parametrize("kind", ["JPEG", "PNG", "WEBP", "AVIF", "HEIF"])
 def test_kinds_of_pictures(kind: str) -> None:
     file = io.BytesIO()
     Image.new("RGB", (300, 400), "white").save(file, kind)
@@ -1067,3 +1080,168 @@ def test_avif_of_an_unknown_type_sent_to_the_bot(
     dispatcher = build_dispatcher(BotContext(conn, OWNER))
     asyncio.run(dispatcher.feed_update(PhotoBot(), Update.model_validate(message)))
     assert [r.status for r in receipts.unsaved(conn)] == ["queued"]
+
+
+# --- statements of payment services ----------------------------------------------------------
+
+
+def operation(purpose: str, paid: str, code: str = "100001") -> str:
+    return f"""
+Дата та час здійснення операції (дата валютування): {PRINTED:%d.%m.%Y, %H:%M}
+Ідентифікатор еквайра:                              Платник:
+Ідентифікатор платіжного термінала: Базар.example
+                                                    ПІБ: Вигаданий Отримувач
+Код авторизації: {code}
+
+Призначення платіжної операції:
+{purpose}
+
+Сума та валюта платіжної операції:                  {paid} грн
+Сума комісійної винагороди еквайра:                 0,00 грн
+Всього сплачено:                                    {paid} грн (словами)
+"""
+
+
+SLIP = (
+    "                    КВИТАНЦІЯ\n"
+    + operation("Переказ коштів за вигаданий товар за угодою №1234567", "1 100,00")
+    + operation('За послугу "Комісія Базару", ідентифікатор угоди: №1234567', "30,00")
+)
+
+
+def test_operations_of_one_charge_are_one_receipt() -> None:
+    (found,) = payment_slip.parse(SLIP, now=NOW)
+    assert (found.total, found.shop, found.exact_time) == (113000, "Базар.example", True)
+    assert found.printed_at == T0 // 60 * 60
+    assert [(i.name, i.amount) for i in found.items] == [
+        ("Переказ коштів за вигаданий товар", 110000),
+        ("Комісія Базару", 3000),
+    ]
+    apart = payment_slip.parse(SLIP + operation("Доставка", "50,00", "200002"), now=NOW)
+    assert [r.total for r in apart] == [113000, 5000]
+
+
+def test_other_texts_are_not_statements() -> None:
+    assert payment_slip.parse(TEXT, now=NOW) == []
+    assert payment_slip.parse(SLIP.replace("Всього сплачено", "?", 1), now=NOW) == []
+
+
+@needs_poppler
+def test_a_statement_sent_as_pdf(conn: sqlite3.Connection, w: dict[str, int]) -> None:
+    paid = op(conn, w["card"], "p", T0, -113000)
+    receipt = receipts.add_photo(conn, text_pdf(SLIP))
+    read_all(conn)
+    found = stored(conn, receipt)
+    assert found.ready and receipts.matches(conn, found) == [paid]
+
+
+NOVAPAY = f"""Дата здійснення операції/Trans date.:        Квитанція / RECEIPT
+{datetime.fromtimestamp(T0 + 14000, LOCAL_TZ):%d.%m.%Y, %H:%M:%S}
+                              ПІБ/Назва          ТОВАРИСТВО "ВИГАДАНА КРАМНИЦЯ"
+ТОВ "НоваПей"                 Номер ЕН/товарного      20400000000001
+                                          Сума переказу: 1 292,00 грн./Transfer Amount/UAH
+                                          Сума комісії: 8,00 грн./Fee amount/UAH
+                                          Загальна сума: 1 300,00 грн./Total amount/UAH
+                              Дата і час отримання    {PRINTED:%d.%m.%Y, %H:%M:%S}
+                              платіжної інструкції:
+                                          Загальна сплачена сума: 1 300,00 грн.
+"""
+
+
+def test_a_payment_at_the_post_office() -> None:
+    (found,) = payment_slip.parse(NOVAPAY, now=NOW)
+    assert (found.total, found.shop) == (130000, "ВИГАДАНА КРАМНИЦЯ")
+    assert found.printed_at == T0 // 60 * 60  # when it was paid, not when printed
+    assert [(i.name, i.amount) for i in found.items] == [
+        ("Оплата за ЕН/замовлення 20400000000001", 129200),
+        ("Комісія за переказ", 800),
+    ]
+    person = NOVAPAY.replace('ТОВАРИСТВО "ВИГАДАНА КРАМНИЦЯ"', "Вигаданий Отримувач")
+    assert payment_slip.parse(person, now=NOW)[0].shop == "НоваПей"
+    assert payment_slip.parse(NOVAPAY.replace("1 292", "1 291"), now=NOW) == []
+
+
+# --- links to receipts -----------------------------------------------------------------------
+
+
+def test_what_is_a_link() -> None:
+    assert receipt_link.is_link(" https://pay.example/receipt?id=1~2&x=1.0\n")
+    for text in ("https://a.example 50", "http://a.example/", "скільки?", "", None):
+        assert not receipt_link.is_link(text)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://pay.example/r.pdf",
+        "https://192.168.1.10/r.pdf",
+        "https://[::1]/r.pdf",
+        "https://2130706433/",
+        "https://0x7f.0x0.0x0.0x1/",
+        "https://localhost/r.pdf",
+        "https://pay.example:8480/",
+        "https://me@pay.example/",
+    ],
+)
+def test_links_not_to_follow(url: str) -> None:
+    with pytest.raises(receipt_link.LinkError):
+        asyncio.run(receipt_link.fetch(url, limit=100))
+
+
+def test_names_of_the_local_network_are_not_followed() -> None:
+    async def go() -> None:
+        with pytest.raises(OSError, match="public"):
+            await receipt_link.PublicOnly().resolve("localhost", 443)
+
+    asyncio.run(go())
+    addresses = ("127.0.0.1", "10.0.0.1", "169.254.1.1", "fe80::1%eth0", "::1", "?")
+    assert not any(map(receipt_link._is_public, addresses))
+    assert receipt_link._is_public("8.8.8.8")
+
+
+def test_what_a_link_gives(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def pdf_file(_: web.Request) -> web.Response:
+        return web.Response(body=b"%PDF-1.4 x")
+
+    async def page(_: web.Request) -> web.Response:
+        return web.Response(text="<html>", content_type="text/html")
+
+    async def moved(request: web.Request) -> web.Response:
+        raise web.HTTPFound(request.query["to"])
+
+    async def go() -> None:
+        app = web.Application()
+        app.add_routes([web.get("/pdf", pdf_file), web.get("/page", page), web.get("/to", moved)])
+        async with TestServer(app) as server:
+            home = str(server.make_url("/"))
+            monkeypatch.setattr(receipt_link, "_allowed", lambda url: url.startswith(home))
+            assert await receipt_link.fetch(f"{home}pdf", limit=100) == b"%PDF-1.4 x"
+            assert await receipt_link.fetch(f"{home}to?to=/pdf", limit=100) == b"%PDF-1.4 x"
+            for path in ("page", "none", "to?to=https://other.example/"):
+                with pytest.raises(receipt_link.LinkError):
+                    await receipt_link.fetch(home + path, limit=100)
+            with pytest.raises(receipt_link.LinkError):
+                await receipt_link.fetch(f"{home}pdf", limit=5)
+
+    asyncio.run(go())
+
+
+@needs_poppler
+@pytest.mark.parametrize("reply", [False, True])
+def test_a_link_sent_to_the_bot(
+    conn: sqlite3.Connection, w: dict[str, int], monkeypatch: pytest.MonkeyPatch, reply: bool
+) -> None:
+    async def fetch(url: str, *, limit: int) -> bytes:
+        if "none" in url:
+            raise receipt_link.LinkError("not a PDF or a picture")
+        return text_pdf(SLIP)
+
+    monkeypatch.setattr(receipt_link, "fetch", fetch)
+    bot = FakeBot()
+    dispatcher = build_dispatcher(BotContext(conn, OWNER))
+    for path in ("none", "receipt?id=1"):
+        sent = update(1, text=f"https://pay.example/{path}", reply_to=5 if reply else None)
+        asyncio.run(dispatcher.feed_update(bot, sent))
+        assert len(receipts.unsaved(conn)) == (path != "none")
+    read_all(conn)
+    assert [r.total for r in receipts.unsaved(conn)] == [113000]

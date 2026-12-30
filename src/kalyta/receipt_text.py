@@ -126,7 +126,7 @@ def has_total(text: str) -> bool:
 def _parse(lines: list[str], now: int, total: int | None) -> Receipt:
     after = (i for i, line in enumerate(lines) if i > 2 and _AFTER.search(line))
     goods = lines[: next(after, None)]
-    printed_at, exact = _moment(lines, now)
+    printed_at, exact = moment(lines, now)
     return Receipt(total, printed_at, exact, _shop(lines), _named(goods, _choose(goods, total)))
 
 
@@ -144,7 +144,7 @@ def _total(lines: Iterable[str]) -> int | None:
     return max(votes, key=lambda amount: (votes[amount], amount), default=None)
 
 
-def _moment(lines: list[str], now: int) -> tuple[int | None, bool]:
+def moment(lines: list[str], now: int) -> tuple[int | None, bool]:
     """The latest moment printed that is not in the future, the exact ones first."""
     today = datetime.fromtimestamp(now, LOCAL_TZ)
     found = []
