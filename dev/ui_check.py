@@ -493,6 +493,8 @@ def receipt(page: Page, name: str, rest: int) -> None:
     page.locator("#tabs button", has_text="Огляд").click()
     page.locator("#view:not(.busy) button.row", has_text="Чеки").click()
     page.wait_for_selector("#view:not(.busy) .hero .desc:has-text('Чеки')")
+    page.locator("label.row", has_text="Зберігати файли чеків").locator("input").check()
+    page.locator("#view:not(.busy) label.row:not(.off)", has_text="Видаляти з чату").wait_for()
     page.screenshot(path=OUT / f"{name}-30-receipts.png", full_page=True)
     page.locator("input[type=file]").set_input_files(
         {"name": "r.jpg", "mimeType": "image/jpeg", "buffer": photo.getvalue()}
@@ -550,6 +552,40 @@ def receipt(page: Page, name: str, rest: int) -> None:
     page.locator("#view:not(.busy) input[type=search]").press("Enter")
     page.locator("#view:not(.busy) .list .row", has_text="🧾").wait_for()
     page.screenshot(path=OUT / f"{name}-33-receipt-found.png")
+    files_of_receipts(page, name)
+
+
+def files_of_receipts(page: Page, name: str) -> None:
+    """Find the saved receipt, look at its photo, delete the receipt and take it back."""
+    page.locator("#tabs button", has_text="Огляд").click()
+    page.locator("#view:not(.busy) button.row", has_text="Чеки").click()
+    page.locator("#view:not(.busy) button.row", has_text="Усі чеки").click()
+    page.get_by_placeholder("Магазин чи товар").fill("ліхтар")
+    page.get_by_placeholder("Магазин чи товар").press("Enter")
+    page.locator("#view:not(.busy) button.row", has_text="📎").wait_for()
+    page.screenshot(path=OUT / f"{name}-39-archive.png")
+    page.locator("#view:not(.busy) button.row", has_text="📎").click()
+    page.locator("#view:not(.busy) button.chip", has_text="📷 Фото ·").click()
+    page.locator(".picture img").wait_for()
+    page.wait_for_timeout(500)  # decoded and drawn
+    drawn = page.locator(".picture img").bounding_box()
+    assert drawn is not None and drawn["height"] > 200, "the photo is not shown"
+    page.screenshot(path=OUT / f"{name}-39-file.png")
+    page.locator("#view:not(.busy) .back").click()
+    page.locator("#view:not(.busy) button.chip", has_text="Прибрати чек").click()
+    page.get_by_role("button", name="Точно видалити?").click()
+    page.wait_for_selector("#toast:not([hidden]):has-text('файл у кошику')")
+    page.locator("#view:not(.busy) .back").click()
+    page.locator("#view:not(.busy) button.row", has_text="Кошик").click()
+    page.locator("#view:not(.busy) button.row", has_text="чек видалено").wait_for()
+    page.screenshot(path=OUT / f"{name}-39-trash.png")
+    page.locator("#view:not(.busy) button.row", has_text="чек видалено").click()
+    page.get_by_role("button", name="Відновити").click()
+    page.wait_for_selector("#toast:not([hidden]):has-text('Відновлено')")
+    page.locator("#view:not(.busy) button.chip", has_text="📷 Фото ·").wait_for()
+    for _ in range(3):
+        page.locator("#view:not(.busy) .back").click()
+    page.locator("#tabs button", has_text="Операції").click()
 
 
 def question(page: Page, name: str) -> None:

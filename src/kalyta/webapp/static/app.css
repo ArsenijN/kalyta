@@ -137,6 +137,13 @@ button.row:active { background: var(--sep); }
 .form .item:first-child .move[aria-label="Вище"], .form .item:last-child .move[aria-label="Нижче"] { visibility: hidden; }
 .form .item .remove { border: 0; background: none; color: var(--hint); font: inherit; padding: 8px 4px; }
 .row .title.wrap { white-space: normal; overflow-wrap: anywhere; }
+.row .sub.wrap { white-space: normal; }
+.row.off { opacity: 0.5; }
+.hero + .chips, .hero ~ .chips.card-gap { justify-content: flex-start; }
+.picture { overflow: auto; border-radius: 12px; background: var(--section); }
+.picture p { padding: 24px 12px; }
+.picture img { display: block; width: 100%; }
+.picture.large img { width: 250%; max-width: none; }
 .chip:disabled, .primary:disabled { opacity: 0.5; }
 
 textarea, input, .form select {

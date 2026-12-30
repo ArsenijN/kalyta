@@ -442,7 +442,7 @@ const TAB_VIEWS = {
           h('div', { class: 'sub' }, 'перейменувати, об\u2019єднати, видалити'))),
       h('button', { class: 'row', onclick: () => open({ kind: 'receipts' }) },
         h('span', { class: 'main' }, h('div', { class: 'title' }, '🧾 Чеки'),
-          h('div', { class: 'sub' }, 'сфотографувати чек і знайти його платіж'))),
+          h('div', { class: 'sub' }, 'додати, знайти, файли чеків'))),
       importRow(data.import)));
     return h('div', null, parts);
   },
@@ -1015,6 +1015,22 @@ function receiptButtons(query, { txn, scan = true, label = '📷 Фото чи P
 const RECEIPT_STATUS = { queued: 'читається…', read: 'чекає перевірки', failed: 'не прочитався' };
 
 // In a payment: what was bought, or the way to add it.
+const FILE_KINDS = { jpg: '📷 Фото', png: '📷 Знімок', webp: '📷 Фото', heic: '📷 Фото', avif: '📷 Скан', pdf: '📄 PDF', xml: '📄 XML' };
+const fileKind = (f) => FILE_KINDS[f.kind] || '📄 Файл';
+
+function fileSize(bytes) {
+  const mb = bytes / 1024 / 1024;
+  if (mb >= 1000) return `${(mb / 1024).toFixed(1).replace('.', ',')} ГБ`;
+  return mb >= 1 ? `${mb.toFixed(1).replace('.', ',')} МБ` : `${Math.max(1, Math.round(bytes / 1024))} КБ`;
+}
+
+// The files a receipt was read from, each opening on a screen of its own.
+function fileChips(r) {
+  return r.files.length ? h('div', { class: 'chips card-gap' }, r.files.map((f) => h('button', {
+    class: 'chip', onclick: () => open({ kind: 'file', id: f.id, receipt: r.id }),
+  }, `${fileKind(f)} · ${fileSize(f.size)} ›`))) : null;
+}
+
 function receiptCard(data) {
   const r = data.receipt;
   const of = data.txn.id;
@@ -1023,23 +1039,160 @@ function receiptCard(data) {
     h('span', { class: 'amount' }, money(i.amount))))) : null;
   return h('div', null, h('h2', null, 'Чек'), items,
     r ? h('button', { class: 'chip card-gap', onclick: () => open({ kind: 'receipt', id: r.id }) },
-      items ? 'Змінити чек ›' : `Чек ${RECEIPT_STATUS[r.status]} ›`) : receiptButtons(`?txn=${of}`, { txn: of }));
+      items ? 'Змінити чек ›' : `Чек ${RECEIPT_STATUS[r.status]} ›`) : receiptButtons(`?txn=${of}`, { txn: of }),
+    r ? fileChips(r) : null);
 }
 
 SCREENS.receipts = async () => {
-  const { items } = await api('receipts');
+  const data = await api('receipts');
+  const { items, files } = data;
   return h('div', null,
     h('div', { class: 'hero' }, h('div', { class: 'desc' }, '🧾 Чеки')),
     h('p', { class: 'muted' }, 'Калита прочитає покупки з фото чи PDF і знайде платіж за сумою та часом. QR-код дає точну суму й час, але без покупок.'),
     receiptButtons(''),
-    h('p', { class: 'muted small' }, 'Щоб прочиталося краще: розправте чек, візьміть його цілим у кадр, без тіні. На скані може бути кілька чеків: вони з’являться тут окремо. Фото читає ваш сервер і одразу видаляє.'),
+    h('p', { class: 'muted small' }, 'Щоб прочиталося краще: розправте чек, візьміть його цілим у кадр, без тіні. На скані може бути кілька чеків: вони з’являться тут окремо. '
+      + (files.keep ? 'Фото читає ваш сервер і зберігає в себе.' : 'Фото читає ваш сервер і одразу видаляє.')),
     items.length ? [h('h2', null, 'Незавершені'), h('div', { class: 'list' }, items.map((r) => h('button', {
       class: 'row', onclick: () => open({ kind: 'receipt', id: r.id }),
     },
     h('span', { class: 'main' }, h('div', { class: 'title' }, r.shop || 'Чек'),
       h('div', { class: 'sub' }, [r.printed_at && when(r.printed_at), RECEIPT_STATUS[r.status]].filter(Boolean).join(' · '))),
-    r.total === null ? null : h('span', { class: 'amount' }, money(r.total)))))] : null);
+    r.total === null ? null : h('span', { class: 'amount' }, money(r.total)))))] : null,
+    data.saved ? [h('h2', null, 'Збережені'), h('div', { class: 'list' }, h('button', {
+      class: 'row', onclick: () => open({ kind: 'archive' }),
+    }, h('span', { class: 'main' }, h('div', { class: 'title' }, 'Усі чеки'), h('div', { class: 'sub' }, 'пошук за магазином і товаром')),
+    h('span', { class: 'amount' }, `${data.saved} ›`)))] : null,
+    receiptFiles(files));
 };
+
+// Whether the files stay on the server, and whether they leave the chat then.
+function receiptFiles(files) {
+  const toggle = (key, title, sub, disabled) => {
+    const box = h('input', { type: 'checkbox', checked: files[key], disabled });
+    box.addEventListener('change', async () => {
+      box.disabled = true;
+      try {
+        await api('receipts/files', { [key]: box.checked });
+        haptic('success');
+        show(window.scrollY);
+      } catch (e) {
+        haptic('error');
+        toast('⚠️ ' + e.message);
+        box.checked = files[key];
+        box.disabled = false;
+      }
+    });
+    return h('label', { class: 'row' + (disabled ? ' off' : '') },
+      h('span', { class: 'main' }, h('div', { class: 'title wrap' }, title), h('div', { class: 'sub wrap' }, sub)), box);
+  };
+  return [h('h2', null, 'Файли чеків'), h('div', { class: 'list' },
+    toggle('keep', 'Зберігати файли чеків', files.count ? `на сервері: ${files.count}, ${fileSize(files.size)}` : 'фото, PDF і XML лишатимуться на вашому сервері'),
+    toggle('tidy', 'Видаляти з чату надіслані чеки', 'ваше повідомлення зникне, коли чек прочитано, а файл збережено', !files.keep),
+    files.trash ? h('button', { class: 'row', onclick: () => open({ kind: 'trash' }) },
+      h('span', { class: 'main' }, h('div', { class: 'title' }, '🗑 Кошик')), h('span', { class: 'amount' }, `${files.trash} ›`)) : null)];
+}
+
+SCREENS.archive = async (screen) => {
+  const s = screen.search || (screen.search = { q: '', month: '', limit: 100 });
+  const params = new URLSearchParams({ limit: s.limit });
+  if (s.q) params.set('q', s.q);
+  if (s.month) params.set('month', s.month);
+  const data = await api('receipts/all?' + params);
+  const change = () => { screen.search = { q: q.value.trim(), month: month.value, limit: 100 }; show(); };
+  const q = h('input', { type: 'search', placeholder: 'Магазин чи товар', value: s.q, enterkeyhint: 'search' });
+  q.addEventListener('keydown', (e) => { if (e.key === 'Enter') { q.blur(); change(); } });
+  const month = h('select', { 'aria-label': 'Місяць', onchange: change },
+    h('option', { value: '' }, 'Усі місяці'),
+    data.months.map((m) => h('option', { value: m, selected: m === s.month }, `${monthName(m)} ${m.slice(0, 4)}`)));
+  return h('div', null,
+    h('div', { class: 'hero' }, h('div', { class: 'desc' }, '🧾 Усі чеки')),
+    h('div', { class: 'toolbar' }, q, month),
+    data.items.length ? h('div', { class: 'list' }, data.items.map((r) => h('button', {
+      class: 'row', onclick: () => open({ kind: 'receipt', id: r.id }),
+    },
+    h('span', { class: 'main' }, h('div', { class: 'title' }, r.shop),
+      h('div', { class: 'sub' }, `${when(r.time)} · позицій: ${r.bought}`)),
+    h('span', null, h('div', { class: 'amount' }, money(r.total)),
+      r.files ? h('div', { class: 'marks' }, h('span', { title: 'Є файл', 'aria-label': 'Є файл' }, '📎')) : null)))) : h('p', { class: 'empty' }, 'Нічого не знайдено'),
+    data.total > data.items.length ? h('button', {
+      class: 'primary', onclick: () => { s.limit += 100; show(window.scrollY); },
+    }, `Показати ще (${data.items.length} з ${data.total})`) : null);
+};
+
+SCREENS.trash = async () => {
+  const data = await api('receipts/trash');
+  const empty = asksTwice('Очистити кошик', () => 'Видалити все назавжди?', async () => {
+    await api('receipts/trash', { empty: true });
+    toast('✓ Кошик порожній');
+    back();
+  });
+  empty.className = 'chip card-gap';
+  return h('div', null,
+    h('div', { class: 'hero' }, h('div', { class: 'desc' }, '🗑 Кошик')),
+    data.items.length ? [
+      h('p', { class: 'muted small' }, `Файли видалених чеків. Кожен зникне назавжди через ${data.days} днів після видалення.`),
+      h('div', { class: 'list' }, data.items.map((f) => h('button', {
+        class: 'row', onclick: () => open({ kind: 'file', id: f.id }),
+      },
+      h('span', { class: 'main' }, h('div', { class: 'title' }, f.name || 'Чек'),
+        h('div', { class: 'sub' }, `${fileKind(f)} · ${f.whole ? 'чек видалено' : 'лише файл'} · до ${when(f.until, true)}`)),
+      f.total === null ? null : h('span', { class: 'amount' }, money(f.total))))),
+      empty] : h('p', { class: 'empty' }, 'Тут порожньо'));
+};
+
+SCREENS.file = async (screen) => {
+  const f = await api('files/' + screen.id);
+  const act = (what) => async () => {
+    const answer = await api('files/' + f.id, { do: what, receipt: screen.receipt });
+    haptic('success');
+    return answer;
+  };
+  const once = (label, action) => {
+    const button = h('button', { class: 'chip', onclick: async () => {
+      button.disabled = true;
+      try { await action(); } catch (e) { haptic('error'); toast('⚠️ ' + e.message); }
+      button.disabled = false;
+    } }, label);
+    return button;
+  };
+  const twice = (label, question, what, done) => {
+    const button = asksTwice(label, () => question, async () => { await act(what)(); toast(done); back(); });
+    button.className = 'chip';
+    return button;
+  };
+  const picture = h('div', { class: 'picture' }, h('p', { class: 'muted center' }, f.kind === 'xml' ? 'XML не показати як зображення: у ньому лише дані чека.' : 'Завантажую…'));
+  if (f.kind !== 'xml') showPicture(picture, f.id);
+  return h('div', null,
+    h('div', { class: 'hero' }, h('div', { class: 'desc' }, f.name), h('div', { class: 'muted small' }, `${fileKind(f)} · ${fileSize(f.size)}`)),
+    f.receipts.length > 1 ? h('p', { class: 'muted small center' }, `На ньому кілька чеків: ${f.receipts.length}`) : null,
+    h('div', { class: 'chips card-gap' },
+      f.deleted ? once('↩️ Відновити', async () => {
+        const { receipt } = await act('restore')();
+        toast('✓ Відновлено');
+        state.stack.pop();
+        open({ kind: 'receipt', id: receipt });
+      }) : null,
+      once('✈️ Надіслати в чат', async () => { await act('send')(); toast('✓ Надіслано в чат із ботом'); }),
+      !f.deleted && f.kind !== 'xml' && screen.receipt ? twice('🔄 Перечитати', 'Замінити позиції прочитаним?', 'read', 'Читаю чек…') : null,
+      f.deleted ? twice('Видалити назавжди', 'Точно назавжди?', 'purge', '✓ Файл видалено')
+        : twice('🗑 Видалити файл', 'У кошик? Чек залишиться', 'delete', '✓ Файл у кошику')),
+    picture);
+};
+
+// The page may not load a picture by its address: the server wants the launch data first.
+async function showPicture(box, id) {
+  try {
+    const response = await fetch(`/api/files/${id}/picture`, { headers: { Authorization: 'tma ' + initData }, cache: 'no-store' });
+    if (!response.ok) throw new ApiError((await response.json()).error, response.status);
+    const url = URL.createObjectURL(await response.blob());
+    const image = h('img', { alt: 'Чек', src: url, onclick: () => box.classList.toggle('large') });
+    image.addEventListener('load', () => URL.revokeObjectURL(url));
+    image.addEventListener('error', () => { box.replaceChildren(h('p', { class: 'muted center' }, 'Не вдалося показати')); });
+    box.replaceChildren(image);
+  } catch (e) {
+    box.replaceChildren(h('p', { class: 'muted center' }, e instanceof ApiError ? e.message : 'Немає зв\u2019язку з сервером'));
+  }
+}
 
 SCREENS.receipt = async (screen) => {
   const data = await api('receipts/' + screen.id);
@@ -1053,7 +1206,7 @@ SCREENS.receipt = async (screen) => {
     r.printed_at ? h('div', { class: 'muted small' }, when(r.printed_at)) : null);
   const drop = asksTwice(r.status === 'saved' ? 'Прибрати чек із платежу' : 'Видалити чек', () => 'Точно видалити?', async () => {
     await api('receipts/' + r.id, { delete: true });
-    toast('✓ Чек видалено');
+    toast(r.files.length ? '✓ Чек видалено, файл у кошику' : '✓ Чек видалено');
     back();
   });
   drop.className = 'chip';
@@ -1073,7 +1226,7 @@ SCREENS.receipt = async (screen) => {
     setTimeout(poll, 2000);
     return root;
   }
-  return h('div', null, hero, receiptForm(data), h('div', { class: 'card-gap' }, drop));
+  return h('div', null, hero, fileChips(r), receiptForm(data), h('div', { class: 'card-gap' }, drop));
 };
 
 const plain = (kop) => (kop < 0 ? '-' : '') + `${Math.floor(Math.abs(kop) / 100)},${String(Math.abs(kop) % 100).padStart(2, '0')}`;

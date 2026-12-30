@@ -1,22 +1,34 @@
 """Receipts of payments: queued photos and PDFs, what was read, the payment each belongs to.
 
 Reading only proposes. The owner checks the items, says which payment it was
-(or that it was paid in cash) and saves. A photo is deleted as soon as it is read.
+(or that it was paid in cash) and saves. A photo is deleted as soon as it is read,
+unless the owner wants the files kept (see ``receipt_files``).
 The items describe a payment; they do not touch its allocation.
 """
 
 from __future__ import annotations
 
 import asyncio
+import io
 import logging
 import sqlite3
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from itertools import chain
+from typing import Any
 
 from PIL import Image
 
-from kalyta import ocr, paddle, payment_slip, pdf, pile, receipt_text
+from kalyta import (
+    ocr,
+    paddle,
+    payment_slip,
+    pdf,
+    pile,
+    receipt_files,
+    receipt_text,
+    receipt_xml,
+)
 from kalyta.db import transaction
 from kalyta.ledger import FUND_CURRENCY, LedgerError, rename_transaction
 from kalyta.receipt_text import Item, Receipt
@@ -29,6 +41,8 @@ MAX_ITEMS = 200
 MOMENT = 15 * 60  # the till's clock and the bank's differ by this at most
 DAY = 86400
 LATELY = 14 * DAY  # where to look when the receipt's date could not be read
+MAX_SHOWN = 3 * 1024 * 1024  # shown as it is; a larger picture is made smaller first
+_SHOWN = {"jpg": "image/jpeg", "png": "image/png", "webp": "image/webp"}
 UNREADABLE = "Не вдалося прочитати. Сфотографуйте рівніше, при доброму світлі, або впишіть самі."
 TOO_LARGE = "Завелике зображення для сервера. Додайте його в застосунку або скануйте на 300 dpi."
 ALREADY = "Цей чек уже додано до платежу. Цей другий можна видалити."
@@ -144,6 +158,7 @@ def add_photo(
     txn_id: int | None = None,
     receipt_id: int | None = None,
     message_id: int | None = None,
+    sent_id: int | None = None,
 ) -> int:
     """Queue a photo: of a payment's receipt, another one of the same receipt, or of any."""
     with transaction(conn):
@@ -153,17 +168,17 @@ def add_photo(
             receipt_id = None if row is None else row[0]
         if receipt_id is None:
             added = conn.execute(
-                "INSERT INTO receipt (txn_id, status, photo, message_id)"
-                " VALUES (?, 'queued', ?, ?)",
-                (txn_id, photo, message_id),
+                "INSERT INTO receipt (txn_id, status, photo, message_id, sent_id)"
+                " VALUES (?, 'queued', ?, ?, ?)",
+                (txn_id, photo, message_id, sent_id),
             )
             assert added.lastrowid is not None
             return added.lastrowid
         # Items checked already are kept until there are new ones to put in their place.
         changed = conn.execute(
             "UPDATE receipt SET status = 'queued', photo = ?, error = NULL,"
-            " message_id = coalesce(?, message_id) WHERE id = ?",
-            (photo, message_id, receipt_id),
+            " message_id = coalesce(?, message_id), sent_id = ? WHERE id = ?",
+            (photo, message_id, sent_id, receipt_id),
         )
         if not changed.rowcount:
             raise LedgerError(f"receipt {receipt_id} does not exist")
@@ -299,8 +314,97 @@ def save(
     return txn_id
 
 
-def delete(conn: sqlite3.Connection, receipt_id: int) -> None:
-    conn.execute("DELETE FROM receipt WHERE id = ?", (receipt_id,))
+def delete(conn: sqlite3.Connection, receipt_id: int, *, into: int | None = None) -> None:
+    """Its files go to the trash, or to ``into``: another record of the same receipt."""
+    with transaction(conn):
+        receipt = load(conn, receipt_id)
+        if receipt is None:
+            return
+        if into is not None:
+            receipt_files.move(conn, receipt_id, into)
+        for file in receipt_files.of_receipt(conn, receipt_id):
+            if receipt_files.receipts_of(conn, file.id) == [receipt_id]:
+                receipt_files.throw(conn, file.id, _was(conn, receipt, whole=True))
+        conn.execute("DELETE FROM receipt WHERE id = ?", (receipt_id,))
+
+
+def _was(conn: sqlite3.Connection, receipt: StoredReceipt, *, whole: bool) -> dict[str, Any]:
+    """What to call a file in the trash and, for a deleted receipt, how to make it again."""
+    called = {"name": name(conn, receipt), "total": receipt.total, "at": receipt.printed_at}
+    if not whole or receipt.status not in ("read", "saved"):
+        return called
+    keys = ("txn_id", "status", "total", "printed_at", "exact_time", "title", "qr")
+    kept = {key: getattr(receipt, key) for key in keys}
+    return {**called, "receipt": {**kept, "items": [asdict(i) for i in receipt.items]}}
+
+
+def throw_file(conn: sqlite3.Connection, file_id: int) -> None:
+    """The file alone; the receipts read from it stay."""
+    of = receipt_files.receipts_of(conn, file_id)
+    first = load(conn, of[0]) if of else None
+    was = {} if first is None else _was(conn, first, whole=False)
+    receipt_files.throw(conn, file_id, {**was, "receipts": of})
+
+
+def restore(conn: sqlite3.Connection, file: receipt_files.File) -> tuple[int, bool]:
+    """Out of the trash: with the receipt it was thrown away with, or to be read anew.
+
+    Returns the receipt, and whether it is queued for reading.
+    """
+    with transaction(conn):
+        there = [r for r in file.was.get("receipts", ()) if load(conn, r) is not None]
+        if there:
+            receipt_files.take_back(conn, file.id, there)
+            return there[0], False
+        if (was := file.was.get("receipt")) is not None:
+            receipt_id = _make_again(conn, was, file.was.get("name"))
+            receipt_files.take_back(conn, file.id, [receipt_id])
+            return receipt_id, False
+        data = receipt_files.path(conn, file).read_bytes()
+        if file.kind == "xml":
+            found = receipt_xml.parse(data)
+            if found is None:
+                raise LedgerError("not a receipt's XML")
+            receipt_id = add_xml(conn, found)
+        else:
+            receipt_id = add_photo(conn, data)
+        receipt_files.take_back(conn, file.id, [receipt_id])
+        return receipt_id, file.kind != "xml"
+
+
+def _make_again(conn: sqlite3.Connection, was: dict[str, Any], shop: str | None) -> int:
+    """The payment may be gone since, or have another receipt: then it is to be checked."""
+    txn_id = was["txn_id"]
+    if txn_id is not None:
+        free = conn.execute(
+            "SELECT 1 FROM txn t WHERE t.id = ? AND t.amount < 0 AND t.cancelled_at IS NULL"
+            " AND NOT EXISTS (SELECT 1 FROM receipt r WHERE r.txn_id = t.id)",
+            (txn_id,),
+        ).fetchone()
+        txn_id = txn_id if free else None
+    row = conn.execute(
+        "INSERT INTO receipt (txn_id, status, total, printed_at, exact_time, title, qr, shop)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+        (
+            txn_id,
+            was["status"] if txn_id is not None else "read",
+            was["total"],
+            was["printed_at"],
+            int(was["exact_time"]),
+            was["title"],
+            was["qr"],
+            shop,
+        ),
+    ).fetchone()
+    _put_items(conn, int(row[0]), [Item(**i) for i in was["items"]])
+    return int(row[0])
+
+
+def read_again(conn: sqlite3.Connection, file: receipt_files.File, receipt_id: int) -> None:
+    """Queue a kept file as if it was just sent."""
+    if file.kind == "xml":
+        raise LedgerError("there is nothing to recognize in an XML")
+    add_photo(conn, receipt_files.path(conn, file).read_bytes(), receipt_id=receipt_id)
 
 
 def of_message(conn: sqlite3.Connection, message_id: int) -> StoredReceipt | None:
@@ -322,6 +426,21 @@ def _put_items(conn: sqlite3.Connection, receipt_id: int, items: Sequence[Item])
     )
 
 
+def preview(data: bytes, kind: str) -> tuple[bytes, str]:
+    """A picture of the file any phone can show, and its type; blocking."""
+    if kind in _SHOWN and len(data) <= MAX_SHOWN:
+        return data, _SHOWN[kind]
+    pages = [ocr.open_photo(p) for p in (pdf.pages(data) if kind == "pdf" else [data])]
+    whole = Image.new("L", (max(p.width for p in pages), sum(p.height for p in pages)), 255)
+    top = 0
+    for page in pages:
+        whole.paste(page, (0, top))
+        top += page.height
+    out = io.BytesIO()
+    whole.save(out, "JPEG", quality=80)
+    return out.getvalue(), "image/jpeg"
+
+
 # --- reading in the background -------------------------------------------------
 
 
@@ -336,6 +455,7 @@ class Told:
     message_id: int | None = None  # the bot's message waiting for it
     again: bool = False  # it was saved before; nothing was added
     instead: int | None = None  # the bot's message about the same one read before, now gone
+    sent_id: int | None = None  # the owner's message with the file, which is kept: to remove
 
 
 def read_photo(photo: bytes, *, now: int, total: int | None) -> list[Found]:
@@ -414,7 +534,8 @@ async def read_next(conn: sqlite3.Connection) -> list[Told] | None:
     One that is saved already is not added again.
     """
     row = conn.execute(
-        "SELECT id, photo, created_at FROM receipt WHERE status = 'queued' ORDER BY id LIMIT 1"
+        "SELECT id, photo, created_at, sent_id FROM receipt WHERE status = 'queued'"
+        " ORDER BY id LIMIT 1"
     ).fetchone()
     if row is None:
         return None
@@ -444,6 +565,7 @@ async def read_next(conn: sqlite3.Connection) -> list[Told] | None:
     first, code = found[0] if found else (Receipt(), None)
     read = bool(first.items) or first.total is not None
     told = [Told(receipt_id, before.message_id)]
+    written = await receipt_files.store(conn, photo)
     with transaction(conn):
         # The owner may have deleted it or sent a better photo meanwhile.
         changed = conn.execute(
@@ -470,16 +592,23 @@ async def read_next(conn: sqlite3.Connection) -> list[Told] | None:
             told += [_add_read(conn, *another) for another in found[1:]]
             if before.txn_id is None and (same := _same(conn, first, code, receipt_id)):
                 if same.status != "saved":
-                    delete(conn, same.id)  # read anew
+                    delete(conn, same.id, into=receipt_id)  # read anew
                     told[0] = replace(told[0], instead=same.message_id)
                 elif before.message_id is not None:
-                    delete(conn, receipt_id)
+                    delete(conn, receipt_id, into=same.id)
                     told[0] = Told(same.id, before.message_id, again=True)
                 else:  # the app is showing it
                     conn.execute(
                         "UPDATE receipt SET status = 'failed', error = ? WHERE id = ?",
                         (ALREADY, receipt_id),
                     )
+                    if written is not None:
+                        receipt_files.link(conn, written, [same.id])
+            ids = [one.id for one in told]
+            if written is not None and receipt_files.link(conn, written, ids):
+                ok = all((r := load(conn, i)) and r.status != "failed" for i in ids)
+                if ok and receipt_files.tidying(conn):
+                    told[0] = replace(told[0], sent_id=row["sent_id"])
     return told
 
 
@@ -506,10 +635,8 @@ def _same(
 def _add_read(conn: sqlite3.Connection, found: Receipt, code: str | None) -> Told:
     """One more receipt off the same scan."""
     same = _same(conn, found, code)
-    if same is not None:
-        if same.status == "saved":
-            return Told(same.id, again=True)
-        delete(conn, same.id)
+    if same is not None and same.status == "saved":
+        return Told(same.id, again=True)
     read = bool(found.items) or found.total is not None
     row = conn.execute(
         "INSERT INTO receipt (status, error, total, printed_at, exact_time, qr, shop)"
@@ -525,6 +652,8 @@ def _add_read(conn: sqlite3.Connection, found: Receipt, code: str | None) -> Tol
         ),
     ).fetchone()
     _put_items(conn, int(row[0]), found.items)
+    if same is not None:
+        delete(conn, same.id, into=int(row[0]))
     return Told(int(row[0]), instead=None if same is None else same.message_id)
 
 

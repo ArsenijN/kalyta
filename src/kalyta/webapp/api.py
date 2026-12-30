@@ -24,7 +24,17 @@ from typing import Any
 
 from aiohttp import web
 
-from kalyta import assistant, deduction, history, ocr, pdf, receipt_text, receipts, wallet
+from kalyta import (
+    assistant,
+    deduction,
+    history,
+    ocr,
+    pdf,
+    receipt_files,
+    receipt_text,
+    receipts,
+    wallet,
+)
 from kalyta.bot import logic
 from kalyta.bot.parse import MissingPartError, ParseError, parse_allocation
 from kalyta.categories import (
@@ -69,7 +79,7 @@ MAX_ITEMS = 100
 # client calls it needs are made directly), so everything but our origin is shut.
 CSP = (
     "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self';"
-    " img-src 'self' data:; base-uri 'none'; form-action 'none';"
+    " img-src 'self' data: blob:; base-uri 'none'; form-action 'none';"
     " frame-ancestors https://web.telegram.org"
 )
 
@@ -87,6 +97,8 @@ class WebApp:
     start_import: Callable[[], None] | None = None
     llm: LocalModel | None = None  # suggestions, if the owner runs a model
     on_receipt: Callable[[], None] = field(default=lambda: None)  # a photo is queued
+    # Sends a kept file to the owner's chat under this name; None without the bot.
+    send_file: Callable[[Path, str], Awaitable[None]] | None = None
     clock: Callable[[], float] = time.time
     chat: Chat = field(default_factory=Chat)  # the questions asked in the app
 
@@ -120,6 +132,13 @@ def add_routes(app: web.Application, webapp: WebApp) -> None:
     r.add_get("/api/ask", _api(_chat))
     r.add_post("/api/ask", _api(_ask))
     r.add_get("/api/receipts", _api(_receipts))
+    r.add_get("/api/receipts/all", _api(_all_receipts))
+    r.add_post("/api/receipts/files", _api(_choose_files))
+    r.add_get("/api/receipts/trash", _api(_trash))
+    r.add_post("/api/receipts/trash", _api(_empty_trash))
+    r.add_get("/api/files/{id:\\d+}", _api(_file))
+    r.add_post("/api/files/{id:\\d+}", _api(_change_file))
+    r.add_get("/api/files/{id:\\d+}/picture", _api(_file_picture))
     r.add_post("/api/receipts/photo", _api(_receipt_photo))
     r.add_post("/api/receipts/qr", _api(_receipt_qr))
     r.add_get("/api/receipts/{id:\\d+}", _api(_receipt))
@@ -178,7 +197,7 @@ async def _asset(request: web.Request) -> web.FileResponse:
 
 # --- the API -----------------------------------------------------------------
 
-Handler = Callable[[web.Request, sqlite3.Connection], Awaitable[dict[str, Any]]]
+Handler = Callable[[web.Request, sqlite3.Connection], Awaitable[dict[str, Any] | web.Response]]
 
 
 def _api(handler: Handler) -> Callable[[web.Request], Awaitable[web.Response]]:
@@ -195,7 +214,8 @@ def _api(handler: Handler) -> Callable[[web.Request], Awaitable[web.Response]]:
             log.warning("mini app: request refused: %s", exc)
             return _error(401, "Відкрийте застосунок із чату з ботом")
         try:
-            return web.json_response(await handler(request, webapp.conn))
+            answer = await handler(request, webapp.conn)
+            return answer if isinstance(answer, web.Response) else web.json_response(answer)
         except ApiError as exc:
             return _error(exc.status, str(exc), **exc.extra)
 
@@ -662,12 +682,174 @@ def _receipt_json(conn: sqlite3.Connection, receipt: receipts.StoredReceipt) -> 
         **{key: getattr(receipt, key) for key in keys},
         "shop": receipts.name(conn, receipt),
         "items": [asdict(i) for i in receipt.items],
+        "files": [_file_json(f) for f in receipt_files.of_receipt(conn, receipt.id)],
     }
 
 
+def _file_json(file: receipt_files.File) -> dict[str, Any]:
+    return {"id": file.id, "kind": file.kind, "size": file.size}
+
+
 async def _receipts(_: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:
-    """Receipts still to be read or checked."""
-    return {"items": [_receipt_json(conn, r) for r in receipts.unsaved(conn)]}
+    """Receipts still to be read or checked, and how the files are kept."""
+    count, size = receipt_files.usage(conn)
+    saved = conn.execute("SELECT count(*) FROM receipt WHERE status = 'saved'").fetchone()[0]
+    return {
+        "items": [_receipt_json(conn, r) for r in receipts.unsaved(conn)],
+        "saved": saved,
+        "files": {
+            "keep": receipt_files.keeping(conn),
+            "tidy": receipt_files.tidying(conn),
+            "count": count,
+            "size": size,
+            "trash": len(receipt_files.trash(conn)),
+        },
+    }
+
+
+async def _all_receipts(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:
+    """?q= in the names of the shop and the goods, ?month=2026-12, ?limit=; latest first."""
+    needle = " ".join(request.query.get("q", "").split()).casefold()
+    month, limit = request.query.get("month", ""), _query_id(request, "limit") or 100
+    since, until = logic.month_bounds(*_month_arg(month)) if month else (0, 1 << 62)
+    months: dict[str, None] = {}
+    found = []
+    for r in conn.execute(
+        "SELECT r.id, t.id AS txn_id, t.time, t.shown, -t.amount AS total,"
+        " t.shown || ' ' || t.description || ' ' || coalesce(r.shop, '') || ' ' || coalesce("
+        "   (SELECT group_concat(i.name, ' ') FROM receipt_item i WHERE i.receipt_id = r.id), '')"
+        "   AS texts,"
+        " (SELECT count(*) FROM receipt_file_of o WHERE o.receipt_id = r.id) AS files,"
+        " (SELECT count(*) FROM receipt_item i WHERE i.receipt_id = r.id) AS bought"
+        " FROM receipt r JOIN txn t ON t.id = r.txn_id WHERE r.status = 'saved'"
+        " ORDER BY t.time DESC, r.id DESC"
+    ):
+        months[datetime.fromtimestamp(r["time"], logic.LOCAL_TZ).strftime("%Y-%m")] = None
+        if since <= r["time"] < until and needle in r["texts"].casefold():
+            keys = ("id", "txn_id", "time", "total", "files", "bought")
+            found.append({**{k: r[k] for k in keys}, "shop": r["shown"]})
+    return {"items": found[:limit], "total": len(found), "months": list(months)}
+
+
+async def _choose_files(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:
+    """Body {"keep": true} and/or {"tidy": true}. Files kept already stay either way."""
+    body = await _json(request)
+    chosen = {
+        key: body[name]
+        for name, key in (("keep", receipt_files.KEEP), ("tidy", receipt_files.TIDY))
+        if name in body
+    }
+    if not chosen or not all(isinstance(v, bool) for v in chosen.values()):
+        raise ApiError(400, "keep, tidy — так чи ні")
+    if chosen.get(receipt_files.KEEP):
+        try:
+            receipt_files.folder(conn).mkdir(mode=0o750, exist_ok=True)
+        except OSError:
+            log.exception("no place for the files of receipts")
+            raise ApiError(503, "Сервер не може створити теку для файлів") from None
+    for key, on in chosen.items():
+        receipt_files.choose(conn, key, on)
+    return await _receipts(request, conn)
+
+
+async def _trash(_: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:
+    return {
+        "days": receipt_files.TRASH // 86400,
+        "items": [
+            {
+                **_file_json(f),
+                "until": (f.deleted_at or 0) + receipt_files.TRASH,
+                "whole": "receipts" not in f.was,  # the receipt was deleted, not only its file
+                **{key: f.was.get(key) for key in ("name", "total", "at")},
+            }
+            for f in receipt_files.trash(conn)
+        ],
+    }
+
+
+async def _empty_trash(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:
+    """Body {"empty": true}: for good."""
+    if (await _json(request)).get("empty") is not True:
+        raise ApiError(400, "Нічого робити")
+    receipt_files.purge(conn, receipt_files.trash(conn))
+    return await _trash(request, conn)
+
+
+def _load_file(request: web.Request, conn: sqlite3.Connection) -> receipt_files.File:
+    file = receipt_files.load(conn, int(request.match_info["id"]))
+    if file is None:
+        raise ApiError(404, "Цього файлу вже немає")
+    return file
+
+
+async def _file(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:
+    file = _load_file(request, conn)
+    return {
+        **_file_json(file),
+        "deleted": file.deleted_at is not None,
+        "name": _file_name(conn, file).rpartition(".")[0],
+        "receipts": receipt_files.receipts_of(conn, file.id),
+    }
+
+
+def _file_name(conn: sqlite3.Connection, file: receipt_files.File) -> str:
+    of = receipt_files.receipts_of(conn, file.id)
+    first = receipts.load(conn, of[0]) if of else None
+    shop = file.was.get("name") if first is None else receipts.name(conn, first)
+    at = file.was.get("at") if first is None else first.printed_at
+    day = f"{datetime.fromtimestamp(at, logic.LOCAL_TZ):%Y-%m-%d}" if at else ""
+    called = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', " ", f"Чек {day} {shop or ''}")
+    return f"{' '.join(called.split())}.{file.kind}"
+
+
+async def _file_picture(request: web.Request, conn: sqlite3.Connection) -> web.Response:
+    file = _load_file(request, conn)
+    try:
+        data = await asyncio.to_thread(receipt_files.path(conn, file).read_bytes)
+        picture, kind = await asyncio.to_thread(receipts.preview, data, file.kind)
+    except (OSError, ocr.OcrError) as exc:
+        log.warning("a receipt's file could not be shown: %s", type(exc).__name__)
+        raise ApiError(404, "Цей файл не показати, лише надіслати в чат") from None
+    return web.Response(body=picture, content_type=kind)
+
+
+async def _change_file(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:
+    """Body {"do": "send" | "read" | "delete" | "restore" | "purge"}; "read" anew needs
+    "receipt" as well."""
+    file, webapp, body = _load_file(request, conn), request.app[WEBAPP_KEY], await _json(request)
+    match body.get("do"):
+        case "send" if webapp.send_file is not None:
+            try:
+                await webapp.send_file(receipt_files.path(conn, file), _file_name(conn, file))
+            except Exception as exc:  # Telegram's, or the disk's
+                log.warning("a receipt's file could not be sent: %s", type(exc).__name__)
+                raise ApiError(502, "Не вдалося надіслати файл у чат") from None
+            return {}
+        case "read" if body.get("receipt") in receipt_files.receipts_of(conn, file.id):
+            try:
+                receipts.read_again(conn, file, body["receipt"])
+            except (OSError, LedgerError):
+                raise ApiError(400, "Цей файл не перечитати") from None
+            webapp.on_receipt()
+            return {}
+        case "delete" if file.deleted_at is None:
+            receipts.throw_file(conn, file.id)
+            return {}
+        case "restore" if file.deleted_at is not None:
+            try:
+                receipt_id, queued = receipts.restore(conn, file)
+            except (OSError, LedgerError):
+                raise ApiError(400, "Не вдалося відновити цей файл") from None
+            if queued:
+                webapp.on_receipt()
+            receipt = receipts.load(conn, receipt_id)
+            if receipt is not None and receipt.status == "saved" and receipt.txn_id is not None:
+                webapp.on_allocated(receipt.txn_id)
+            return {"receipt": receipt_id}
+        case "purge" if file.deleted_at is not None:
+            receipt_files.purge(conn, [file])
+            return {}
+    raise ApiError(400, "Цього з файлом не зробити")
 
 
 async def _receipt(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:

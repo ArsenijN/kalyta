@@ -6,7 +6,8 @@
 #   KALYTA_BACKUP_KEEP=30                 snapshots to keep
 #
 # 1. consistent snapshot (SQLite online backup, safe while the service runs) into data/backups/;
-# 2. keep the newest KALYTA_BACKUP_KEEP; 3. mirror data/backups/ to KALYTA_BACKUP_DIR.
+# 2. keep the newest KALYTA_BACKUP_KEEP; 3. mirror data/backups/ to KALYTA_BACKUP_DIR,
+#    and data/receipts/ (the files of receipts, when the owner keeps them) next to it.
 #
 # "kalyta-backup deploy" (install.sh runs it before an upgrade) only takes a local snapshot,
 # data/backups/deploy-<time>.db, whether or not cold storage is set up; the newest 10 are kept.
@@ -64,4 +65,10 @@ prune kalyta "$KEEP"
 
 mkdir -p "$DEST/db"
 rsync -rt --delete "$DATA/backups/" "$DEST/db/"
+# Files of receipts, if they are kept: each is copied once. With none here nothing is
+# touched there: after a lost disk that copy is the only one.
+if [ -n "$(find "$DATA/receipts" -type f ! -name '.*' -print -quit 2>/dev/null)" ]; then
+    mkdir -p "$DEST/receipts"
+    rsync -rt --delete --exclude '.*' "$DATA/receipts/" "$DEST/receipts/"
+fi
 echo "backup ok: $(ls -1 "$DEST/db" | wc -l) snapshots in $DEST"

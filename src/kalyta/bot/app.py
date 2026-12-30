@@ -51,6 +51,7 @@ from kalyta import (
     history,
     ocr,
     pdf,
+    receipt_files,
     receipt_link,
     receipt_xml,
     receipts,
@@ -886,6 +887,7 @@ def build_dispatcher(ctx: BotContext) -> Dispatcher:
                 data,
                 txn_id=None if target is None else target.txn_id,
                 message_id=sent.message_id,
+                sent_id=message.message_id,
             )
         except LedgerError:
             await sent.edit_text("⚠️ До цієї операції чек не додати: це не витрата.")
@@ -898,8 +900,8 @@ def build_dispatcher(ctx: BotContext) -> Dispatcher:
         file = message.document
         assert file is not None
         found = None
+        data = io.BytesIO()
         if (file.file_size or 0) <= receipt_xml.MAX_XML:
-            data = io.BytesIO()
             await bot.download(file, destination=data)
             found = receipt_xml.parse(data.getvalue())
         if found is None:
@@ -928,6 +930,11 @@ def build_dispatcher(ctx: BotContext) -> Dispatcher:
         receipts.set_message(ctx.conn, receipt_id, sent.message_id)
         if receipt.message_id is not None:  # the one about the photo has had its day
             await _refresh_receipt(bot, ctx, receipt.message_id)
+        written = await receipt_files.store(ctx.conn, data.getvalue())
+        if written is None or not receipt_files.link(ctx.conn, written, [receipt_id]):
+            return
+        if receipt_files.tidying(ctx.conn):
+            await _delete(bot, message.chat.id, [message.message_id])
 
     @owner.callback_query(F.data.startswith("r:"))
     async def on_receipt_saved(query: CallbackQuery, bot: Bot) -> None:
@@ -1108,6 +1115,20 @@ async def receipt_read(bot: Bot, ctx: BotContext, read: Sequence[receipts.Told])
             continue
         if not one.again:
             receipts.set_message(ctx.conn, one.id, sent.message_id)
+    try:
+        await _delete(bot, ctx.owner_id, [one.sent_id for one in read if one.sent_id is not None])
+    except TelegramAPIError as exc:
+        log.warning("could not remove a message with a receipt: %s", exc)
+
+
+def file_sender(bot: Bot, ctx: BotContext) -> Callable[[Path, str], Awaitable[None]]:
+    """What the Mini App calls to give the owner a kept file under a sensible name."""
+
+    async def send(path: Path, name: str) -> None:
+        assert ctx.owner_id is not None
+        await bot.send_document(ctx.owner_id, FSInputFile(path, filename=name))
+
+    return send
 
 
 async def notification_loop(bot: Bot, ctx: BotContext) -> None:

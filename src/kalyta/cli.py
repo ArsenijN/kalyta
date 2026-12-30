@@ -460,6 +460,7 @@ async def cmd_serve(settings: Settings, _: argparse.Namespace) -> int:
         BotContext,
         app_listener,
         build_dispatcher,
+        file_sender,
         import_finished,
         make_bot,
         notification_loop,
@@ -468,6 +469,7 @@ async def cmd_serve(settings: Settings, _: argparse.Namespace) -> int:
         run_polling,
     )
     from kalyta.local_model import unload_loop
+    from kalyta.receipt_files import sweep_loop
     from kalyta.receipts import Told, receipt_loop
     from kalyta.suggestions import suggestion_loop
     from kalyta.webapp.api import WebApp
@@ -500,6 +502,7 @@ async def cmd_serve(settings: Settings, _: argparse.Namespace) -> int:
             start_import=start_import,
             llm=llm,
             on_receipt=receipt_wake.set,
+            send_file=file_sender(bot, ctx) if bot is not None else None,
         ),
     )
     runner = web.AppRunner(app, access_log=None)
@@ -538,6 +541,7 @@ async def cmd_serve(settings: Settings, _: argparse.Namespace) -> int:
                 await receipt_read(bot, ctx, read)
 
         tasks.append(asyncio.create_task(receipt_loop(conn, receipt_wake, receipt_ready)))
+        tasks.append(asyncio.create_task(sweep_loop(conn)))
 
         if llm is not None:
             tasks.append(asyncio.create_task(unload_loop(llm)))
