@@ -31,6 +31,7 @@ LANGUAGES = "ukr+eng"
 TIMEOUT = 180.0  # an old server takes many times what a laptop does
 MAX_PIXELS = 40_000_000  # more is made smaller in a process of its own
 HUGE_PIXELS = 200_000_000  # A4 at 1200 dpi is 140
+FORMATS = ("JPEG", "PNG", "WEBP", "AVIF", "HEIF", "QOI")
 SCAN_SIDE = 5200  # kept of a scan: there may be several receipts on it
 LONG_SIDE = 2600  # of one receipt; more only takes time
 FIND_AT = 1500  # the long side when looking for where the text is
@@ -72,7 +73,7 @@ def open_photo(photo: bytes) -> Image.Image:
     try:
         # The size is checked below, before anything is decoded.
         warnings.simplefilter("ignore", Image.DecompressionBombWarning)
-        image = Image.open(io.BytesIO(photo), formats=("JPEG", "PNG", "WEBP", "AVIF", "HEIF"))
+        image = Image.open(io.BytesIO(photo), formats=FORMATS)
         image.draft("L", (SCAN_SIDE, SCAN_SIDE))  # a JPEG can be opened smaller at once
         pixels = image.width * image.height
         if pixels > HUGE_PIXELS:

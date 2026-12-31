@@ -6,6 +6,7 @@ The texts are made up, with the kinds of mistakes Tesseract makes on photos.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import io
 import json
 import shutil
@@ -23,11 +24,15 @@ from aiohttp.test_utils import TestClient, TestServer
 from PIL import Image, ImageDraw, ImageFont
 
 from kalyta import (
+    fiscal,
     ocr,
     paddle,
     payment_slip,
     pdf,
     pile,
+    qr_check,
+    reading,
+    receipt_files,
     receipt_link,
     receipt_xml,
     receipts,
@@ -226,7 +231,14 @@ def test_nothing_to_read(text: str) -> None:
 
 
 def test_qr_code() -> None:
-    assert parse_qr(QR) == Receipt(15050, T0 - PRINTED.second, True)
+    exact = Receipt(15050, T0 - PRINTED.second, True, fiscal="4000000001/1234567")
+    assert parse_qr(QR) == exact
+    # Tills write the sum and the time in their own ways.
+    for sm in ("150.5", "150.500", "150,50"):
+        assert parse_qr(QR.replace("150.50", sm)) == exact
+    morning = parse_qr(QR.replace(f"{PRINTED:%H:%M:%S}", "9:05"))
+    assert morning is not None and morning.printed_at is not None
+    assert f"{datetime.fromtimestamp(morning.printed_at, LOCAL_TZ):%H:%M}" == "09:05"
     for wrong in (
         "hello",
         QR.replace("https", "http"),
@@ -351,7 +363,8 @@ def test_finds_the_payment_by_sum_and_time(
     # It is taken now.
     again = receipts.add_photo(conn, b"the same one")
     read_all(conn)
-    assert near not in receipts.matches(conn, stored(conn, again))
+    assert receipts.current_id(conn, again) == receipt
+    assert receipts.unsaved(conn) == []
 
 
 def test_without_a_time_payments_of_the_day_are_offered(
@@ -653,7 +666,7 @@ def test_xml_replaces_what_was_read_from_the_photo(
     receipts.save(conn, receipt_id, stored(conn, receipt_id).items, txn_id=paid)
     send_file(conn)
     after = stored(conn, receipt_id)
-    assert (after.status, after.txn_id, after.items) == ("read", paid, BOUGHT)
+    assert (after.status, after.txn_id, after.items) == ("saved", paid, BOUGHT)
     assert after.shop == "Магазин Колосок"  # as the bank calls it
     assert conn.execute("SELECT count(*) FROM receipt").fetchone()[0] == 1
 
@@ -721,7 +734,7 @@ def test_a_drawn_receipt_is_read(engine: str, monkeypatch: pytest.MonkeyPatch) -
     ImageDraw.Draw(paper).multiline_text((60, 60), TEXT, fill="black", font=font, spacing=18)
     photo = io.BytesIO()
     paper.save(photo, "JPEG")
-    ((found, _),) = receipts.read_photo(photo.getvalue(), now=NOW, total=15050)
+    ((found, _),) = reading.read_photo(photo.getvalue(), now=NOW, total=15050)
     assert json.dumps([i.amount for i in found.items]) == "[5000, 10050]"
 
 
@@ -828,12 +841,12 @@ def test_pdf_of_pictures_is_read_as_a_photo(monkeypatch: pytest.MonkeyPatch) -> 
     file = scan_pdf(last)
     monkeypatch.setattr(ocr, "look", lambda image: (image, []))
     monkeypatch.setattr(ocr, "texts", lambda _: iter([TEXT]))
-    ((found, read_code),) = receipts.read_photo(file, now=NOW, total=None)
+    ((found, read_code),) = reading.read_photo(file, now=NOW, total=None)
     assert read_code == QR and found.adds_up and len(found.items) == 2
-    assert len(receipts.read_photo(scan_pdf(last, last), now=NOW, total=None)) == 2
+    assert len(reading.read_photo(scan_pdf(last, last), now=NOW, total=None)) == 2
     monkeypatch.setattr(ocr, "texts", lambda _: iter(()))  # the code alone, then
     blank = Image.new("L", (900, 1200), "white")
-    ((found, _),) = receipts.read_photo(scan_pdf(blank, last), now=NOW, total=None)
+    ((found, _),) = reading.read_photo(scan_pdf(blank, last), now=NOW, total=None)
     assert found.total == 15050 and found.items == ()
 
 
@@ -923,7 +936,7 @@ def test_tesseract_when_paddle_fails(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(ocr, "_program", fail)
     monkeypatch.setattr(ocr, "_tesseract", lambda *_: TEXT)
     monkeypatch.setattr(ocr, "_look", lambda: True)
-    ((found, _),) = receipts.read_photo(photo.getvalue(), now=NOW, total=None)
+    ((found, _),) = reading.read_photo(photo.getvalue(), now=NOW, total=None)
     assert found.adds_up
 
 
@@ -1035,9 +1048,9 @@ def test_the_same_receipt_once_more(
     receipts.save(conn, receipt.id, receipt.items, txn_id=paid)
     assert "уже є" in send()
     assert receipts.unsaved(conn) == []
-    app = receipts.add_photo(conn, b"photo")  # the app has its page open, so it stays
+    app = receipts.add_photo(conn, b"photo")  # the app has its page open
     read_all(conn)
-    assert stored(conn, app).error == receipts.ALREADY
+    assert receipts.load(conn, app) is None and receipts.current_id(conn, app) == receipt.id
     # In reply to the payment it takes the place of the saved one.
     assert receipts.add_photo(conn, b"photo", txn_id=paid) == receipt.id
     read_all(conn)
@@ -1059,7 +1072,7 @@ def test_the_slip_of_a_receipt_is_left_out() -> None:
     bought = (Receipt(1000, T0, True, "Крамниця", (Item("Лампа", 1000),)), None)
     slip = (Receipt(1000, T0 + 60, True, "Банк"), None)
     other = (Receipt(4000, T0 + 60, True, "Банк"), None)
-    assert receipts._without_slips([slip, bought, other]) == [bought, other]
+    assert reading._without_slips([slip, bought, other]) == [bought, other]
 
 
 def test_a_huge_scan_is_opened_smaller(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1370,3 +1383,367 @@ def test_the_year_is_shown_unless_it_is_this_month(monkeypatch: pytest.MonkeyPat
     assert logic.moment(at(2030, 1, 2, 9, 5)) == "02.01, 09:05"
     assert logic.moment(at(2029, 12, 31, 23, 59)) == "31.12.2029, 23:59"
     assert logic.moment(at(2029, 1, 15, 12)) == "15.01.2029, 12:00"
+
+
+# --- one receipt that comes several times -----------------------------------------
+
+
+def look_alike(minutes: int = 0, code: str = "") -> str:
+    """A code of a receipt of the same sum; without arguments, of the very same one."""
+    at_ = datetime.fromtimestamp(T0 + minutes * 60, LOCAL_TZ)
+    return QR.replace(f"{PRINTED:%H:%M:%S}", f"{at_:%H:%M:%S}").replace("&date", f"{code}&date")
+
+
+def test_a_photo_and_then_its_code(
+    conn: sqlite3.Connection, w: dict[str, int], reader: list[str]
+) -> None:
+    receipt = receipts.add_photo(conn, b"photo")
+    read_all(conn)
+    assert receipts.add_qr(conn, QR) == receipt
+    (found,) = receipts.unsaved(conn)
+    assert found.qr == QR and len(found.items) == 2
+
+
+def test_a_photo_does_not_spoil_an_xml(
+    conn: sqlite3.Connection, w: dict[str, int], reader: list[str]
+) -> None:
+    exact = Receipt(15050, T0, True, "Крамниця", (Item("Точна назва", 15050),))
+    receipt = receipts.add_xml(conn, exact)
+    receipts.add_qr(conn, QR)
+    sent = receipts.add_photo(conn, b"photo")
+    read_all(conn)
+    assert receipts.current_id(conn, sent) == stored(conn, receipts.current_id(conn, receipt)).id
+    (found,) = receipts.unsaved(conn)
+    assert (found.items, found.qr, found.source) == (exact.items, QR, "xml")
+    # Added to it by hand, it is not even read.
+    reader[0] = TEXT.replace("Ліхтар", "Лихтар")
+    receipts.add_photo(conn, b"photo", receipt_id=found.id)
+    read_all(conn)
+    assert stored(conn, found.id).items == exact.items
+    assert stored(conn, found.id).status == "read"
+
+
+def test_a_worse_photo_leaves_what_was_checked(
+    conn: sqlite3.Connection, w: dict[str, int], reader: list[str]
+) -> None:
+    paid = op(conn, w["card"], "p", T0, -15050)
+    receipt = receipts.add_photo(conn, b"photo", txn_id=paid)
+    read_all(conn)
+    mine = [Item("Ліхтар", 5000), Item("Батарейки", 10050)]
+    receipts.save(conn, receipt, mine)
+    reader[0] = TEXT.replace("50,00 A", "90,00 A")
+    receipts.add_photo(conn, b"another", txn_id=paid)
+    read_all(conn)
+    found = stored(conn, receipt)
+    assert (found.status, list(found.items), found.error) == ("saved", mine, receipts.KEPT)
+
+
+def test_the_owner_is_asked_about_look_alikes(
+    conn: sqlite3.Connection, w: dict[str, int], reader: list[str]
+) -> None:
+    receipt = receipts.add_photo(conn, b"photo")
+    read_all(conn)
+    other = receipts.add_qr(conn, look_alike(minutes=5))
+    assert other != receipt
+    assert [r.id for r in receipts.similar(conn, stored(conn, receipt))] == [other]
+    assert "Схожий чек" in logic.render_receipt(conn, stored(conn, receipt))
+
+    async def check(client: Any) -> None:
+        page = await get(client, f"/api/receipts/{other}")
+        assert [r["id"] for r in page["similar"]] == [receipt]
+        url = f"/api/receipts/{other}/same"
+        await post(client, url, {"with": receipt}, status=400)
+        await post(client, url, {"with": other, "same": True}, status=400)
+        assert await post(client, url, {"with": receipt, "same": False}) == {"receipt": other}
+        assert (await get(client, f"/api/receipts/{receipt}"))["similar"] == []
+        kept = (await post(client, url, {"with": receipt, "same": True}))["receipt"]
+        gone = receipt if kept == other else other
+        assert (await get(client, f"/api/receipts/{gone}"))["receipt"]["id"] == kept
+
+    run(conn, check)
+    (found,) = receipts.unsaved(conn)
+    assert found.qr is not None and len(found.items) == 2
+    # Different codes are different receipts, however alike.
+    receipts.add_qr(conn, look_alike(minutes=5, code="9"))
+    assert len(receipts.unsaved(conn)) == 2
+    assert receipts.similar(conn, stored(conn, found.id)) == []
+
+
+def test_what_changed_meanwhile_is_not_saved_over(
+    conn: sqlite3.Connection, w: dict[str, int], reader: list[str]
+) -> None:
+    paid = op(conn, w["card"], "p", T0, -15050)
+    receipt = receipts.add_photo(conn, b"photo")
+    read_all(conn)
+
+    async def check(client: Any) -> None:
+        url = f"/api/receipts/{receipt}"
+        seen = (await get(client, url))["receipt"]
+        body = {
+            "items": [{"name": "Старе", "amount": "150,50"}],
+            "txn": paid,
+            "version": seen["version"],
+        }
+        exact = Receipt(15050, T0, True, "Крамниця", (Item("Точна назва", 15050),))
+        assert receipts.add_xml(conn, exact) == receipt
+        assert "оновився" in (await post(client, url, body, status=409))["error"]
+        now = (await get(client, url))["receipt"]
+        assert (now["status"], now["items"][0]["name"]) == ("read", "Точна назва")
+        await post(client, url, {**body, "version": now["version"]})
+
+    run(conn, check)
+    assert stored(conn, receipt).status == "saved"
+
+
+def test_scanning_tells_whether_it_is_here(conn: sqlite3.Connection, w: dict[str, int]) -> None:
+    paid = op(conn, w["card"], "p", T0, -15050)
+
+    async def check(client: Any) -> None:
+        first = await post(client, "/api/receipts/qr", {"text": QR})
+        assert (first["known"], first["status"]) == (False, "read")
+        receipts.save(conn, first["receipt"], [Item("Лампа", 15050)], txn_id=paid)
+        again = await post(client, "/api/receipts/qr", {"text": QR})
+        assert again == {"receipt": first["receipt"], "known": True, "status": "saved"}
+
+    run(conn, check)
+    (found,) = conn.execute("SELECT status FROM receipt").fetchall()
+    assert found[0] == "saved"
+
+
+def test_an_xml_of_another_number_is_another_receipt(
+    conn: sqlite3.Connection, w: dict[str, int]
+) -> None:
+    exact = Receipt(15050, T0, True, "Крамниця", (Item("Лампа", 15050),), fiscal="4000000001/7")
+    first = receipts.add_xml(conn, exact)
+    assert receipts.add_xml(conn, exact) == first
+    assert receipts.add_xml(conn, dataclasses.replace(exact, fiscal="4000000001/8")) != first
+    # The minute may be told differently, the numbers are the same.
+    late = dataclasses.replace(exact, printed_at=T0 + 3600)
+    assert receipts.add_xml(conn, late) == first
+
+
+def test_the_file_has_the_numbers() -> None:
+    text = CLASSIC.replace('<E N="7"', '<E N="7" NO="0077"')
+    found = receipt_xml.parse(text.encode("cp1251"))
+    assert found is not None and found.fiscal == "4000000001/77"
+
+
+def test_links_are_offered_until_the_code_is_known(
+    conn: sqlite3.Connection, w: dict[str, int], reader: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    printed = TEXT + "ЧЕК № A1JkqBBBeeB\nФН ПРРО 4000000001\n"
+    monkeypatch.setattr(ocr, "look", lambda image: (image, [box(0, 0, "...")]))
+    monkeypatch.setattr(paddle, "lines", lambda _: printed)
+    monkeypatch.setattr(qr_check, "look", lambda _: [])
+    receipt = receipts.add_photo(conn, b"photo")
+    read_all(conn)
+    assert len(stored(conn, receipt).links) == 3
+    assert receipts.add_qr(conn, QR) == receipt
+    found = stored(conn, receipt)
+    assert found.links == () and found.fiscal == "4000000001/1234567"
+
+
+def test_a_code_confirmed_by_the_text_is_as_good(
+    conn: sqlite3.Connection, w: dict[str, int], reader: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    printed = TEXT + "ЧЕК № A1JkqBBBeeB\nФН ПРРО 4000000001\n"
+    monkeypatch.setattr(ocr, "look", lambda image: (image, [box(0, 0, "...")]))
+    monkeypatch.setattr(paddle, "lines", lambda _: printed)
+    monkeypatch.setattr(fiscal, "confirmed", lambda *_: QR)
+    receipt = receipts.add_photo(conn, b"photo")
+    read_all(conn)
+    found = stored(conn, receipt)
+    assert (found.qr, found.total, found.missing, found.links) == (QR, 15050, 0, ())
+
+
+def test_receipts_of_two_payments_are_not_merged(
+    conn: sqlite3.Connection, w: dict[str, int]
+) -> None:
+    ids = [
+        receipts.add_qr(
+            conn, look_alike(code=str(n)), txn_id=op(conn, w["card"], f"p{n}", T0, -15050)
+        )
+        for n in (1, 2)
+    ]
+    assert len(set(ids)) == 2
+    with pytest.raises(LedgerError):
+        receipts.merge(conn, *ids)
+
+
+def test_a_code_for_a_receipt_that_was_not_read(
+    conn: sqlite3.Connection, w: dict[str, int], reader: list[str]
+) -> None:
+    reader[0] = "..."
+    receipt = receipts.add_photo(conn, b"photo")
+    read_all(conn)
+    assert stored(conn, receipt).status == "failed"
+    assert receipts.add_qr(conn, QR, receipt_id=receipt) == receipt
+    found = stored(conn, receipt)
+    assert (found.status, found.total, found.error) == ("read", 15050, None)
+
+
+def test_the_number_of_a_merged_receipt_may_be_taken(
+    conn: sqlite3.Connection, w: dict[str, int], reader: list[str]
+) -> None:
+    kept = receipts.add_xml(conn, Receipt(15050, T0, True, None, (Item("Лампа", 15050),)))
+    receipts.save(conn, kept, [Item("Лампа", 15050)], txn_id=op(conn, w["card"], "p", T0, -15050))
+    gone = receipts.add_photo(conn, b"photo")
+    read_all(conn)
+    assert receipts.current_id(conn, gone) == kept
+    assert receipts.add_photo(conn, b"other") == gone  # SQLite gives the number again
+    assert receipts.current_id(conn, gone) == gone
+
+
+# --- nothing a photo does stops the service ---------------------------------------
+
+
+@pytest.mark.parametrize("keep", [False, True])
+def test_the_same_receipt_twice_on_one_photo(
+    conn: sqlite3.Connection, w: dict[str, int], monkeypatch: pytest.MonkeyPatch, keep: bool
+) -> None:
+    if keep:
+        receipt_files.choose(conn, receipt_files.KEEP, True)
+    one = Receipt(15050, T0, True, "Крамниця", (Item("Лампа", 15050),))
+    monkeypatch.setattr(reading, "read_apart", lambda *_, **__: [(one, None), (one, None)])
+    for n in range(2):
+        receipts.add_photo(conn, b"photo %d" % n, message_id=n + 1)
+        read_all(conn)
+        (found,) = receipts.unsaved(conn)
+        assert found.items == one.items
+        assert len(receipt_files.of_receipt(conn, found.id)) == (n + 1 if keep else 0)
+
+
+def test_a_photo_that_stops_the_service_is_given_up(
+    conn: sqlite3.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def stopped(*_: Any, **__: Any) -> None:
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(reading, "read_apart", stopped)
+    receipt = receipts.add_photo(conn, b"photo")
+    for _ in range(receipts.MAX_ATTEMPTS):
+        with pytest.raises(asyncio.CancelledError):
+            read_all(conn)
+        assert stored(conn, receipt).status == "queued"
+    read_all(conn)
+    found = stored(conn, receipt)
+    assert (found.status, found.error) == ("failed", receipts.TIRESOME)
+
+
+def test_the_queue_survives_a_failure(
+    conn: sqlite3.Connection, reader: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(receipts, "RETRY", 0)
+    receipts.add_photo(conn, b"one")
+    told: list[int] = []
+
+    async def go() -> None:
+        done = asyncio.Event()
+
+        async def on_read(read_: list[receipts.Told]) -> None:
+            told.append(read_[0].id)
+            if len(told) == 1:
+                receipts.add_photo(conn, b"two")
+                raise RuntimeError("no way to tell")
+            done.set()
+
+        loop = asyncio.create_task(receipts.receipt_loop(conn, asyncio.Event(), on_read))
+        await asyncio.wait_for(done.wait(), 5)
+        loop.cancel()
+
+    asyncio.run(go())
+    assert len(told) == 2
+
+
+@pytest.mark.apart
+def test_reading_in_a_process_of_its_own(monkeypatch: pytest.MonkeyPatch) -> None:
+    with pytest.raises(ocr.OcrError, match="not a photo"):
+        reading.read_apart(b"not a photo", now=NOW, total=None)
+    monkeypatch.setattr(reading, "TIMEOUT", 0.01)
+    with pytest.raises(ocr.OcrError, match="too long"):
+        reading.read_apart(b"not a photo", now=NOW, total=None)
+
+
+@pytest.mark.apart
+@pytest.mark.skipif(not ocr.available(), reason="no recognizer")
+def test_what_was_read_comes_back_whole() -> None:
+    code = zxingcpp.create_barcode(QR, zxingcpp.BarcodeFormat.QRCode)
+    picture = Image.fromarray(zxingcpp.write_barcode_to_image(code, scale=6)).convert("L")
+    page = Image.new("L", (900, 1200), "white")
+    page.paste(picture, (100, 100))
+    file = io.BytesIO()
+    page.save(file, "PNG")
+    ((found, read_code),) = reading.read_apart(file.getvalue(), now=NOW, total=None)
+    assert read_code == QR and (found.total, found.exact_time) == (15050, True)
+
+
+def test_a_qoi_picture() -> None:
+    # Pillow reads the format; a 2 x 1 picture: one white pixel, repeated.
+    data = b"qoif" + (2).to_bytes(4) + (1).to_bytes(4) + bytes([3, 0])
+    data += bytes([0xFE, 255, 255, 255, 0xC0]) + bytes(7) + b"\x01"
+    assert ocr.open_photo(data).size == (2, 1)
+    assert receipt_files.kind_of(data) == "qoi"
+
+
+# --- mistakes of reading ----------------------------------------------------------
+
+
+def test_the_heading_is_not_goods() -> None:
+    text = """ТОВ "ВИГАДАНА КРАМНИЦЯ"
+161
+Містечко, вул. Перша,    24,00
+ПН 000000000000
+Оператор 1
+Лампа вигадана    24,00 А
+Стілець вигаданий    30,00 А
+СУМА    54,00 ГРН
+"""
+    found = read([text], now=NOW)
+    assert [(i.name, i.amount) for i in found.items] == [
+        ("Лампа вигадана", 2400),
+        ("Стілець вигаданий", 3000),
+    ]
+
+
+def test_a_misread_price_is_told_by_the_quantity() -> None:
+    text = """Крамниця вигадана
+Лампа вигадана    24,00 А
+2 х 24.,00
+Стілець вигаданий    46,00
+СУМА    72,00 ГРН
+"""
+    assert [i.amount for i in read([text], now=NOW).items] == [2400, 4800]
+
+
+def test_a_name_under_the_price() -> None:
+    text = """Крамниця вигадана
+Чек № 1
+1.000 х 29.00    29.00 А
+Лампа вигадана
+1.000 х 34.00    34.00 А
+5.5х5.5см 00-1111
+СУМА    63,00 ГРН
+"""
+    found = read([text], now=NOW)
+    assert [i.amount for i in found.items] == [2900, 3400]
+    assert found.items[0].name == "Лампа вигадана"
+    assert found.items[1].name == "5.5х5.5см 00-1111"
+
+
+def test_the_better_reader_gives_the_names() -> None:
+    better = "Крамниця вигадана\nЧек № 1\nЛампа    24,00 А\nСтілець    38,00 А\nСУМА    54,00"
+    worse = "KPAMH\nЧек № 1\n/lamna ab    24,00 А\nCtineub    30,00 А\nСУМА    54,00"
+    found = read([better, worse], now=NOW, first_best=True)
+    assert [(i.name, i.amount) for i in found.items] == [("Лампа", 2400), ("Ctineub", 3000)]
+    # If no reading adds up, words are better than noise.
+    found = read([better, worse.replace("30,00", "31,00")], now=NOW, first_best=True)
+    assert [i.name for i in found.items] == ["Лампа", "Стілець"]
+
+
+def test_digits_taken_for_letters() -> None:
+    seen = [
+        box(50, 100, "На6ір 6атарейок"),
+        box(50, 140, "4ЕК № 6"),
+        box(50, 180, "ЛАМПА LED6 х6шт"),
+    ]
+    assert paddle.lines(seen).splitlines() == ["Набір батарейок", "ЧЕК № 6", "ЛАМПА LED6 х6шт"]

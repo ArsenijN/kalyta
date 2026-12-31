@@ -15,7 +15,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from PIL import Image
 
-from kalyta import receipt_files, receipts
+from kalyta import reading, receipt_files, receipts
 from kalyta.bot.app import BotContext, build_dispatcher, file_sender, receipt_read
 from kalyta.receipt_files import KEEP, TIDY
 from kalyta.webapp.api import WebApp, add_routes
@@ -276,7 +276,7 @@ def test_the_whole_way_in_the_app(
 
 @needs_poppler
 def test_pages_of_a_pdf_are_shown_as_a_picture() -> None:
-    data, kind = receipts.preview(text_pdf("Чек"), "pdf")
+    data, kind = reading.preview(text_pdf("Чек"), "pdf")
     assert kind == "image/jpeg" and Image.open(io.BytesIO(data)).height > 1000
 
 

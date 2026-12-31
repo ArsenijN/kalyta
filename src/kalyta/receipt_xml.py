@@ -12,7 +12,7 @@ from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from xml.etree import ElementTree
 
-from kalyta.receipt_text import LOCAL_TZ, MAX_NAME, Item, Receipt
+from kalyta.receipt_text import LOCAL_TZ, MAX_NAME, Item, Receipt, numbers
 
 MAX_XML = 1024 * 1024
 
@@ -53,7 +53,16 @@ def _classic(root: ElementTree.Element) -> Receipt | None:
         elif line.tag == "D" and (amount := int(line.get("SM", "0"))):
             more = line.get("TR") == "1"
             items.append(Item("Надбавка" if more else "Знижка", amount if more else -amount))
-    return Receipt(int(end.attrib["SM"]), _moment(end.attrib["TS"]), True, None, tuple(items))
+    dat = root.find(".//DAT")
+    till = end.get("FN") or (None if dat is None else dat.get("FN"))
+    return Receipt(
+        int(end.attrib["SM"]),
+        _moment(end.attrib["TS"]),
+        True,
+        None,
+        tuple(items),
+        fiscal=numbers(till, end.get("NO")),
+    )
 
 
 def _software(root: ElementTree.Element) -> Receipt | None:
@@ -80,7 +89,8 @@ def _software(root: ElementTree.Element) -> Receipt | None:
     day, time = text("CHECKHEAD/ORDERDATE"), text("CHECKHEAD/ORDERTIME").zfill(6)
     at = _moment(day[4:] + day[2:4] + day[:2] + time)
     shop = _name(text("CHECKHEAD/POINTNM") or text("CHECKHEAD/ORGNM")) or None
-    return Receipt(total, at, True, shop, tuple(items))
+    known = numbers(text("CHECKHEAD/CASHREGISTERNUM"), text("CHECKHEAD/ORDERTAXNUM"))
+    return Receipt(total, at, True, shop, tuple(items), fiscal=known)
 
 
 def _kopiyky(hryvnias: str) -> int:

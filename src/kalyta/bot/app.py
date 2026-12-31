@@ -930,6 +930,8 @@ def build_dispatcher(ctx: BotContext) -> Dispatcher:
         receipts.set_message(ctx.conn, receipt_id, sent.message_id)
         if receipt.message_id is not None:  # the one about the photo has had its day
             await _refresh_receipt(bot, ctx, receipt.message_id)
+        if receipt.status == "saved" and receipt.txn_id is not None:  # it names what was bought
+            await _after_allocation(bot, ctx, message.chat.id, receipt.txn_id, None)
         written = await receipt_files.store(ctx.conn, data.getvalue())
         if written is None or not receipt_files.link(ctx.conn, written, [receipt_id]):
             return
@@ -1012,7 +1014,7 @@ def _has_picture(message: Message) -> bool:
     if file is None:
         return False
     # Telegram does not know the type of the newer ones everywhere.
-    kinds = (".jpg", ".jpeg", ".png", ".webp", ".avif", ".heic", ".heif")
+    kinds = (".jpg", ".jpeg", ".png", ".webp", ".avif", ".heic", ".heif", ".qoi")
     known = (file.file_name or "").lower().endswith(kinds)
     return known or (file.mime_type or "").startswith("image/")
 
@@ -1097,7 +1099,7 @@ async def receipt_read(bot: Bot, ctx: BotContext, read: Sequence[receipts.Told])
         keyboard = None if one.again else _receipt_keyboard(ctx, receipt)
         if one.again:
             text += (
-                "\n\nТакий чек уже є, удруге не додаю. Щоб замінити його,"
+                "\n\nТакий чек уже є, удруге не додаю. Щоб перечитати його з цього файлу,"
                 " надішліть файл відповіддю на сам платіж."
             )
         try:

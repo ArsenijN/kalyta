@@ -908,7 +908,12 @@ async function shrink(file) {
   });
   const image = new Image();
   image.src = url;
-  try { await image.decode(); } catch (_) { throw new Error('Фото не відкривається'); }
+  try { await image.decode(); } catch (_) {
+    // A format this phone does not know, but the server may: QOI, HEIC, AVIF.
+    if (!/\.(qoi|heic|heif|avif)$/i.test(file.name)) throw new Error('Фото не відкривається');
+    if (file.size > PHOTO_BYTES) throw new Error('Завеликий файл: надішліть його боту');
+    return file;
+  }
   let side = Math.min(PHOTO_SIDE, Math.max(image.naturalWidth, image.naturalHeight));
   for (;;) {
     const scale = side / Math.max(image.naturalWidth, image.naturalHeight);
@@ -966,28 +971,40 @@ function renamable({ name, original, path, icon = '', fallback }) {
   return box;
 }
 
+// Since when a photo is being chosen or sent; the page is not drawn anew meanwhile.
+let picking = 0;
+
 // Buttons to photograph a receipt (or choose a photo or a PDF) and to scan its QR code.
 // "query" says what it belongs to: a payment, a receipt already here, or nothing yet.
-function receiptButtons(query, { txn, scan = true, label = '📷 Фото чи PDF', reopen = false } = {}) {
-  const input = h('input', { type: 'file', accept: 'image/*,application/pdf', hidden: true });
-  const photo = h('button', { class: 'chip', onclick: () => input.click() }, label);
-  const show_ = (id) => {
+function receiptButtons(query, { txn, receipt: of, scan = true, label = '📷 Фото чи PDF', reopen = false, scanLabel = '🔳 QR-код', onlyScan = false } = {}) {
+  const input = h('input', { type: 'file', accept: 'image/*,application/pdf,.qoi', hidden: true });
+  const photo = h('button', { class: 'chip', onclick: () => { picking = Date.now(); input.click(); } }, label);
+  input.addEventListener('cancel', () => { picking = 0; });
+  const show_ = (id, scanned_) => {
+    const top = state.stack[state.stack.length - 1];
     if (reopen) show();
-    else open({ kind: 'receipt', id });
+    else if (scanned_ && top && top.kind === 'receipt') { // the next one in place of the last
+      state.stack[state.stack.length - 1] = { kind: 'receipt', id, scanned: true };
+      show();
+    } else open({ kind: 'receipt', id, scanned: scanned_ });
   };
   input.addEventListener('change', async () => {
     const file = input.files[0];
-    input.value = '';
+    picking = 0;
     if (!file) return;
+    picking = Date.now();
     photo.disabled = true;
     photo.textContent = 'Надсилаю…';
     try {
       const { receipt } = await api('receipts/photo' + query, await shrink(file));
+      picking = 0;
       show_(receipt);
     } catch (e) {
       haptic('error');
       toast('⚠️ ' + (e instanceof TypeError ? 'Немає зв\u2019язку з сервером' : e.message));
     }
+    picking = 0;
+    input.value = '';
     photo.disabled = false;
     photo.textContent = label;
   });
@@ -998,9 +1015,13 @@ function receiptButtons(query, { txn, scan = true, label = '📷 Фото чи P
         scanned = null;
         tg('web_app_close_scan_qr_popup');
         try {
-          const { receipt } = await api('receipts/qr', { text, txn });
+          const { receipt, known, status } = await api('receipts/qr', { text, txn, receipt: of });
           haptic('success');
-          show_(receipt);
+          if (!of && !txn) {
+            toast(!known ? '➕ Новий чек, його ще не було'
+              : status === 'saved' ? '✓ Цей чек уже є, у платежі' : '✓ Цей чек уже є, ще не збережений');
+          }
+          show_(receipt, !of && !txn);
         } catch (e) {
           haptic('error');
           toast('⚠️ ' + e.message);
@@ -1008,14 +1029,14 @@ function receiptButtons(query, { txn, scan = true, label = '📷 Фото чи P
       };
       tg('web_app_open_scan_qr_popup', { text: 'QR-код унизу фіскального чека' });
     },
-  }, '🔳 QR-код') : null;
-  return h('div', { class: 'chips card-gap' }, input, photo, code);
+  }, scanLabel) : null;
+  return h('div', { class: 'chips card-gap' }, input, onlyScan ? null : photo, code);
 }
 
 const RECEIPT_STATUS = { queued: 'читається…', read: 'чекає перевірки', failed: 'не прочитався' };
 
 // In a payment: what was bought, or the way to add it.
-const FILE_KINDS = { jpg: '📷 Фото', png: '📷 Знімок', webp: '📷 Фото', heic: '📷 Фото', avif: '📷 Скан', pdf: '📄 PDF', xml: '📄 XML' };
+const FILE_KINDS = { jpg: '📷 Фото', png: '📷 Знімок', webp: '📷 Фото', heic: '📷 Фото', avif: '📷 Скан', qoi: '📷 Знімок', pdf: '📄 PDF', xml: '📄 XML' };
 const fileKind = (f) => FILE_KINDS[f.kind] || '📄 Файл';
 
 function fileSize(bytes) {
@@ -1046,7 +1067,7 @@ function receiptCard(data) {
 SCREENS.receipts = async () => {
   const data = await api('receipts');
   const { items, files } = data;
-  return h('div', null,
+  const root = h('div', null,
     h('div', { class: 'hero' }, h('div', { class: 'desc' }, '🧾 Чеки')),
     h('p', { class: 'muted' }, 'Калита прочитає покупки з фото чи PDF і знайде платіж за сумою та часом. QR-код дає точну суму й час, але без покупок.'),
     receiptButtons(''),
@@ -1063,6 +1084,8 @@ SCREENS.receipts = async () => {
     }, h('span', { class: 'main' }, h('div', { class: 'title' }, 'Усі чеки'), h('div', { class: 'sub' }, 'пошук за магазином і товаром')),
     h('span', { class: 'amount' }, `${data.saved} ›`)))] : null,
     receiptFiles(files));
+  follow(root, 'receipts', data, () => { show(window.scrollY); return true; }, 5000);
+  return root;
 };
 
 // Whether the files stay on the server, and whether they leave the chat then.
@@ -1194,9 +1217,66 @@ async function showPicture(box, id) {
   }
 }
 
+// Asks for the same data from time to time while the page is open and calls "changed"
+// when it is not what is shown: something was read, or a file was sent to the bot.
+function follow(root, path, data, changed, every = 3000) {
+  let shown = JSON.stringify(data);
+  const ask = async () => {
+    if (!root.isConnected) return;
+    if (!document.hidden && Date.now() - picking > 5 * 60000) {
+      try {
+        const now = await api(path);
+        if (!root.isConnected) return;
+        if (picking) { setTimeout(ask, every); return; }
+        if (JSON.stringify(now) !== shown) {
+          shown = JSON.stringify(now);
+          if (changed(now)) return;
+        }
+      } catch (e) {
+        if (e instanceof ApiError && e.status === 404 && root.isConnected) { changed(null); return; }
+        /* else offline for a moment */
+      }
+    }
+    setTimeout(ask, every);
+  };
+  setTimeout(ask, every);
+}
+
+// Of the same sum, about the same time: the owner knows whether it is the same paper.
+function similarCard(r, similar) {
+  if (!similar.length) return null;
+  const other = similar[0];
+  const answer = (same) => async (event) => {
+    for (const b of event.currentTarget.parentNode.children) b.disabled = true;
+    try {
+      const { receipt } = await api(`receipts/${r.id}/same`, { with: other.id, same });
+      haptic('success');
+      toast(same ? '✓ Тепер це один чек' : '✓ Це різні чеки');
+      state.stack[state.stack.length - 1].id = receipt;
+    } catch (e) {
+      haptic('error');
+      toast('⚠️ ' + e.message);
+    }
+    show();
+  };
+  return h('div', { class: 'card card-gap similar' },
+    h('div', null, '❓ Схоже на інший чек. Це той самий?'),
+    h('div', { class: 'muted small' },
+      [other.shop || 'Чек', money(other.total), other.printed_at ? when(other.printed_at) : 'час не прочитався',
+        other.status === 'saved' ? 'уже в платежі' : 'не збережений'].join(' · ')),
+    other.bought.length ? h('div', { class: 'muted small' }, other.bought.slice(0, 4).join(', ')) : null,
+    h('div', { class: 'chips' },
+      h('button', { class: 'chip', onclick: answer(true) }, 'Так, об\u2019єднати'),
+      h('button', { class: 'chip', onclick: answer(false) }, 'Ні, це різні')));
+}
+
 SCREENS.receipt = async (screen) => {
   const data = await api('receipts/' + screen.id);
   const r = data.receipt;
+  if (r.id !== screen.id) { // it turned out to be of one that was here
+    screen.id = r.id;
+    toast('Цей чек уже був: відкрито його');
+  }
   const hero = h('div', { class: 'hero' },
     renamable({
       name: r.shop, icon: '🧾 ', fallback: 'Чек', path: `receipts/${r.id}/name`,
@@ -1213,20 +1293,27 @@ SCREENS.receipt = async (screen) => {
   if (r.status === 'queued') {
     const root = h('div', null, hero, h('p', { class: 'center' }, '⏳ Читаю чек…'),
       h('p', { class: 'muted small center' }, 'Може тривати хвилину-дві. Чекати не обов\u2019язково: він буде в «Огляд» → «Чеки».'), drop);
-    const poll = async () => {
-      if (!root.isConnected) return;
-      try {
-        if ((await api('receipts/' + r.id)).receipt.status !== 'queued') {
-          if (root.isConnected) show();
-          return;
-        }
-      } catch (_) { /* offline for a moment */ }
-      setTimeout(poll, 2000);
-    };
-    setTimeout(poll, 2000);
+    follow(root, 'receipts/' + r.id, data, () => { show(); return true; }, 2000);
     return root;
   }
-  return h('div', null, hero, fileChips(r), receiptForm(data), h('div', { class: 'card-gap' }, drop));
+  const form = receiptForm(data);
+  const news = h('div', { class: 'news' });
+  const next = screen.scanned ? receiptButtons('', { onlyScan: true, scanLabel: '🔳 Сканувати ще один' }) : null;
+  const root = h('div', null, hero, next, news, similarCard(r, data.similar), fileChips(r), form, h('div', { class: 'card-gap' }, drop));
+  follow(root, 'receipts/' + r.id, data, (now) => {
+    const typing = root.contains(document.activeElement) && document.activeElement.tagName === 'INPUT';
+    if (!form.touched() && !typing) {
+      const gist = (one) => JSON.stringify([one.status, one.total, one.items, one.files, one.error]);
+      if (now && gist(now.receipt) !== gist(r)) toast('🔄 Чек оновився');
+      show(window.scrollY);
+      return true;
+    }
+    // What is being typed is not to be lost.
+    news.replaceChildren(h('button', { class: 'chip', onclick: () => show() },
+      now ? '🔄 Чек оновився. Показати нове замість вписаного' : '🗑 Чек видалено'));
+    return false;
+  });
+  return root;
 };
 
 const plain = (kop) => (kop < 0 ? '-' : '') + `${Math.floor(Math.abs(kop) / 100)},${String(Math.abs(kop) % 100).padStart(2, '0')}`;
@@ -1319,7 +1406,7 @@ function receiptForm(data) {
     if (wrong) throw new Error(wrong.name ? `Яка ціна: «${wrong.name}»?` : 'Кожній позиції потрібна назва');
     const vague = listed().find((i) => i.quantity === null);
     if (vague) throw new Error(`Скільки: «${vague.name}»?`);
-    const { txn } = await api('receipts/' + r.id, { items: listed(), txn: cash ? null : paid, anyway });
+    const { txn } = await api('receipts/' + r.id, { items: listed(), txn: cash ? null : paid, anyway, version: r.version });
     haptic('success');
     toast('✓ Чек збережено');
     // Back to the payment it was opened from, or on to the one it was found for.
@@ -1386,6 +1473,10 @@ function receiptForm(data) {
   const site = r.qr ? h('button', {
     class: 'chip', onclick: () => tg('web_app_open_link', { url: r.qr }),
   }, 'Чек на сайті ДПС ›') : null;
+  const guesses = r.qr || r.source === 'xml' ? [] : r.links;
+  // Everything adds up and is named: there is nothing the file would tell.
+  const vague = r.source !== 'xml' && (r.total === null || !r.items.length
+    || r.items.some((i) => !i.name) || r.items.reduce((all, i) => all + i.amount, 0) !== r.total);
   const form = h('div', null,
     r.error ? h('div', { class: 'card danger' }, '⚠️ ' + r.error) : null,
     where,
@@ -1393,10 +1484,19 @@ function receiptForm(data) {
     h('div', { class: 'chips' },
       h('button', { class: 'chip', onclick: () => { add({ name: '', amount: null }, true); refresh(); } }, '➕ Позиція'),
       h('button', { class: 'chip', onclick: () => { add({ name: 'Знижка', amount: null, discount: true }, true); refresh(); } }, '➖ Знижка'), site),
-    site ? h('p', { class: 'muted small' }, 'Унизу сторінки ДПС є кнопка «XML». Надішліть цей файл боту, і назви стануть точними.') : null,
+    guesses.length ? h('div', null, h('p', { class: 'muted small' }, guesses.length > 1
+      ? 'QR-код не прочитався, а схожі літери в номері легко сплутати. Котресь із цих посилань має відкрити чек:'
+      : 'QR-код не прочитався. Посилання складено з надрукованого на чеку:'),
+    h('div', { class: 'chips' }, guesses.map((url) => h('button', {
+      class: 'chip mono', onclick: () => tg('web_app_open_link', { url }),
+    }, `№ ${new URL(url).searchParams.get('id')} ›`)))) : null,
+    vague && (site || guesses.length) ? h('p', { class: 'muted small' }, 'Не все прочиталося точно. Унизу сторінки ДПС є кнопка «XML»: надішліть цей файл боту, і назви та ціни стануть правильними.') : null,
     save, error,
-    receiptButtons(`?receipt=${r.id}`, { scan: false, label: r.items.length ? '📷 Інше фото чи PDF' : '📷 Додати фото чи PDF', reopen: true }));
+    receiptButtons(`?receipt=${r.id}`, { receipt: r.id, scan: !r.qr && r.source !== 'xml' && r.status !== 'saved', label: r.items.length ? '📷 Інше фото чи PDF' : '📷 Додати фото чи PDF', reopen: true }));
   refresh();
+  const untouched = JSON.stringify(listed());
+  const payment = paid;
+  form.touched = () => cash || paid !== payment || JSON.stringify(listed()) !== untouched;
   return form;
 }
 

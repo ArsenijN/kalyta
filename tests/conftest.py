@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from kalyta import db
+from kalyta import db, reading
 
 
 @pytest.fixture
@@ -22,6 +22,13 @@ def conn(db_path: Path) -> Iterator[sqlite3.Connection]:
         yield connection
     finally:
         connection.close()
+
+
+@pytest.fixture(autouse=True)
+def reading_here(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Receipts are read in the tests' own process, where the recognizers are replaced."""
+    if "apart" not in request.keywords:
+        monkeypatch.setattr(reading, "read_apart", lambda *a, **kw: reading.read_photo(*a, **kw))
 
 
 # Bot fixtures live with their helpers; re-exported so any test module can use them.

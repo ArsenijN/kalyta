@@ -465,7 +465,7 @@ def stand_in_reader(conn: sqlite3.Connection) -> int:
     """Every photo "says" what this payment was for, with one price misread."""
     from datetime import datetime
 
-    from kalyta import ocr
+    from kalyta import ocr, reading
     from kalyta.receipt_text import LOCAL_TZ
 
     paid = conn.execute(
@@ -479,6 +479,7 @@ def stand_in_reader(conn: sqlite3.Connection) -> int:
         f"СУМА   {paid['paid'] / 100:.2f} ГРН\n"
         f"{datetime.fromtimestamp(paid['time'], LOCAL_TZ):%d.%m.%Y %H-%M-%S}\n"
     )
+    reading.read_apart = reading.read_photo  # these replace the reader of this process
     ocr.available = lambda: True
     ocr.look = lambda image: (image, [])
     ocr.qr_codes = lambda _: []
@@ -553,6 +554,70 @@ def receipt(page: Page, name: str, rest: int) -> None:
     page.locator("#view:not(.busy) .list .row", has_text="🧾").wait_for()
     page.screenshot(path=OUT / f"{name}-33-receipt-found.png")
     files_of_receipts(page, name)
+
+
+def look_alike(conn: sqlite3.Connection, n: int) -> None:
+    """A photo with no time on it, the code of the same receipt, then its XML."""
+    from kalyta import receipts
+    from kalyta.fiscal import links, printed
+    from kalyta.receipt_text import Item, Receipt
+
+    now = int(time.time()) // 60 * 60
+    if n == 0:
+        text = "ЧЕК № C1JkqAAAeeA\nФН ПРРО 4000000001\n01.02.2026 13:34:11"
+        told = printed(text, 7700)
+        assert told is not None
+        conn.execute(
+            "INSERT INTO receipt (status, total, shop, links) VALUES ('read', 7700, 'Крамниця', ?)",
+            (json.dumps(links(told)),),
+        )
+    elif n == 1:
+        receipts.add_qr(
+            conn,
+            "https://cabinet.tax.gov.ua/cashregs/check?id=1&fn=4000000001&sm=77.0"
+            f"&date={time.strftime('%Y%m%d&time=%H%M', time.localtime(now))}",
+        )
+    else:
+        exact = Receipt(7700, now, True, "Крамниця", (Item("Точна назва", 7700),))
+        receipts.add_xml(conn, exact)
+
+
+def same_receipts(page: Page, name: str, add: Callable[[int], None]) -> None:
+    """The list and the open receipt follow what comes; look-alikes are asked about."""
+    page.locator("#tabs button", has_text="Огляд").click()
+    page.locator("#view:not(.busy) button.row", has_text="Чеки").click()
+    page.wait_for_selector("#view:not(.busy) .hero .desc:has-text('Чеки')")
+    add(0)
+    page.locator("#view:not(.busy) .list .row", has_text="77,00").click(timeout=8000)
+    page.locator("button.chip", has_text="№ C1lkq").wait_for()
+    assert page.locator("button.chip", has_text="№ C").count() == 3
+    assert page.get_by_role("button", name="🔳 QR-код").count()
+    page.wait_for_timeout(500)  # the screen has moved in
+    page.screenshot(path=OUT / f"{name}-42-links.png", full_page=True)
+    page.locator("#view:not(.busy) .back").click()
+    add(1)
+    page.locator("#view:not(.busy) .list .row", has_text="77,00").nth(1).wait_for(timeout=8000)
+    page.locator("#view:not(.busy) .list .row", has_text="77,00").first.click()
+    page.get_by_text("Схоже на інший чек").wait_for()
+    page.wait_for_timeout(500)  # the screen has moved in
+    page.screenshot(path=OUT / f"{name}-43-similar.png", full_page=True)
+    page.get_by_label("Назва", exact=True).fill("Щось вписане")
+    add(2)
+    page.get_by_role("button", name="Показати нове замість вписаного").wait_for(timeout=8000)
+    assert page.get_by_label("Назва", exact=True).input_value() == "Щось вписане"
+    page.get_by_role("button", name="Показати нове замість вписаного").click()
+    page.locator("#view:not(.busy) .similar").wait_for()
+    assert page.get_by_label("Назва", exact=True).input_value() == "Точна назва"
+    page.get_by_role("button", name="Так, об\u2019єднати").click()
+    page.wait_for_selector("#toast:not([hidden]):has-text('один чек')")
+    page.locator("#view:not(.busy) .hero").wait_for()
+    page.wait_for_timeout(300)
+    assert not page.locator(".similar").count()
+    assert page.get_by_label("Назва", exact=True).input_value() == "Точна назва"
+    page.get_by_role("button", name="Видалити чек").click()
+    page.get_by_role("button", name="Точно видалити?").click()
+    page.wait_for_selector("#view:not(.busy) .hero .desc:has-text('Чеки')")
+    page.locator("#view:not(.busy) .back").click()
 
 
 def files_of_receipts(page: Page, name: str) -> None:
@@ -726,7 +791,7 @@ def check(name: str) -> int:
         WebApp(conn, BOT_TOKEN, OWNER, start_import=lambda: None, llm=model, on_receipt=wake.set),
     )
     rest = servers.call(lambda: stand_in_reader(conn))
-    reading = asyncio.run_coroutine_threadsafe(receipt_loop(conn, wake, ignore), servers.loop)
+    queue = asyncio.run_coroutine_threadsafe(receipt_loop(conn, wake, ignore), servers.loop)
     servers.start(app, app_port)
 
     problems: list[str] = []
@@ -771,6 +836,7 @@ def check(name: str) -> int:
                     ask_model(page, name)
                     cash_wallet(page, name, lambda: servers.call(lambda: add_withdrawal(conn)))
                     receipt(page, name, rest)
+                    same_receipts(page, name, lambda n: servers.call(lambda: look_alike(conn, n)))
                     question(page, name)
                 except Exception as exc:
                     page.screenshot(path=OUT / f"{name}-failed.png", full_page=True)
@@ -778,7 +844,7 @@ def check(name: str) -> int:
                 context.close()
             browser.close()
     finally:
-        reading.cancel()
+        queue.cancel()
         servers.call(conn.close)
         servers.stop()
 

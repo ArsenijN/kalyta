@@ -12,6 +12,7 @@ messages for that transaction up to date (``WebApp.on_allocated``).
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import re
 import sqlite3
@@ -30,6 +31,7 @@ from kalyta import (
     history,
     ocr,
     pdf,
+    reading,
     receipt_files,
     receipt_text,
     receipts,
@@ -144,6 +146,7 @@ def add_routes(app: web.Application, webapp: WebApp) -> None:
     r.add_get("/api/receipts/{id:\\d+}", _api(_receipt))
     r.add_post("/api/receipts/{id:\\d+}", _api(_save_receipt))
     r.add_post("/api/receipts/{id:\\d+}/name", _api(_rename_receipt))
+    r.add_post("/api/receipts/{id:\\d+}/same", _api(_same_receipt))
     r.add_get("/api/categories", _api(_categories))
     r.add_post("/api/categories/{id:\\d+}", _api(_change_category))
     r.add_post("/api/stale", _api(_hide_stale))
@@ -678,12 +681,20 @@ async def _ask(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any]
 
 def _receipt_json(conn: sqlite3.Connection, receipt: receipts.StoredReceipt) -> dict[str, Any]:
     keys = ("id", "txn_id", "status", "total", "printed_at", "exact_time", "title", "qr", "error")
+    keys += ("links", "source")
     return {
         **{key: getattr(receipt, key) for key in keys},
         "shop": receipts.name(conn, receipt),
         "items": [asdict(i) for i in receipt.items],
+        "version": _version(receipt),
         "files": [_file_json(f) for f in receipt_files.of_receipt(conn, receipt.id)],
     }
+
+
+def _version(receipt: receipts.StoredReceipt) -> str:
+    """Of what the owner checks: another one after an XML or a photo came."""
+    said = repr((receipt.source, receipt.total, receipt.items))
+    return hashlib.sha256(said.encode()).hexdigest()[:16]
 
 
 def _file_json(file: receipt_files.File) -> dict[str, Any]:
@@ -806,7 +817,7 @@ async def _file_picture(request: web.Request, conn: sqlite3.Connection) -> web.R
     file = _load_file(request, conn)
     try:
         data = await asyncio.to_thread(receipt_files.path(conn, file).read_bytes)
-        picture, kind = await asyncio.to_thread(receipts.preview, data, file.kind)
+        picture, kind = await asyncio.to_thread(reading.preview, data, file.kind)
     except (OSError, ocr.OcrError) as exc:
         log.warning("a receipt's file could not be shown: %s", type(exc).__name__)
         raise ApiError(404, "Цей файл не показати, лише надіслати в чат") from None
@@ -854,7 +865,8 @@ async def _change_file(request: web.Request, conn: sqlite3.Connection) -> dict[s
 
 async def _receipt(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:
     """What was read, and the payments it may belong to unless that is known."""
-    receipt = receipts.load(conn, int(request.match_info["id"]))
+    wanted = int(request.match_info["id"])
+    receipt = receipts.load(conn, wanted) or receipts.load(conn, receipts.current_id(conn, wanted))
     if receipt is None:
         raise ApiError(404, "Цього чека вже немає")
     fixed = receipt.txn_id is not None
@@ -867,7 +879,37 @@ async def _receipt(request: web.Request, conn: sqlite3.Connection) -> dict[str, 
         "payments": [_txn_json(v) for v in views if v is not None],
         # Not on a card: it can be written down as paid out of the wallet.
         "cash": not fixed and cash is not None and (at is None or at >= cash.since),
+        "similar": [
+            {
+                **{key: getattr(r, key) for key in ("id", "status", "total", "printed_at")},
+                "shop": receipts.name(conn, r),
+                "bought": [i.name for i in r.items],
+            }
+            for r in receipts.similar(conn, receipt)
+        ],
     }
+
+
+async def _same_receipt(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:
+    """{"with": 7, "same": true}: the owner says whether these two are one receipt."""
+    receipt_id, body = int(request.match_info["id"]), await _json(request)
+    other = body.get("with")
+    if type(other) is not int or type(body.get("same")) is not bool:
+        raise ApiError(400, "Потрібні with і same")
+    before = [receipts.load(conn, i) for i in (receipt_id, other)]
+    try:
+        if body["same"]:
+            receipt_id = receipts.merge(conn, receipt_id, other)
+        else:
+            receipts.tell_apart(conn, receipt_id, other)
+    except LedgerError:
+        raise ApiError(400, "Не вдалося: котрийсь із чеків уже змінився") from None
+    for one in before:
+        _tell_of_receipt(request, one)
+    kept = receipts.load(conn, receipt_id)
+    if kept is not None and kept.status == "saved" and kept.txn_id is not None:
+        request.app[WEBAPP_KEY].on_allocated(kept.txn_id)  # it may name the goods better now
+    return {"receipt": receipt_id}
 
 
 def _tell_of_receipt(request: web.Request, receipt: receipts.StoredReceipt | None) -> None:
@@ -899,25 +941,30 @@ async def _receipt_photo(request: web.Request, conn: sqlite3.Connection) -> dict
 
 
 async def _receipt_qr(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:
-    """Body {"text": what the code says, "txn": 5 (optional)}."""
+    """Body {"text": what the code says}, and of what, if known: "txn": 5 or "receipt": 7."""
     body = await _json(request)
-    txn_id = body.get("txn")
-    if txn_id is not None and type(txn_id) is not int:
-        raise ApiError(400, "txn — число")
+    txn_id, receipt_id = body.get("txn"), body.get("receipt")
+    if any(i is not None and type(i) is not int for i in (txn_id, receipt_id)):
+        raise ApiError(400, "txn і receipt — числа")
     text = _short(body, "text") or ""
     if receipt_text.parse_qr(text) is None:
         raise ApiError(400, "Це не QR-код фіскального чека")
+    before = {r[0] for r in conn.execute("SELECT id FROM receipt")}
     try:
-        receipt_id = receipts.add_qr(conn, text, txn_id=txn_id)
+        receipt_id = receipts.add_qr(conn, text, txn_id=txn_id, receipt_id=receipt_id)
     except LedgerError:
         raise ApiError(400, "Чек на іншу суму, ніж цей платіж") from None
-    _tell_of_receipt(request, receipts.load(conn, receipt_id))
-    return {"receipt": receipt_id}
+    receipt = receipts.load(conn, receipt_id)
+    _tell_of_receipt(request, receipt)
+    assert receipt is not None
+    # The owner also scans to see whether a receipt is here already.
+    return {"receipt": receipt_id, "known": receipt_id in before, "status": receipt.status}
 
 
 async def _save_receipt(request: web.Request, conn: sqlite3.Connection) -> dict[str, Any]:
     """{"items": [{"name", "amount": "24,00", "quantity"}], "txn": 5} as the owner
-    checked them; "txn": null for cash; "anyway": true when they do not add up.
+    checked them; "txn": null for cash; "anyway": true when they do not add up;
+    "version": of the receipt they were looking at, refused if it is another one now.
     Or {"delete": true}."""
     receipt_id = int(request.match_info["id"])
     body = await _json(request)
@@ -933,6 +980,9 @@ async def _save_receipt(request: web.Request, conn: sqlite3.Connection) -> dict[
         raise ApiError(400, "Потрібні позиції чека")
     if txn_id is not None and type(txn_id) is not int:
         raise ApiError(400, "txn — число")
+    now = receipts.load(conn, receipt_id)
+    if (seen := body.get("version")) is not None and (now is None or _version(now) != seen):
+        raise ApiError(409, "Чек щойно оновився. Перегляньте нове й збережіть ще раз")
     items = [
         Item(_short(i, "name") or "", _signed_amount(i), _short(i, "quantity") or None)
         for i in listed

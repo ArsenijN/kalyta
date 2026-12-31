@@ -45,7 +45,7 @@ from kalyta.ledger import (
     set_note,
 )
 from kalyta.money import format_money, parse_amount
-from kalyta.receipts import StoredReceipt, matches
+from kalyta.receipts import StoredReceipt, matches, similar
 from kalyta.receipts import name as receipt_name
 from kalyta.settlements import (
     TRANSFER_MCC,
@@ -504,6 +504,15 @@ def render_receipt(conn: sqlite3.Connection, receipt: StoredReceipt) -> str:
             else "Цей платіж?"
             if found == 1
             else "Який із платежів?"
+        )
+    if like := similar(conn, receipt):
+        of = like[0]
+        seen = " ".join(
+            filter(None, [receipt_name(conn, of), of.printed_at and moment(of.printed_at)])
+        )
+        lines.append(
+            f"❓ Схожий чек уже є: {html.escape(seen or 'на ту саму суму')}."
+            " Якщо це він, об'єднайте їх у застосунку."
         )
     return "\n".join(lines)
 

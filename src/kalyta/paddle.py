@@ -33,7 +33,12 @@ _FILES = {
 FIND_AT = 1280  # the long side when looking for lines: less loses them, more takes memory
 SURE = 0.6
 
-_PRICE = re.compile(r"[-−]?\d[\d ]*[.,]\s?\d\d\s?\S{0,3}")
+_PRICE = re.compile(r"[-−]?\d[\d ]*[.,]{1,2}\s?\d\d\s?\S{0,3}")
+# Digits it takes for the letters they look like.
+_SIX = re.compile(r"(?<=[а-яіїєґ]{2})6(?=[^\W\d_])|\b6(?=[а-яіїєґ]{3})", re.I)
+# A receipt's number: capitals and the alphabet matter there.
+_OWN_NUMBER = re.compile(r"^(\W*[ч4][еe][кk]\b\W*(?:(?:N[oо]?|№|ФН)\b)?)(.*\d.*)$", re.I)
+_FOUR = re.compile(r"\b4(?=[ЕеEe][КкKk]\b)")
 _WORD = re.compile(r"[^\W\d_]+")
 _LATIN, _CYRILLIC = "ABCEHIKMOPTXYaceikopxy", "АВСЕНІКМОРТХУасеікорху"
 _TO_CYRILLIC = str.maketrans(_LATIN, _CYRILLIC)
@@ -89,7 +94,16 @@ def lines(boxes: Iterable[Box]) -> str:
         else:
             rows[id(price)] = (price.left_y, price.text)
     ordered = sorted(rows.values(), key=lambda row: row[0])
-    return "\n".join(_WORD.sub(_one_alphabet, text) for _, text in ordered)
+    return "\n".join(_letters(text) for _, text in ordered)
+
+
+def _letters(line: str) -> str:
+    if (number := _OWN_NUMBER.match(line)) is not None:
+        return _letters(number[1]) + number[2]
+    line = _WORD.sub(_one_alphabet, _FOUR.sub("Ч", line))
+    return _SIX.sub(
+        lambda m: "Б" if line[m.end()].isupper() and line[: m.start()][-1:].isupper() else "б", line
+    )
 
 
 def unmixed(text: str) -> str:
@@ -188,14 +202,18 @@ def _read(picture: bytes) -> list[Box]:
     return boxes
 
 
+def step_back() -> None:
+    """The service matters more: it goes first, and this is what to stop if memory runs out."""
+    os.setpriority(os.PRIO_PROCESS, 0, max(10, os.getpriority(os.PRIO_PROCESS, 0)))
+    with contextlib.suppress(OSError):
+        Path("/proc/self/oom_score_adj").write_text("1000")
+
+
 def main() -> None:
     if sys.argv[1:] == ["fetch"]:
         fetch()
         return
-    # The service matters more: it goes first, and this is what to stop if memory runs out.
-    os.nice(10)
-    with contextlib.suppress(OSError):
-        Path("/proc/self/oom_score_adj").write_text("1000")
+    step_back()
     sys.stdout.reconfigure(encoding="utf-8")  # type: ignore[union-attr]
     given = sys.stdin.buffer.read()
     if sys.argv[1] == "shrink":
