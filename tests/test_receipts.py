@@ -1012,6 +1012,11 @@ def test_receipts_on_a_scan_are_told_apart() -> None:
     far = [box(640, 440, "Дякуємо за покупку")]  # under a gap, but there is no total in it
     found = pile.parts([*below, *far, *second, *first], has_total)
     assert [set(p.boxes) for p in found] == [{*second, *far}, set(first), set(below)]
+    # Under its QR code a receipt goes on, further from itself than from the one beside it.
+    foot = [box(700, 560, "ФН ПРРО 4000000001")]
+    long = [*first, *(box(50, 340 + n * 40, "Повертайтеся") for n in range(8))]
+    found = pile.parts([*long, *second, *foot], has_total)
+    assert [set(p.boxes) for p in found] == [{*second, *foot}, set(long)]
     turned = pile.parts([*first, *side(paper(50, 60, "40,00 А"))], has_total)
     assert sorted(p.sideways for p in turned) == [False, True]
     assert pile.parts([], has_total) == []
@@ -1790,3 +1795,13 @@ def test_digits_taken_for_letters() -> None:
         box(50, 180, "ЛАМПА LED6 х6шт"),
     ]
     assert paddle.lines(seen).splitlines() == ["Набір батарейок", "ЧЕК № 6", "ЛАМПА LED6 х6шт"]
+
+
+def test_a_misread_comma_and_bar_code() -> None:
+    text = (
+        'ТОВ "Крамниця"\n1×    17,00\nШ трижкод 4820000000001\nЛампа біла мала\n17;00А\n'
+        "1×    12,00\nШтриход 4820000000002\nСвічка синя велика\n12,00А\nСУМА    29,00 грн\n"
+    )
+    found = read([text], now=NOW)
+    assert found.adds_up
+    assert [i.name for i in found.items] == ["Лампа біла мала", "Свічка синя велика"]

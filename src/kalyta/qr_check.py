@@ -4,6 +4,9 @@ A receipt's code is a link made of what is also printed: the moment, the sum, th
 the till and of the receipt. The latter is mixed letters, and one misread leads nowhere. But
 the check bytes of a code depend on every letter: those of a wrong guess differ from the seen
 ones in half of the bits, those of the right one only where the paper is damaged.
+
+``restore`` needs less: with everything but the numbers put right from the print, there are
+often few enough mistakes left for the check bytes to correct, as in any code.
 """
 
 from __future__ import annotations
@@ -17,7 +20,10 @@ from itertools import combinations
 import zxingcpp
 from PIL import Image
 
+from kalyta.reed_solomon import check_bytes, corrected
+
 MAX_VERSION = 15
+MAX_RESTORED = 12
 MAX_GUESSES = 4  # the best of the ways a till may write its link
 DIGITS = "0123456789"
 LETTERS = DIGITS + "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_"
@@ -89,44 +95,6 @@ def encode(text: bytes, shape: Shape) -> tuple[bytes, ...] | None:
         blocks.append(data[start : start + one])
         start += one
     return tuple(blocks)
-
-
-def _tables() -> tuple[list[int], list[int]]:
-    powers, value = [], 1
-    for _ in range(255):
-        powers.append(value)
-        value = value << 1 ^ (0x11D if value & 0x80 else 0)
-    logs = [0] * 256
-    for n, power in enumerate(powers):
-        logs[power] = n
-    return powers * 2, logs
-
-
-_POWERS, _LOGS = _tables()
-
-
-@cache
-def _steps(count: int) -> list[int]:
-    """For each leading byte, what the division takes away: all the check bytes at once."""
-    generator = [1]
-    for n in range(count):
-        longer = [*generator, 0]
-        for i, factor in enumerate(generator):
-            longer[i + 1] ^= _POWERS[_LOGS[factor] + n]
-        generator = longer
-    return [
-        int.from_bytes(bytes(_POWERS[_LOGS[f] + _LOGS[lead]] if lead else 0 for f in generator[1:]))
-        for lead in range(256)
-    ]
-
-
-def check_bytes(data: bytes, count: int) -> bytes:
-    """Reed-Solomon."""
-    steps, high, low = _steps(count), 8 * (count - 1), (1 << 8 * (count - 1)) - 1
-    rest = 0
-    for byte in data:
-        rest = (rest & low) << 8 ^ steps[rest >> high ^ byte]
-    return rest.to_bytes(count)
 
 
 @cache
@@ -231,6 +199,58 @@ def _seen(shape: Shape, attempts: Sequence[Sequence[bool]]) -> Seen:
 
 def _apart(one: bytes, other: bytes) -> int:
     return (int.from_bytes(one) ^ int.from_bytes(other)).bit_count()
+
+
+def restore(seen: Seen, guesses: Sequence[tuple[str, Sequence[int]]]) -> str | None:
+    """The text of the code when all but the given places of a guess is known; else None.
+
+    Letters there are taken from the code, not from the guess: only their count matters.
+    By chance it fits once in many millions.
+    """
+    told = []
+    for text, unknown in guesses:
+        zeros, ones = bytearray(text.encode()), bytearray(text.encode())
+        for place in unknown:
+            zeros[place], ones[place] = 0, 0xFF
+        known, other = encode(bytes(zeros), seen.shape), encode(bytes(ones), seen.shape)
+        if known is None or other is None:
+            continue
+        free = [
+            bytes(a ^ b for a, b in zip(*pair, strict=True))
+            for pair in zip(known, other, strict=True)
+        ]
+        filled = [
+            bytes(k | s & f for k, s, f in zip(*three, strict=True))
+            for three in zip(known, seen.data, free, strict=True)
+        ]
+        told.append((sum(map(_apart, filled, seen.data)), text, unknown, known, free, filled))
+    told.sort(key=lambda t: t[0])
+    for _, text, unknown, known, free, filled in told[:MAX_RESTORED]:
+        blocks = []
+        for data, check in zip(filled, seen.check, strict=True):
+            right = corrected(data + check, len(check))
+            if right is None:
+                break
+            blocks.append(right[: len(data)])
+        else:
+            if any(
+                (r ^ k) & ~f
+                for three in zip(blocks, known, free, strict=True)
+                for r, k, f in zip(*three, strict=True)
+            ):
+                continue  # what is known for certain would have to change
+            found = _text(blocks, seen.shape, len(text))
+            if all(chr(found[place]) in LETTERS for place in unknown):
+                return found.decode()
+    return None
+
+
+def _text(blocks: Sequence[bytes], shape: Shape, length: int) -> bytes:
+    """Back from ``encode``."""
+    data = b"".join(blocks)
+    start = 4 + (16 if shape.version > 9 else 8)
+    bits = int.from_bytes(data) >> 8 * len(data) - start - 8 * length
+    return (bits & (1 << 8 * length) - 1).to_bytes(length)
 
 
 def confirm(seen: Seen, guesses: Sequence[tuple[str, Sequence[int]]]) -> str | None:

@@ -57,8 +57,14 @@ def parts(boxes: Sequence[Box], is_receipt: Callable[[Sequence[Box]], bool]) -> 
         return found
     added: list[list[Box]] = [list(p.boxes) for p in found]
     for piece in rest:
-        near = min(range(len(found)), key=lambda i: _apart(found[i], piece))
-        if _apart(found[near], piece) < 12 * line and not found[near].sideways:
+        close = [
+            i for i, one in enumerate(found) if not one.sideways and _apart(one, piece) < 12 * line
+        ]
+        if close:
+            # What is under a QR code is further from its receipt than from the next one.
+            near = min(
+                close, key=lambda i: (not _in_column(found[i], piece), _apart(found[i], piece))
+            )
             added[near] += piece.boxes
     joined = [Part(tuple(b)) for b in added]
     return sorted(joined, key=lambda p: (p.area[1], p.area[0]))
@@ -76,6 +82,12 @@ def _cut(boxes: list[Box], line: float) -> list[list[Box]]:
                 return _cut(ordered[:i], line) + _cut(ordered[i:], line)
             reached = max(reached, end(box))
     return [boxes]
+
+
+def _in_column(whole: Part, piece: Part) -> bool:
+    """The piece is right above or below, by most of its width."""
+    (l1, _, r1, _), (l2, _, r2, _) = whole.area, piece.area
+    return min(r1, r2) - max(l1, l2) > (r2 - l2) / 2
 
 
 def _apart(a: Part, b: Part) -> float:

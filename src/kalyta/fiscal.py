@@ -100,14 +100,23 @@ def links(told: Printed) -> list[str]:
 
 def confirmed(image: Image.Image, told: Printed) -> str | None:
     """The link out of a QR code that is there but too damaged to be read by itself."""
+    printed = list(_written(told, told.number))
+    # Any number of letters may be misread, but there must be as many of them.
+    guesses = printed + (list(_written(told, "?" * 11)) if len(told.number) != 11 else [])
+    only_number = [(text, places[: -len(told.till)]) for text, places in guesses]
     for seen in qr_check.look(image):
-        if (link := qr_check.confirm(seen, list(_written(told)))) is not None:
+        link = (
+            qr_check.restore(seen, only_number)
+            or qr_check.restore(seen, guesses)
+            or qr_check.confirm(seen, printed)
+        )
+        if link is not None:
             return link
     return None
 
 
-def _written(told: Printed) -> Iterator[tuple[str, list[int]]]:
-    """All the ways tills are known to write it, with where the numbers are."""
+def _written(told: Printed, number: str) -> Iterator[tuple[str, list[int]]]:
+    """All the ways tills are known to write it, with where the numbers are: its own first."""
     whole, rest = divmod(told.total, 100)
     sums = {f"{whole}.{rest:02}", f"{whole}.{rest:02}".removesuffix("0")}
     if not rest:
@@ -117,7 +126,7 @@ def _written(told: Printed) -> Iterator[tuple[str, list[int]]]:
         times |= {f"{told.at:{form}}" for form in ("%H%M%S", "%H:%M:%S", " %H:%M:%S")}
     for order, time, total in product(_ORDERS, sorted(times), sorted(sums)):
         parts = {
-            "id": told.number,
+            "id": number,
             "fn": told.till,
             "date": f"{told.at:%Y%m%d}",
             "time": time,

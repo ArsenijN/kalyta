@@ -22,10 +22,10 @@ MAX_NAME = 100
 MOMENT = 15 * 60  # the till's clock and the bank's differ by this at most
 
 _DATE = re.compile(r"(\d{2})\s?[.,/-]\s?(\d{2})[.,/ -]\s?(2\d{3})(?:\D{1,6}(\d{2})[-:. ](\d{2}))?")
-_AMOUNT = re.compile(r"(?<![\d.,])(\d{1,6}|\d{1,3} \d{3})[.,] ?(\d{2})(?!\d*[.,:]?\d*%)")
+_AMOUNT = re.compile(r"(?<![\d.,])(\d{1,6}|\d{1,3} \d{3})[.,;] ?(\d{2})(?!\d*[.,:]?\d*%)")
 # At the end of a line; the tax letter after it is often read as a digit or a sign.
 _PRICE = re.compile(
-    r"(?<![\d.,])(\d{1,6}|\d{1,3} \d{3})[.,] ?(\d{2})(?:\d|\s?[^\d\s]{1,2}|\s\d)?\s*$"
+    r"(?<![\d.,])(\d{1,6}|\d{1,3} \d{3})[.,;] ?(\d{2})(?:\d|\s?[^\d\s]{1,2}|\s\d)?\s*$"
 )
 _NO_COMMA = re.compile(r"(\d{1,4})(\d{2})(?: \S)?")  # a price whose comma was not seen
 _QUANTITY = re.compile(
@@ -47,7 +47,10 @@ _HEAD = re.compile(
     r"|^\W*\d{10,12}\W*$",
     re.I,
 )
-_SERVICE = re.compile(r"уктз|штрих|[- ]код\b|\bпдв\b|\bакциз|\bкасир|\bчек\b|\bек[: ]|знижка", re.I)
+_SERVICE = re.compile(
+    r"уктз|ш\s?тр[иі]\w{0,3}од|штрих|[- ]код\b|\bпдв\b|\bакциз|\bкасир|\bчек\b|\bек[: ]|знижка",
+    re.I,
+)
 _CODES = re.compile(r"^\W*(?:(?:арт|дрт|код|ко|no|n|мо|№)\b\W*)*(?:\d{3,}\W+)?", re.I)
 
 

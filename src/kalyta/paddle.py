@@ -33,7 +33,7 @@ _FILES = {
 FIND_AT = 1280  # the long side when looking for lines: less loses them, more takes memory
 SURE = 0.6
 
-_PRICE = re.compile(r"[-−]?\d[\d ]*[.,]{1,2}\s?\d\d\s?\S{0,3}")
+_PRICE = re.compile(r"[-−]?\d[\d ]*[.,;]{1,2}\s?\d\d\s?\S{0,3}")
 # Digits it takes for the letters they look like.
 _SIX = re.compile(r"(?<=[а-яіїєґ]{2})6(?=[^\W\d_])|\b6(?=[а-яіїєґ]{3})", re.I)
 # A receipt's number: capitals and the alphabet matter there.

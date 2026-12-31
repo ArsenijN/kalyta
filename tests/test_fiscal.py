@@ -6,6 +6,7 @@ All the numbers are made up.
 from __future__ import annotations
 
 import random
+from dataclasses import replace
 from datetime import datetime
 from urllib.parse import parse_qs, urlsplit
 
@@ -13,7 +14,7 @@ import pytest
 import zxingcpp
 from PIL import Image
 
-from kalyta import fiscal, qr_check
+from kalyta import fiscal, qr_check, reed_solomon
 from kalyta.receipt_text import parse_qr
 
 TEXT = """ТОВ "ВИГАДАНА КРАМНИЦЯ"
@@ -131,6 +132,55 @@ def test_a_damaged_code_corrects_the_number(order: str, monkeypatch: pytest.Monk
         other = real.replace("AllkqB8BeeB", "Zx7_pQr-Tw2")
         monkeypatch.setattr(qr_check, "look", lambda _, s=shape, o=other: [damaged(o, s, 0.1)])
         assert fiscal.confirmed(picture, told) is None
+
+
+def test_mistakes_are_corrected_up_to_the_limit() -> None:
+    dice = random.Random(3)
+    for count in (7, 10, 16, 30):
+        for wrong in range(count // 2 + 2):
+            data = dice.randbytes(40)
+            word = data + qr_check.check_bytes(data, count)
+            seen = bytearray(word)
+            for place in dice.sample(range(len(word)), wrong):
+                seen[place] ^= dice.randrange(1, 256)
+            right = reed_solomon.corrected(bytes(seen), count)
+            assert right == word if wrong <= count // 2 else right != word
+
+
+def spoiled(text: str, shape: qr_check.Shape, known: int, others: int) -> qr_check.Seen:
+    """In each block, this many wrong bytes of the data and of the check ones."""
+    dice = random.Random(5)
+
+    def spoil(data: bytes, wrong: int) -> bytes:
+        seen = bytearray(data)
+        for place in dice.sample(range(len(data)), wrong):
+            seen[place] ^= dice.randrange(1, 256)
+        return bytes(seen)
+
+    blocks = qr_check.encode(text.encode(), shape)
+    assert blocks is not None
+    check = [spoil(qr_check.check_bytes(b, shape.check), others) for b in blocks]
+    return qr_check.Seen(shape, tuple(spoil(b, known) for b in blocks), tuple(check))
+
+
+@pytest.mark.parametrize("number", ["T1kxe6WdhK4", "T1kx06", "T1kxe6WdhK"])
+def test_a_number_read_all_wrong_is_taken_from_the_code(
+    number: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    order = "date=20261114&time=1334&id=T7xkeWbdnRa&sm=63.0&fn=4000000001"
+    real, shape = fiscal.SITE + order, qr_check.Shape(6, "M", 7)
+    told = fiscal.printed(TEXT.replace("A1JkqBBBeeB", number), 6300)
+    assert told is not None and told.number == number
+    picture = Image.new("L", (1, 1))
+    monkeypatch.setattr(qr_check, "look", lambda _: [spoiled(real, shape, 9, 3)])
+    assert fiscal.confirmed(picture, told) == real
+    # The till's number was misread, too.
+    monkeypatch.setattr(qr_check, "look", lambda _: [spoiled(real, shape, 3, 2)])
+    assert fiscal.confirmed(picture, replace(told, till="4000000007")) == real
+    # Another sum: it is not the code of this receipt.
+    assert fiscal.confirmed(picture, replace(told, total=6400)) is None
+    monkeypatch.setattr(qr_check, "look", lambda _: [spoiled(real, shape, 9, 9)])
+    assert fiscal.confirmed(picture, told) is None
 
 
 def test_no_code_on_the_picture() -> None:
