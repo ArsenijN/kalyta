@@ -17,6 +17,7 @@ from PIL import Image
 
 from kalyta import reading, receipt_files, receipts
 from kalyta.bot.app import BotContext, build_dispatcher, file_sender, receipt_read
+from kalyta.ledger import LedgerError
 from kalyta.receipt_files import KEEP, TIDY
 from kalyta.webapp.api import WebApp, add_routes
 from tests.bot_helpers import OWNER, T0, op
@@ -29,6 +30,7 @@ from tests.test_receipts import (
     needs_poppler,
     read_all,
     reader,
+    signature,
     stored,
     text_pdf,
 )
@@ -191,6 +193,22 @@ def test_the_chat_is_tidied_only_when_the_file_is_safe(
     assert not receipt_files.tidying(conn)
 
 
+def test_a_signed_file_is_kept_as_it_came(conn: sqlite3.Connection, kept: Path) -> None:
+    bot = FileBot()
+    bot.file = signature(CLASSIC.encode("cp1251"))
+    asyncio.run(build_dispatcher(BotContext(conn, OWNER)).feed_update(bot, file_update()))
+    (receipt,) = receipts.unsaved(conn)
+    (file,) = receipt_files.of_receipt(conn, receipt.id)
+    assert file.kind == "p7s" and receipt_files.path(conn, file).read_bytes() == bot.file
+    with pytest.raises(LedgerError):  # nothing to recognize
+        receipts.read_again(conn, file, receipt.id)
+    receipt_files.throw(conn, file.id, {})
+    trashed = receipt_files.load(conn, file.id)
+    assert trashed is not None
+    _, queued = receipts.restore(conn, trashed)
+    assert not queued
+
+
 @pytest.mark.parametrize("tidy", [False, True])
 def test_an_xml_is_kept_too(conn: sqlite3.Connection, kept: Path, tidy: bool) -> None:
     receipt_files.choose(conn, TIDY, tidy)
@@ -296,6 +314,8 @@ def test_a_file_sent_to_the_chat(conn: sqlite3.Connection, tmp_path: Path) -> No
         (b"\0\0\0 ftypheic", "heic"),
         (b"%PDF-1.4", "pdf"),
         (b"\xef\xbb\xbf <?xml", "xml"),
+        (signature(b"<RQ/>"), "p7s"),
+        (signature(None), "p7s"),
         (b"..", "bin"),
     ],
 )

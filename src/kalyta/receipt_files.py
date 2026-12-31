@@ -1,4 +1,5 @@
-"""The files receipts came as: photos, PDFs, XML. Kept only if the owner turned that on.
+"""The files receipts came as: photos, PDFs, XML, signed or not. Kept only if the
+owner turned that on.
 
 They lie in ``receipts/`` next to the database, each named by its contents, so the same
 file is never there twice. One that no receipt needs goes to the trash and is removed
@@ -20,7 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from kalyta import pdf
+from kalyta import pdf, signed
 from kalyta.db import transaction
 
 log = logging.getLogger(__name__)
@@ -29,6 +30,7 @@ TRASH = 30 * 86400
 SWEEP_EVERY = 6 * 3600
 KEEP = "receipts.keep"
 TIDY = "receipts.tidy"
+EXACT = ("xml", "p7s")  # kinds with nothing to recognize or to look at
 
 
 @dataclass(frozen=True, slots=True)
@@ -121,6 +123,8 @@ def kind_of(data: bytes) -> str:
         return "avif" if data[8:12] in (b"avif", b"avis") else "heic"
     if pdf.is_pdf(data):
         return "pdf"
+    if signed.is_signed(data):
+        return "p7s"
     return "xml" if data.lstrip(b"\xef\xbb\xbf \t\r\n")[:1] == b"<" else "bin"
 
 

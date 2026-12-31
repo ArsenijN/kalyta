@@ -529,7 +529,7 @@ def restore(conn: sqlite3.Connection, file: receipt_files.File) -> tuple[int, bo
             receipt_files.take_back(conn, file.id, [receipt_id])
             return receipt_id, False
         data = receipt_files.path(conn, file).read_bytes()
-        if file.kind == "xml":
+        if file.kind in receipt_files.EXACT:
             found = receipt_xml.parse(data)
             if found is None:
                 raise LedgerError("not a receipt's XML")
@@ -537,7 +537,7 @@ def restore(conn: sqlite3.Connection, file: receipt_files.File) -> tuple[int, bo
         else:
             receipt_id = add_photo(conn, data)
         receipt_files.take_back(conn, file.id, [receipt_id])
-        return receipt_id, file.kind != "xml"
+        return receipt_id, file.kind not in receipt_files.EXACT
 
 
 def _make_again(conn: sqlite3.Connection, was: dict[str, Any], shop: str | None) -> int:
@@ -574,7 +574,7 @@ def _make_again(conn: sqlite3.Connection, was: dict[str, Any], shop: str | None)
 
 def read_again(conn: sqlite3.Connection, file: receipt_files.File, receipt_id: int) -> None:
     """Queue a kept file as if it was just sent."""
-    if file.kind == "xml":
+    if file.kind in receipt_files.EXACT:
         raise LedgerError("there is nothing to recognize in an XML")
     add_photo(conn, receipt_files.path(conn, file).read_bytes(), receipt_id=receipt_id)
 

@@ -617,10 +617,11 @@ def test_photo_in_reply_to_a_payment_and_from_a_stranger(
 
 
 class FileBot(FakeBot):
-    file = CLASSIC
+    file: str | bytes = CLASSIC
 
     async def download(self, *_: Any, destination: Any = None, **__: Any) -> Any:
-        destination.write(self.file.encode("cp1251"))
+        data = self.file
+        destination.write(data if isinstance(data, bytes) else data.encode("cp1251"))
         return destination
 
 
@@ -636,7 +637,9 @@ def file_update(reply_to: int | None = None) -> Update:
     return Update.model_validate(message)
 
 
-def send_file(conn: sqlite3.Connection, text: str = CLASSIC, reply_to: int | None = None) -> str:
+def send_file(
+    conn: sqlite3.Connection, text: str | bytes = CLASSIC, reply_to: int | None = None
+) -> str:
     bot = FileBot()
     bot.file = text
     dispatcher = build_dispatcher(BotContext(conn, OWNER))
@@ -655,6 +658,46 @@ def test_xml_sent_to_the_bot(conn: sqlite3.Connection, w: dict[str, int]) -> Non
     assert "Додано до платежу" in send_file(conn)  # once more: nothing to confirm again
     assert receipts.unsaved(conn) == []
     assert "не схоже" in send_file(conn, "<RQ/>")
+
+
+def der(tag: int, *parts: bytes) -> bytes:
+    value = b"".join(parts)
+    size = len(value).to_bytes(3)
+    return bytes([tag]) + (bytes([len(value)]) if len(value) < 128 else b"\x83" + size) + value
+
+
+def signature(data: bytes | None) -> bytes:
+    """A file with an invented signature; without the data, only the signature."""
+    of_data = bytes.fromhex("2a864886f70d010701")
+    what = der(0x30, der(6, of_data), *([] if data is None else [der(0xA0, der(4, data))]))
+    rest = der(0xA0, der(0x30, b"")), der(0x31, der(0x30, b""))
+    body = der(0x30, der(2, b"\1"), der(0x31, b""), what, *rest)
+    return der(0x30, der(6, bytes.fromhex("2a864886f70d010702")), der(0xA0, body))
+
+
+def test_a_signed_file_has_the_receipt_inside() -> None:
+    plain = SOFTWARE.encode("cp1251")
+    found = receipt_xml.parse(plain)
+    assert found is not None
+    once = signature(plain)
+    assert receipt_xml.parse(once) == receipt_xml.parse(signature(once)) == found
+    assert receipt_xml.parse(signature(None)) is None
+    assert receipt_xml.parse(signature(CLASSIC.replace("<RQ", "<!DOCTYPE RQ><RQ").encode())) is None
+    # Damaged anywhere, it is refused or read, but nothing is raised.
+    for at in range(len(once)):
+        assert receipt_xml.parse(once[:at]) is None
+        receipt_xml.parse(once[:at] + bytes([once[at] ^ 0xFF]) + once[at + 1 :])
+
+
+def test_a_signed_file_sent_to_the_bot(conn: sqlite3.Connection, w: dict[str, int]) -> None:
+    op(conn, w["card"], "p", T0, -15050, description="Магазин")
+    assert "Цей платіж?" in send_file(conn, signature(CLASSIC.encode("cp1251")))
+    send_file(conn)  # the same receipt, without the signature
+    (receipt,) = receipts.unsaved(conn)
+    assert receipt.items == BOUGHT
+    assert "чека в ньому немає" in send_file(conn, signature(None))
+    assert "не схоже" in send_file(conn, signature(b"<RQ/>"))
+    assert len(receipts.unsaved(conn)) == 1
 
 
 def test_xml_replaces_what_was_read_from_the_photo(

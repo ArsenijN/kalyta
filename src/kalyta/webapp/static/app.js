@@ -1039,7 +1039,8 @@ function receiptButtons(query, { txn, receipt: of, scan = true, label = '📷 Ф
 const RECEIPT_STATUS = { queued: 'читається…', read: 'чекає перевірки', failed: 'не прочитався' };
 
 // In a payment: what was bought, or the way to add it.
-const FILE_KINDS = { jpg: '📷 Фото', png: '📷 Знімок', webp: '📷 Фото', heic: '📷 Фото', avif: '📷 Скан', qoi: '📷 Знімок', pdf: '📄 PDF', xml: '📄 XML' };
+const FILE_KINDS = { jpg: '📷 Фото', png: '📷 Знімок', webp: '📷 Фото', heic: '📷 Фото', avif: '📷 Скан', qoi: '📷 Знімок', pdf: '📄 PDF', xml: '📄 XML', p7s: '🔏 XML з підписом' };
+const exactFile = (f) => f.kind === 'xml' || f.kind === 'p7s';
 const fileKind = (f) => FILE_KINDS[f.kind] || '📄 Файл';
 
 function fileSize(bytes) {
@@ -1186,8 +1187,8 @@ SCREENS.file = async (screen) => {
     button.className = 'chip';
     return button;
   };
-  const picture = h('div', { class: 'picture' }, h('p', { class: 'muted center' }, f.kind === 'xml' ? 'XML не показати як зображення: у ньому лише дані чека.' : 'Завантажую…'));
-  if (f.kind !== 'xml') showPicture(picture, f.id);
+  const picture = h('div', { class: 'picture' }, h('p', { class: 'muted center' }, exactFile(f) ? 'XML не показати як зображення: у ньому лише дані чека.' : 'Завантажую…'));
+  if (!exactFile(f)) showPicture(picture, f.id);
   return h('div', null,
     h('div', { class: 'hero' }, h('div', { class: 'desc' }, f.name), h('div', { class: 'muted small' }, `${fileKind(f)} · ${fileSize(f.size)}`)),
     f.receipts.length > 1 ? h('p', { class: 'muted small center' }, `На ньому кілька чеків: ${f.receipts.length}`) : null,
@@ -1199,7 +1200,7 @@ SCREENS.file = async (screen) => {
         open({ kind: 'receipt', id: receipt });
       }) : null,
       once('✈️ Надіслати в чат', async () => { await act('send')(); toast('✓ Надіслано в чат із ботом'); }),
-      !f.deleted && f.kind !== 'xml' && screen.receipt ? twice('🔄 Перечитати', 'Замінити позиції прочитаним?', 'read', 'Читаю чек…') : null,
+      !f.deleted && !exactFile(f) && screen.receipt ? twice('🔄 Перечитати', 'Замінити позиції прочитаним?', 'read', 'Читаю чек…') : null,
       f.deleted ? twice('Видалити назавжди', 'Точно назавжди?', 'purge', '✓ Файл видалено')
         : twice('🗑 Видалити файл', 'У кошик? Чек залишиться', 'delete', '✓ Файл у кошику')),
     picture);

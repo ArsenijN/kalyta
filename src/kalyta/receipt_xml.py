@@ -2,7 +2,8 @@
 
 Two formats: of classic cash registers (``<RQ><DAT><C>``, sums in kopiyky) and of
 software ones (``<CHECK>``, sums in hryvnias). Everything in it is exact, so
-unlike a photo it needs no guessing; the owner still confirms the payment.
+unlike a photo it needs no guessing; the owner still confirms the payment. The file with
+its electronic signature has the same XML inside and is read just as well.
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from xml.etree import ElementTree
 
+from kalyta import signed
 from kalyta.receipt_text import LOCAL_TZ, MAX_NAME, Item, Receipt, numbers
 
 MAX_XML = 1024 * 1024
@@ -23,11 +25,14 @@ _LATIN_I = str.maketrans("iI", "іІ")
 
 def parse(data: bytes) -> Receipt | None:
     """The receipt; None when the file is anything but one of a purchase."""
+    if len(data) > MAX_XML:
+        return None
+    text = signed.content(data)
     # Receipts declare no document type; entities are of no use here but to do harm.
-    if len(data) > MAX_XML or b"<!DOCTYPE" in data:
+    if text is None or b"<!DOCTYPE" in text:
         return None
     try:
-        root = ElementTree.fromstring(data)
+        root = ElementTree.fromstring(text)
         found = _software(root) if root.tag == "CHECK" else _classic(root)
     except (ElementTree.ParseError, LookupError, ValueError, InvalidOperation):
         return None

@@ -56,6 +56,7 @@ from kalyta import (
     receipt_xml,
     receipts,
     settlements,
+    signed,
     wallet,
 )
 from kalyta.bot import logic
@@ -106,7 +107,7 @@ HELP = (
     "/categories — список категорій\n"
     "🧾 Фото чека (краще файлом, без стиснення) — прочитаю покупки й знайду платіж;"
     " відповіддю на операцію — додам саме до неї\n"
-    "📄 XML чека із сайту ДПС — те саме, але точно, без помилок читання\n"
+    "📄 XML чека із сайту ДПС (чи файл ЕЦП) — те саме, але точно, без помилок читання\n"
     "/tithe — десятина чи інше відрахування, якщо увімкнене\n"
     "/import дата — завантажити старіші платежі з monobank\n"
     "/remind 20:30 — щодня нагадувати про нерозподілене; /remind off — вимкнути"
@@ -896,7 +897,7 @@ def build_dispatcher(ctx: BotContext) -> Dispatcher:
 
     @owner.message(_has_xml)
     async def on_receipt_file(message: Message, bot: Bot) -> None:
-        """The XML of a receipt from the tax service's site: nothing to recognize."""
+        """A receipt from the tax service's site, XML or signed: nothing to recognize."""
         file = message.document
         assert file is not None
         found = None
@@ -904,6 +905,12 @@ def build_dispatcher(ctx: BotContext) -> Dispatcher:
         if (file.file_size or 0) <= receipt_xml.MAX_XML:
             await bot.download(file, destination=data)
             found = receipt_xml.parse(data.getvalue())
+        if found is None and signed.content(data.getvalue()) is None:
+            await message.reply(
+                "⚠️ Це електронний підпис, але чека в ньому немає або файл пошкоджено."
+                " Надішліть файл із кнопки «XML» на сайті ДПС."
+            )
+            return
         if found is None:
             await message.reply("⚠️ Це не схоже на XML чека про покупку із сайту ДПС.")
             return
@@ -1031,7 +1038,12 @@ def _has_xml(message: Message) -> bool:
     if file is None:
         return False
     name = (file.file_name or "").lower()
-    return name.endswith(".xml") or file.mime_type in ("text/xml", "application/xml")
+    return name.endswith((".xml", ".p7s", ".p7m", ".p7b")) or file.mime_type in (
+        "text/xml",
+        "application/xml",
+        "application/pkcs7-signature",
+        "application/pkcs7-mime",
+    )
 
 
 def _receipt_keyboard(
