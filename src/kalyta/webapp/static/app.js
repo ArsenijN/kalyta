@@ -443,7 +443,10 @@ const TAB_VIEWS = {
       h('button', { class: 'row', onclick: () => open({ kind: 'receipts' }) },
         h('span', { class: 'main' }, h('div', { class: 'title' }, '🧾 Чеки'),
           h('div', { class: 'sub' }, 'додати, знайти, файли чеків'))),
-      importRow(data.import)));
+      importRow(data.import)),
+    h('h2', null, 'Калита'), h('div', { class: 'list' }, h('button', { class: 'row', onclick: () => open({ kind: 'changes' }) },
+      h('span', { class: 'main' }, h('div', { class: 'title' }, 'Що нового'),
+        h('div', { class: 'sub' }, `версія ${data.version}`)))));
     return h('div', null, parts);
   },
 
@@ -1499,6 +1502,22 @@ function receiptForm(data) {
   form.touched = () => cash || paid !== payment || JSON.stringify(listed()) !== untouched;
   return form;
 }
+
+// --- versions ------------------------------------------------------------------
+
+SCREENS.changes = async () => {
+  const data = await api('changes');
+  return h('div', null,
+    h('div', { class: 'hero' }, h('div', { class: 'desc' }, 'Що нового'),
+      h('div', { class: 'muted small' }, `У вас версія ${data.version}`)),
+    data.releases.map((r) => {
+      const [year, month, day] = (r.date || '').split('-');
+      return [h('h2', null, r.version ? `${r.version} · ${day}.${month}.${year}` : 'Ще не випущено'),
+        h('div', { class: 'card changes' }, r.sections.map((s) => [
+          s.title ? h('h3', null, s.title) : null,
+          h('ul', null, s.items.map((item) => h('li', null, item)))]))];
+    }));
+};
 
 // --- importing old history ---------------------------------------------------
 

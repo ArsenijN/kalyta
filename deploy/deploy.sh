@@ -68,7 +68,20 @@ uv export --quiet --frozen --no-dev --extra ocr --no-emit-project --format requi
     --output-file "$RELEASE/requirements.lock"
 cp -r deploy "$RELEASE/deploy"
 rm -f "$RELEASE/deploy/deploy.env"
-cp LICENSE README.md "$RELEASE/"
+cp LICENSE README.md CHANGELOG.md "$RELEASE/"
+
+# How far this is from the release its version names: commits since, the last of them, and
+# whether there is more than is committed. Empty for the release itself.
+build=""
+if commit="$(git rev-parse --short HEAD 2>/dev/null)"; then
+    version="$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' src/kalyta/__init__.py)"
+    since="$(git rev-list --count "v$version..HEAD" 2>/dev/null)" || since=""
+    [ "$since" = 0 ] || build="${since:+$since.}g$commit"
+    if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
+        build="${build:-g$commit}.changed"
+    fi
+fi
+echo "$build" > "$RELEASE/BUILD"
 
 if [ "$LOCAL" -eq 1 ]; then
     echo "== install (sudo)"

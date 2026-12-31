@@ -1,6 +1,6 @@
 [project]
 name = "kalyta"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Self-hosted personal finance tracker: monobank personal API + Telegram bot"
 readme = "README.md"
 license = "AGPL-3.0-or-later"
@@ -40,6 +40,12 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/kalyta"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"CHANGELOG.md" = "kalyta/CHANGELOG.md"
+
+[tool.hatch.version]
+path = "src/kalyta/__init__.py"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

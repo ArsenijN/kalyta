@@ -620,6 +620,15 @@ def same_receipts(page: Page, name: str, add: Callable[[int], None]) -> None:
     page.locator("#view:not(.busy) .back").click()
 
 
+def what_is_new(page: Page, name: str) -> None:
+    page.locator("#tabs button", has_text="Огляд").click()
+    page.locator("#view:not(.busy) button.row", has_text="Що нового").click()
+    page.locator("#view:not(.busy) .changes li").first.wait_for()
+    page.wait_for_timeout(500)
+    page.screenshot(path=OUT / f"{name}-44-changes.png", full_page=True)
+    page.locator("#view:not(.busy) .back").click()
+
+
 def files_of_receipts(page: Page, name: str) -> None:
     """Find the saved receipt, look at its photo, delete the receipt and take it back."""
     page.locator("#tabs button", has_text="Огляд").click()
@@ -837,6 +846,7 @@ def check(name: str) -> int:
                     cash_wallet(page, name, lambda: servers.call(lambda: add_withdrawal(conn)))
                     receipt(page, name, rest)
                     same_receipts(page, name, lambda n: servers.call(lambda: look_alike(conn, n)))
+                    what_is_new(page, name)
                     question(page, name)
                 except Exception as exc:
                     page.screenshot(path=OUT / f"{name}-failed.png", full_page=True)

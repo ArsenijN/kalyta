@@ -46,6 +46,12 @@ fi
 # dependencies exactly as locked (hash-checked), then the app itself without resolving anything
 "$VENV/bin/pip" install --quiet --require-hashes -r "$APP/requirements.lock"
 "$VENV/bin/pip" install --quiet --no-deps --force-reinstall "$APP"/dist/kalyta-*.whl
+install -d -m 755 "$VENV/share"
+if [ -f "$APP/BUILD" ]; then
+    install -m 644 "$APP/BUILD" "$VENV/share/kalyta-build"
+else
+    rm -f "$VENV/share/kalyta-build"
+fi
 "$VENV/bin/kalyta" --version
 "$VENV/bin/python" -m kalyta.paddle fetch \
     || echo "WARNING: no models to read receipts from photos; the next deploy will try again"

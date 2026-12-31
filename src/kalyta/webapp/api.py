@@ -27,6 +27,7 @@ from aiohttp import web
 
 from kalyta import (
     assistant,
+    changes,
     deduction,
     history,
     ocr,
@@ -133,6 +134,7 @@ def add_routes(app: web.Application, webapp: WebApp) -> None:
     r.add_post("/api/wallet", _api(_change_wallet))
     r.add_get("/api/ask", _api(_chat))
     r.add_post("/api/ask", _api(_ask))
+    r.add_get("/api/changes", _api(_changes))
     r.add_get("/api/receipts", _api(_receipts))
     r.add_get("/api/receipts/all", _api(_all_receipts))
     r.add_post("/api/receipts/files", _api(_choose_files))
@@ -263,6 +265,22 @@ async def _overview(request: web.Request, conn: sqlite3.Connection) -> dict[str,
         },
         "import": _import_state(conn),
         "cash": None if cash is None else cash.balance,
+        "version": changes.full_version(),
+    }
+
+
+async def _changes(_: web.Request, __: sqlite3.Connection) -> dict[str, Any]:
+    """What is new in each version, in plain text."""
+    return {
+        "version": changes.full_version(),
+        "releases": [
+            {
+                "version": r.version,
+                "date": r.date,
+                "sections": [{"title": title, "items": items} for title, items in r.sections()],
+            }
+            for r in changes.releases(changes.text())
+        ],
     }
 
 

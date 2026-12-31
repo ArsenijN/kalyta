@@ -22,7 +22,8 @@ from zoneinfo import ZoneInfo
 
 from aiohttp import web
 
-from kalyta import __version__, db
+from kalyta import db
+from kalyta.changes import full_version
 from kalyta.config import ConfigError, Settings
 from kalyta.ledger import (
     FUND_CURRENCY,
@@ -512,7 +513,7 @@ async def cmd_serve(settings: Settings, _: argparse.Namespace) -> int:
     exit_code = 0
     try:
         await web.TCPSite(runner, settings.host, settings.port).start()
-        log.info("kalyta %s listening on %s:%d", __version__, settings.host, settings.port)
+        log.info("kalyta %s listening on %s:%d", full_version(), settings.host, settings.port)
         if bot is not None:
             dp = build_dispatcher(ctx)
             if settings.tg_owner_id is None:
@@ -582,7 +583,7 @@ async def cmd_serve(settings: Settings, _: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="kalyta", description="Калита — облік особистих фінансів")
-    parser.add_argument("--version", action="version", version=f"kalyta {__version__}")
+    parser.add_argument("--version", action="version", version=f"kalyta {full_version()}")
     sub = parser.add_subparsers(dest="command", required=True)
 
     sub.add_parser("migrate", help="створити/оновити схему БД").set_defaults(func=cmd_migrate)
